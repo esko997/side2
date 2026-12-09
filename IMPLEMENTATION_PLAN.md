@@ -66,48 +66,32 @@ side2/
 
 ---
 
-## 4. Phase 2 — Programmable GUI, Multi-OS-Window & Shader Juice
+## 4. Phase 2 — Programmable GUI, Multi-OS-Window & Shader Juice *(Completed 2026-12-09)*
 
-Make the desktop environment genuinely fun to live-hack and visually expressive:
-
-- **Stateful Hot-Reloadable UI Panes (UI LuaJIT):**
-  - Persistent per-pane `state` table across script reloads, clean error boundary overlay on Lua errors.
-  - Complete immediate-mode `ctx` API: text measurement, SDF rounded rects/borders/shadows/gradients/lines, clip stack, hit targets, mouse/wheel/keyboard routing, native `ctx:terminal` & `ctx:editor` embedding.
-  - Build the first real custom Lua pane: **Session Timeline Pane** (marks per session, click to switch terminal below, reload script without dropping sessions).
-- **First-Class Shader Juice (`shaderc`):**
-  - Offscreen per-pane and full-window `VkImage` render targets with previous-frame history texture support.
-  - Live GLSL → SPIR-V compilation + file watcher (keeps last valid pipeline on compile error).
-  - Expose `ctx:push_shader(path, uniforms)` to LuaJIT; ship starter `crt.frag` (curvature, scanlines, subtle bloom/phosphor) and smooth cursor trail shader.
-  - Verify dirty-driven idle sleep (~0% GPU when no animations or events are active).
-- **Multi-OS-Window (Day One Architecture):**
-  - Extend `side2` to manage N `SDL3` windows sharing one `VkDevice`, glyph atlas, and UI LuaJIT runtime.
-  - Support spawning/tearing off any pane or workspace into a new OS window (persisted in `side2d`'s layout snapshot).
-- **Deeply Scriptable Terminal Overlays:**
-  - Expose visible rows, bounded scrollback reads, and OSC-133 command blocks to UI LuaJIT.
-  - Build starter Lua overlays: clickable `file:line` jump links, command-block exit-code badges, and quick copy/rerun actions.
-
-**Phase 2 Exit Gate:** Reload a custom Lua pane + edit `crt.frag` live at 120 Hz across two OS windows with zero dropped terminals and ~0% idle GPU when animations pause.
+- **Multi-OS-Window (`2d3cafc`):** Shared `VkDevice`, `VmaAllocator`, descriptor pool, and `Font` atlas across N `SDL_Window` swapchains (`side2.window.*`, `Ctrl+Shift+N` tear-off, multi-window layout persistence).
+- **Stateful Panes, Full SDF 2D & Session Timeline (`f7bd436`):** SDF borders, gradients, shadows, circles, anti-aliased lines, clipped immediate-mode hit targets (`side2.ui.hit`), per-pane fault isolation across `Ctrl+Shift+R` reloads, and `lua/ui/panes/timeline.lua` with `+` spawn and session switching.
+- **Live `shaderc` GLSL Shader Juice (`cd765f5`):** Nested offscreen `VkImage` targets with 3-image ping-pong `prev_tex` history textures, runtime `libshaderc` (with `memfd_create` `glslc` fallback) hot-reloading, compile-error retention of last valid pipeline, starter `shaders/effects/crt.frag` (`Ctrl+Shift+C`) + `phosphor.frag`, and 0 idle CPU ticks when static.
+- **Scriptable Terminal Overlays (`209f109`):** `ghostty_terminal_grid_ref_track` command-block anchors in `side2d` (`TerminalBlocksRead`), zero-IPC `side2.terminal.visible_lines`, `side2.editor.jump`, and `lua/ui/overlays/terminal_links.lua` clickable `file:line[:col]` links + exit-code pills.
+- **Phase 3A Stretch Completed Early (`c23853a`):** Bounded journaled buffer undo/redo (`256` ops / `8 MiB` per direction) + live line-start index in `daemon/store.cpp`, and live-reloadable modal Vim keymap (`lua/ui/keymap_modal.lua`: Normal/Insert/Visual/Command).
+- **Verified Results (2026-12-09):** **13/13 CTest passed in 2.78 s** on `steam-machine` (both Wayland and X11), including pixel-verified CRT + phosphor history decay (`76 → 38 → 19 → 9 → 4`) and 0 idle CPU ticks.
 
 ---
 
 ## 5. Phase 3 — Daily-Driver Modal Editor & Scriptable MCP
 
-Turn the minimal editor into Simon's real daily coding environment and wire deep agent collaboration:
+*(Phase 3A — journaled undo/redo, live line-start index, and live-reloadable LuaJIT modal Vim keymap — completed early in `c23853a`. Phase 3B completes the remaining editor intelligence and Daemon LuaJIT/MCP layer.)*
 
-- **Buffer Engine Upgrade:** Piece table/rope with fast line lookup, full undo/redo tree, large-file handling, and verified crash-journal recovery.
-- **Modal Editing (LuaJIT Keymaps):** Vim/Helix-style default modal state machine (normal, insert, visual/select, command modes, motions, operators, registers) wired over core editor commands so any binding can be hacked live.
-- **Tree-sitter & LSP (in `side2d`):**
-  - Incremental Tree-sitter parsing for syntax highlighting and structural motions/text objects.
-  - Async LSP client supporting diagnostics, go-to-definition, hover, references, and completions.
-- **Fast Fuzzy Picker (LuaJIT pane + `side2d` index):** Files, ripgrep search, open buffers, LSP symbols, commands, and terminal sessions.
+- **Tree-sitter & Structural Navigation:** Incremental Tree-sitter parsing in `side2d` for syntax highlighting and structural motions/text objects (C++, Lua, JSON, Markdown, Bash).
+- **Fast Fuzzy Picker (LuaJIT pane + `side2d` index):** Files, ripgrep search, open buffers, Tree-sitter symbols, and terminal sessions.
 - **Inline Diff / Hunk Review & Disk Reconciliation:**
-  - Revision-checked (`base_rev`) inline diff proposals with accept/reject/edit-hunk controls.
-  - Filesystem watcher reconciling on-disk agent edits cleanly with clean vs. dirty buffers.
+  - Revision-checked (`base_rev`) inline diff proposals with accept/reject-hunk controls.
+  - `inotify` filesystem watcher reconciling on-disk agent edits cleanly with clean vs. dirty buffers.
+- **Async LSP Integration (in `side2d`):** JSON-RPC stdio client supporting diagnostics, go-to-definition (`gd`), hover (`K`), and completions.
 - **Daemon LuaJIT VM + Scriptable MCP Server:**
-  - Built-in MCP tools covering all six v1 domains (buffer/selection diff proposals, live context/LSP/git, UI navigation, native structured questions, annotations/custom panels, permission-gated terminal inspection).
-  - Hot-reloadable `side2.mcp.register_tool(...)` registry in Daemon LuaJIT with `tools/list_changed` emission.
+  - Built-in MCP tools covering all six v1 domains (buffer/selection diff proposals, live context/LSP/git, UI navigation, native structured questions with atomic single-resolver guards, visual annotations, permission-gated terminal inspection).
+  - Hot-reloadable `side2.mcp.register_tool(...)` registry in Daemon LuaJIT with `notifications/tools/list_changed` emission.
 
-**Phase 3 Exit Gate:** Dogfood editing SIDE2 itself in SIDE2, and run the **selection-vs-disk agent edit comparison experiment** (measuring tool calls, tokens/text exchanged, and human review effort).
+**Phase 3B Exit Gate:** Dogfood editing SIDE2 itself in SIDE2, verify all MCP built-in + Lua-registered tools + `side2_ask_user` single-resolver guards, and run the **selection-vs-disk agent edit comparison experiment** (measuring tool calls, text exchanged, and human review effort).
 
 ---
 
@@ -145,9 +129,9 @@ Bring the ToS-safe agent inbox and mobile terminal workflow online:
 
 ## 8. Immediate Next Action
 
-Phase 0 and Phase 1 are complete and pushed on `main` (`https://github.com/esko997/side2`). Proceed to **Phase 2 (+ Phase 3A stretch)** via the autonomous multi-milestone runbook in `delegate/astra3-autonomous.md` on branch `feat/phase2-autonomous`:
-- **M1:** Multi-OS-window on shared `VkDevice` (`side2.window.*`, tear-off `Ctrl+Shift+N`).
-- **M2:** Stateful hot-reloadable pane modules, full SDF 2D primitives & hit targets, and the **Session Timeline Pane**.
-- **M3:** Offscreen `VkImage` targets + history texture + live `shaderc` GLSL shader juice (`crt.frag`, `phosphor.frag`).
-- **M4:** Scriptable terminal overlays (`TerminalBlocksRead` OSC-133 blocks + `file:line` clickable jump links).
-- **M5 (Stretch):** Buffer undo/redo + live-reloadable modal Vim/Helix keymap in LuaJIT.
+Phase 0, Phase 1, Phase 2, and Phase 3A are complete and merged on `main` (`https://github.com/esko997/side2`). Proceed to **Phase 3B** via the autonomous multi-milestone runbook in `delegate/astra4-autonomous.md` on branch `feat/phase3b-editor-mcp`:
+- **M1:** Tree-sitter incremental syntax highlighting & structural navigation (+ exe-relative shader path & modal `c`/`:q` polish).
+- **M2:** Fast fuzzy file, ripgrep, and symbol picker (`Ctrl+P` / `Ctrl+Shift+F` / `Ctrl+Shift+O`).
+- **M3:** Revision-checked inline diff/hunk review UI & `inotify` on-disk edit reconciliation.
+- **M4:** Async LSP client (diagnostics, hover, go-to-definition, completions) verified with a deterministic stdio mock LSP.
+- **M5:** Daemon LuaJIT VM + extensible MCP server (`side2ctl mcp`, all 6 v1 tool families including atomic `side2_ask_user`, hot-reloaded `side2.mcp.register_tool`, and selection-vs-disk edit comparison).
