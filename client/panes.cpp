@@ -170,6 +170,19 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
   for (int row = 0; row <= visible; ++row) {
     auto end = line_end(s, offset);
     float y = box.y + row * f.line;
+    if (selection_buffer == b.buffer_id && selection_start <= end &&
+        selection_end > offset && selection_end > selection_start) {
+      auto width_to = [&](size_t p) {
+        return f.text(
+            nullptr, 0, 0,
+            expand(s.substr(offset, std::clamp(p, offset, end) - offset)), 0);
+      };
+      float left = width_to(selection_start);
+      float right =
+          width_to(selection_end) + (selection_end > end ? f.cell : 0);
+      scene.rect({box.x - editor_left + left, y, right - left, float(f.line)},
+                 0x39546bff);
+    }
     f.text(&scene, box.x - editor_left, y,
            expand(s.substr(offset, end - offset)), 0xdde4eaff);
     if (ws.focus == "editor" && caret_line == row + editor_top)

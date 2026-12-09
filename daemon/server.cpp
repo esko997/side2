@@ -169,6 +169,16 @@ class Server {
                                  m.new_cursor_byte_offset, m.start_byte,
                                  m.end_byte, m.replacement_utf8});
             return result;
+          } else if constexpr (std::is_same_v<T, BufferPosition>) {
+            return store.position(m);
+          } else if constexpr (std::is_same_v<T, BufferUndo> ||
+                               std::is_same_v<T, BufferRedo>) {
+            auto size = store.get(m.buffer_id).text.size();
+            const auto &b = store.step(m.buffer_id, m.base_rev,
+                                       std::is_same_v<T, BufferRedo>);
+            emit(BufferUpdated{b.buffer_id, b.buffer_rev, b.dirty,
+                               b.cursor_byte_offset, 0, size, b.text});
+            return b;
           } else if constexpr (std::is_same_v<T, BufferSave>) {
             auto &b = store.save(m);
             emit(BufferUpdated{b.buffer_id,

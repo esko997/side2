@@ -1,4 +1,5 @@
 #include "daemon/store.hpp"
+#include <algorithm>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -97,6 +98,106 @@ BufferSnapshot edited(const BufferSnapshot &old, const BufferEdit &edit) {
   return out;
 }
 } // namespace
+void Store::History::remember(HistoryDelta delta) {
+  auto &stack = delta.redo ? redo : undo;
+  stack.push_back(std::move(delta));
+  // Bound the retained replacement bytes and operation count in each direction.
+  size_t bytes = 0;
+  for (const auto &entry : stack)
+    bytes += entry.replacement.size();
+  while (stack.size() > 256 || bytes > text_limit) {
+    bytes -= stack.front().replacement.size();
+    stack.pop_front();
+  }
+}
+void Store::History::index(std::string_view text) {
+  lines = {0};
+  for (size_t i = 0; i < text.size(); ++i)
+    if (text[i] == '\n')
+      lines.push_back(i + 1);
+}
+void Store::History::splice(const BufferEdit &e) {
+  auto first = std::upper_bound(lines.begin(), lines.end(), e.start_byte);
+  auto after = std::upper_bound(first, lines.end(), e.end_byte);
+  auto suffix = lines.erase(first, after);
+  for (auto it = suffix; it != lines.end(); ++it)
+    *it = *it - (e.end_byte - e.start_byte) + e.replacement_utf8.size();
+  std::vector<size_t> inserted;
+  for (size_t i = 0; i < e.replacement_utf8.size(); ++i)
+    if (e.replacement_utf8[i] == '\n')
+      inserted.push_back(e.start_byte + i + 1);
+  lines.insert(suffix, inserted.begin(), inserted.end());
+}
+void Store::snapshot(BufferSnapshot b) {
+  auto [it, fresh] = histories.try_emplace(b.buffer_id);
+  auto &h = it->second;
+  if (fresh) {
+    h.content = b.buffer_rev;
+    h.index(b.text);
+  }
+  if (!b.dirty)
+    h.saved = h.content;
+  buffers.insert_or_assign(b.buffer_id, std::move(b));
+}
+namespace {
+HistoryDelta inverse(const BufferSnapshot &old, const BufferEdit &e,
+                     BufferRev content, bool redo) {
+  return {old.buffer_id,
+          redo,
+          content,
+          e.start_byte,
+          e.start_byte + e.replacement_utf8.size(),
+          old.cursor_byte_offset,
+          old.text.substr(e.start_byte, e.end_byte - e.start_byte)};
+}
+} // namespace
+void Store::apply_edit(const BufferEdit &e, BufferSnapshot next) {
+  auto &old = buffers.at(e.buffer_id);
+  if (old.text != next.text) {
+    auto &h = histories.at(e.buffer_id);
+    h.remember(inverse(old, e, h.content, false));
+    h.redo.clear();
+    h.content = next.buffer_rev;
+    h.splice(e);
+  }
+  old = std::move(next);
+}
+const BufferSnapshot &Store::step(BufferId id, BufferRev rev, bool redo,
+                                  bool persist) {
+  const auto &old = get(id);
+  if (old.buffer_rev != rev)
+    throw Problem(ErrorCode::RevisionConflict, "buffer revision changed");
+  auto &h = histories.at(id);
+  auto &stack = redo ? h.redo : h.undo;
+  if (stack.empty())
+    throw Problem(ErrorCode::Missing,
+                  redo ? "Nothing to redo" : "Nothing to undo");
+  const auto &d = stack.back();
+  BufferEdit edit{id, rev, d.start, d.end, d.replacement, d.cursor};
+  auto next = edited(old, edit);
+  next.dirty = d.content != h.saved;
+  auto back = inverse(old, edit, h.content, !redo);
+  if (persist)
+    append(redo ? Message(BufferRedo{id, rev}) : Message(BufferUndo{id, rev}));
+  h.content = d.content;
+  stack.pop_back();
+  h.remember(std::move(back));
+  h.splice(edit);
+  return buffers.at(id) = std::move(next);
+}
+BufferOffset Store::position(const BufferPosition &req) const {
+  const auto &b = get(req.buffer_id);
+  const auto &lines = histories.at(req.buffer_id).lines;
+  size_t row = std::max<uint64_t>(1, req.line) - 1;
+  size_t pos = row < lines.size() ? lines[row] : b.text.size();
+  for (uint64_t col = 1;
+       col < req.column && pos < b.text.size() && b.text[pos] != '\n'; ++col) {
+    ++pos;
+    while (pos < b.text.size() && (uint8_t(b.text[pos]) & 192) == 128)
+      ++pos;
+  }
+  return {b.buffer_rev, pos};
+}
 Store::Store(std::string directory) : dir(std::move(directory)) {
   private_directory(dir);
   lock = lock_file(dir + "/state.lock");
@@ -152,14 +253,25 @@ void Store::recover(int journal_fd) {
     auto msg = decode(body).message;
     if (auto *s = std::get_if<BufferSnapshot>(&msg)) {
       next_id = std::max(next_id, s->buffer_id.value + 1);
-      buffers[s->buffer_id] = std::move(*s);
+      snapshot(std::move(*s));
     } else if (auto *e = std::get_if<BufferEdit>(&msg)) {
       auto &b = buffers.at(e->buffer_id);
       if (b.buffer_rev != e->base_rev)
         throw Problem(ErrorCode::Io, "journal revision mismatch");
-      b = edited(b, *e);
+      apply_edit(*e, edited(b, *e));
+    } else if (auto *u = std::get_if<BufferUndo>(&msg)) {
+      step(u->buffer_id, u->base_rev, false, false);
+    } else if (auto *r = std::get_if<BufferRedo>(&msg)) {
+      step(r->buffer_id, r->base_rev, true, false);
+    } else if (auto *meta = std::get_if<HistoryCheckpoint>(&msg)) {
+      auto &h = histories.at(meta->buffer_id);
+      h.content = meta->content;
+      h.saved = meta->saved;
+    } else if (auto *delta = std::get_if<HistoryDelta>(&msg)) {
+      histories.at(delta->buffer_id).remember(std::move(*delta));
     } else if (auto *c = std::get_if<BufferClose>(&msg)) {
       buffers.erase(c->buffer_id);
+      histories.erase(c->buffer_id);
     } else
       throw Problem(ErrorCode::Io, "unexpected journal record");
     valid += 4 + body.size();
@@ -186,8 +298,14 @@ void Store::append(const Message &msg) {
 }
 void Store::compact() {
   atomic_file(dir + "/buffers.journal", [&](int fd) {
-    for (auto &[id, b] : buffers)
+    for (auto &[id, b] : buffers) {
       write_all(fd, encode({{}, b}));
+      const auto &h = histories.at(id);
+      write_all(fd, encode({{}, HistoryCheckpoint{id, h.content, h.saved}}));
+      for (auto *stack : {&h.undo, &h.redo})
+        for (auto &d : *stack)
+          write_all(fd, encode({{}, d}));
+    }
   });
 }
 const BufferSnapshot &Store::open_buffer(const std::string &path) {
@@ -202,7 +320,9 @@ const BufferSnapshot &Store::open_buffer(const std::string &path) {
       {next_id++}, canonical, canonical.empty() ? "" : read_text(canonical),
       {1},         false,     0};
   append(b);
-  return buffers.emplace(b.buffer_id, std::move(b)).first->second;
+  auto id = b.buffer_id;
+  snapshot(std::move(b));
+  return get(id);
 }
 const BufferSnapshot &Store::get(BufferId id) const {
   auto it = buffers.find(id);
@@ -223,7 +343,7 @@ BufferEditResult Store::edit(const BufferEdit &e) {
   auto b = edited(old, e);
   append(e);
   auto rev = b.buffer_rev;
-  buffers.at(e.buffer_id) = std::move(b);
+  apply_edit(e, std::move(b));
   return {true, rev};
 }
 const BufferSnapshot &Store::save(const BufferSave &req) {
@@ -239,7 +359,7 @@ const BufferSnapshot &Store::save(const BufferSave &req) {
   b.dirty = false;
   ++b.buffer_rev.value;
   append(b);
-  buffers.at(b.buffer_id) = std::move(b);
+  snapshot(std::move(b));
   compact();
   return get(req.buffer_id);
 }
@@ -247,6 +367,7 @@ void Store::close_buffer(BufferId id) {
   get(id);
   append(BufferClose{id});
   buffers.erase(id);
+  histories.erase(id);
 }
 void Store::layout_set(const std::string &blob) {
   if (blob.size() > 1024 * 1024 || !valid_utf8(blob))

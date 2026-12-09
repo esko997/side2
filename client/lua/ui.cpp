@@ -67,7 +67,14 @@ enum Op {
   Scrollback,
   Blocks,
   Jump,
-  RegularFile
+  RegularFile,
+  BufferText,
+  Replace,
+  Select,
+  Undo,
+  Redo,
+  SaveFile,
+  OpenFile
 };
 void push_row(lua_State *l, const Row &row, uint32_t y) {
   lua_newtable(l);
@@ -167,27 +174,64 @@ int binding(lua_State *l) {
                              std::filesystem::is_regular_file(path, ec));
       return 1;
     }
+    case BufferText:
+      push(l, ws.buffer.text);
+      lua_pushnumber(l, ws.buffer.cursor_byte_offset);
+      return 2;
+    case Replace: {
+      size_t start = luaL_checkinteger(l, 1), end = luaL_checkinteger(l, 2);
+      auto value = str(l, 3);
+      size_t cursor = luaL_checkinteger(l, 4);
+      ws.edit(start, end, std::move(value), cursor);
+      u.panes->follow = true;
+      return 0;
+    }
+    case Select:
+      u.panes->selection_buffer = ws.buffer.buffer_id;
+      u.panes->selection_start = luaL_optinteger(l, 1, 0);
+      u.panes->selection_end = luaL_optinteger(l, 2, 0);
+      return 0;
+    case Undo:
+    case Redo: {
+      auto &b = ws.buffer;
+      try {
+        b = std::get<BufferSnapshot>(ws.request(
+            op == Redo ? Message(BufferRedo{b.buffer_id, b.buffer_rev})
+                       : Message(BufferUndo{b.buffer_id, b.buffer_rev})));
+        ws.refresh_buffer = false;
+        u.panes->follow = true;
+        ws.notice.clear();
+      } catch (const Problem &e) {
+        if (e.code == ErrorCode::RevisionConflict)
+          ws.open(b.buffer_id);
+        ws.notice = e.what();
+      }
+      return 0;
+    }
+    case SaveFile: {
+      auto path = lua_isnoneornil(l, 1) ? std::string() : str(l, 1);
+      if (path.empty() && ws.buffer.path.empty()) {
+        u.panes->save_prompt = true;
+        u.panes->filename.clear();
+      } else
+        ws.save(path);
+      return 0;
+    }
+    case OpenFile:
+      ws.open({}, str(l, 1));
+      u.panes->follow = true;
+      return 0;
     case Jump: {
       auto path = str(l, 1);
       auto line = std::max<lua_Integer>(1, luaL_checkinteger(l, 2)),
            col = std::max<lua_Integer>(1, luaL_optinteger(l, 3, 1));
       ws.open({}, path);
-      auto &b = ws.buffer;
-      size_t pos = 0;
-      while (line-- > 1) {
-        auto n = b.text.find('\n', pos);
-        if (n == b.text.npos) {
-          pos = b.text.size();
-          break;
-        }
-        pos = n + 1;
-      }
-      while (col-- > 1 && pos < b.text.size() && b.text[pos] != '\n') {
-        ++pos;
-        while (pos < b.text.size() && (uint8_t(b.text[pos]) & 192) == 128)
-          ++pos;
-      }
-      ws.edit(pos, pos, {}, pos);
+      auto pos = std::get<BufferOffset>(ws.request(
+          BufferPosition{ws.buffer.buffer_id, uint64_t(line), uint64_t(col)}));
+      if (pos.buffer_rev != ws.buffer.buffer_rev)
+        throw Problem(ErrorCode::RevisionConflict,
+                      "buffer changed during jump");
+      ws.edit(pos.offset, pos.offset, {}, pos.offset);
       u.panes->follow = true;
       ws.focus = "editor";
       lua_pushnumber(l, ws.buffer.buffer_id.value);
@@ -493,6 +537,8 @@ int binding(lua_State *l) {
       field("buffer", ws.buffer.buffer_id.value);
       field("cell", u.font ? u.font->cell : 8);
       field("line", u.font ? u.font->line : 18);
+      lua_pushboolean(l, u.panes->save_prompt);
+      lua_setfield(l, -2, "save_prompt");
       push(l, ws.buffer.path);
       lua_setfield(l, -2, "path");
       push(l, ws.focus);
@@ -534,7 +580,16 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
         {{"visible_lines", VisibleLines},
          {"scrollback", Scrollback},
          {"blocks", Blocks}});
-  table(L, this, "editor", {{"jump", Jump}, {"is_file", RegularFile}});
+  table(L, this, "editor",
+        {{"jump", Jump},
+         {"is_file", RegularFile},
+         {"snapshot", BufferText},
+         {"replace", Replace},
+         {"select", Select},
+         {"undo", Undo},
+         {"redo", Redo},
+         {"open", OpenFile},
+         {"save", SaveFile}});
   table(L, this, "window",
         {{"open", WinOpen},
          {"close", WinClose},

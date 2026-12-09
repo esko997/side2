@@ -294,6 +294,40 @@ struct TerminalBlocks {
   std::string cwd;
   FIELDS(session_id, blocks, cwd)
 };
+struct BufferUndo {
+  BufferId buffer_id;
+  BufferRev base_rev;
+  FIELDS(buffer_id, base_rev)
+};
+struct BufferRedo {
+  BufferId buffer_id;
+  BufferRev base_rev;
+  FIELDS(buffer_id, base_rev)
+};
+struct BufferPosition {
+  BufferId buffer_id;
+  uint64_t line{}, column{};
+  FIELDS(buffer_id, line, column)
+};
+struct BufferOffset {
+  BufferRev buffer_rev;
+  uint64_t offset{};
+  FIELDS(buffer_rev, offset)
+};
+// Compacted journal entries. The daemon rejects these as client requests.
+struct HistoryCheckpoint {
+  BufferId buffer_id;
+  BufferRev content, saved;
+  FIELDS(buffer_id, content, saved)
+};
+struct HistoryDelta {
+  BufferId buffer_id;
+  bool redo{};
+  BufferRev content;
+  uint64_t start{}, end{}, cursor{};
+  std::string replacement;
+  FIELDS(buffer_id, redo, content, start, end, cursor, replacement)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -304,7 +338,8 @@ using Message = std::variant<
     BufferList, BufferListing, BufferGet, BufferSnapshot, BufferEdit,
     BufferEditResult, BufferSave, BufferClose, BufferUpdated, LayoutGet,
     LayoutSnapshot, LayoutSet, LayoutUpdated, Ack, ErrorResponse,
-    TerminalBlocksRead, TerminalBlocks>;
+    TerminalBlocksRead, TerminalBlocks, BufferUndo, BufferRedo, BufferPosition,
+    BufferOffset, HistoryCheckpoint, HistoryDelta>;
 struct Packet {
   RequestId request_id;
   Message message;

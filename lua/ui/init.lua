@@ -92,7 +92,8 @@ return {
         local selected = api.info().session
         if selected~=s.term then s.term=selected;persist(s) end
         local body = math.max(1, h-header-footer-pad*2)
-        s.buf=api.info().buffer
+        local buffer=api.info().buffer
+        if buffer~=s.buf then s.buf=buffer;persist(s) end
         d.editor(s.buf, pad, header+pad, math.max(1,split-pad*2), body)
         local terminal={x=split+pad,y=header+pad+timeline_h,w=math.max(1,w-split-pad*2),h=math.max(1,body-timeline_h)}
         d.terminal(s.term,terminal.x,terminal.y,terminal.w,terminal.h)
@@ -104,7 +105,8 @@ return {
         local status = ("Connected   /   %s   /   rev %d   byte %d   /   UI %d   /   %s%s")
             :format(info.focus, info.revision, info.cursor, info.reloads,
                     info.dirty and "Modified  " or "", path)
-        label(pad, h-footer+math.floor(pad/2), info.notice ~= "" and info.notice or status, muted)
+        local keymap = side2.ui.mount("keymap",{x=pad,y=h-footer+2,w=math.max(64,math.floor(w/4)),h=footer-4},SIDE2_UI_DIR.."/keymap_modal.lua")
+        label(pad+(keymap.width or 80)+pad, h-footer+math.floor(pad/2), info.notice ~= "" and info.notice or status, muted)
         if s.crt then d.pop_shader() end
     end,
 }

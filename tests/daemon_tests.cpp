@@ -306,6 +306,69 @@ void buffers(Fixture &f) {
   c.call<Ack>(BufferClose{id});
   check(c.call<BufferListing>(BufferList{}).buffers.empty(), "close buffer");
 }
+void undo_redo(Fixture &f) {
+  BufferId id;
+  BufferRev rev;
+  std::string path = f.root + "/undo.txt";
+  {
+    Client c(f.socket);
+    auto b = c.call<BufferSnapshot>(BufferOpen{path});
+    id = b.buffer_id;
+    auto edit = [&](size_t a, size_t z, std::string value, size_t p) {
+      rev = c.call<BufferEditResult>(BufferEdit{id, rev, a, z, value, p})
+                .buffer_rev;
+    };
+    rev = b.buffer_rev;
+    edit(0, 0, "a\nβ界\nend", 4);
+    auto offset = [&](size_t line, size_t column) {
+      auto result = c.call<BufferOffset>(BufferPosition{id, line, column});
+      check(result.buffer_rev == rev, "index revision");
+      return result.offset;
+    };
+    check(offset(2, 3) == 7 && offset(8, 1) == 11, "UTF-8 line index");
+    rev = c.call<BufferSnapshot>(BufferSave{id, {}}).buffer_rev;
+    edit(1, 8, "!", 2);
+    check(offset(2, 1) == 5, "index after multiline removal");
+    check(std::get<ErrorResponse>(c.request(BufferUndo{id, {1}})).code ==
+              ErrorCode::RevisionConflict,
+          "stale undo");
+    auto restored = c.call<BufferSnapshot>(BufferUndo{id, rev});
+    check(restored.buffer_rev > rev && !restored.dirty &&
+              restored.text == "a\nβ界\nend" &&
+              restored.cursor_byte_offset == 4,
+          "undo to save");
+    rev = restored.buffer_rev;
+    check(offset(3, 1) == 8, "undo restored index");
+    edit(0, 0, "", 0);
+    // Force compaction with both an undo and a redo entry.
+    rev = c.call<BufferSnapshot>(BufferSave{id, {}}).buffer_rev;
+  }
+  f.stop(SIGKILL);
+  f.start();
+  {
+    Client c(f.socket);
+    auto r = c.call<BufferSnapshot>(BufferRedo{id, rev});
+    check(r.buffer_rev > rev && r.text == "a!end" && r.dirty &&
+              r.cursor_byte_offset == 2,
+          "compacted redo");
+    rev = r.buffer_rev;
+  }
+  f.stop(SIGKILL);
+  f.start();
+  Client c(f.socket);
+  auto restored = c.call<BufferSnapshot>(BufferUndo{id, rev});
+  check(!restored.dirty && restored.text == "a\nβ界\nend" &&
+            restored.cursor_byte_offset == 0,
+        "replayed redo and saved marker");
+  auto original = c.call<BufferSnapshot>(BufferUndo{id, restored.buffer_rev});
+  check(original.text.empty() && original.dirty, "undo across save");
+  rev = c.call<BufferEditResult>(
+             BufferEdit{id, original.buffer_rev, 0, 0, "new", 3})
+            .buffer_rev;
+  check(std::get<ErrorResponse>(c.request(BufferRedo{id, rev})).code ==
+            ErrorCode::Missing,
+        "new content clears redo");
+}
 uint64_t hash_bytes(std::string_view data) {
   uint64_t value = 14695981039346656037ull;
   for (unsigned char b : data)
@@ -521,6 +584,8 @@ int main(int argc, char **argv) {
       codec(f);
     else if (suite == "terminal")
       terminal(f, fs::canonical("/proc/self/exe"));
+    else if (suite == "undo_redo")
+      undo_redo(f);
     else if (suite == "buffers")
       buffers(f);
     else if (suite == "reconnect")

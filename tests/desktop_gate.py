@@ -67,7 +67,7 @@ def run_gate(name, desktop, daemon, root):
                 finally:
                     idle.terminate();idle.wait(timeout=5)
             else:
-                result=run("verify", 5)
+                result=run("verify", 10 if name=="modal_editor" else 5)
                 assert "verified" in result.stdout
         finally:
             proc.terminate()

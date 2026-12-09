@@ -1,5 +1,6 @@
 #pragma once
 #include "shared/io.hpp"
+#include <deque>
 #include <map>
 
 namespace side2 {
@@ -7,6 +8,17 @@ class Store {
   std::string dir;
   Fd lock;
   std::map<BufferId, BufferSnapshot> buffers;
+  struct History {
+    std::deque<HistoryDelta> undo, redo;
+    BufferRev content, saved;
+    std::vector<size_t> lines;
+    void remember(HistoryDelta);
+    void index(std::string_view);
+    void splice(const BufferEdit &);
+  };
+  std::map<BufferId, History> histories;
+  void snapshot(BufferSnapshot);
+  void apply_edit(const BufferEdit &, BufferSnapshot);
   uint64_t next_id{1};
   LayoutSnapshot layout_;
   void append(const Message &);
@@ -19,6 +31,9 @@ public:
   const BufferSnapshot &get(BufferId) const;
   std::vector<BufferSummary> list() const;
   BufferEditResult edit(const BufferEdit &);
+  const BufferSnapshot &step(BufferId, BufferRev, bool redo,
+                             bool persist = true);
+  BufferOffset position(const BufferPosition &) const;
   const BufferSnapshot &save(const BufferSave &);
   void close_buffer(BufferId);
   const LayoutSnapshot &layout() const { return layout_; }

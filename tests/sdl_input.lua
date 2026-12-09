@@ -10,7 +10,15 @@ local function event(id,kind)
     e[0].u[0]=kind; e[0].u[4]=id
     return e
 end
+-- SDL may dispatch after this Lua call returns.
+local pending_text={}
 return {
+ text=function(id,value)
+    local e=event(id,0x303)
+    pending_text[#pending_text+1]=value
+    ffi.cast("const char **",e[0].bytes+24)[0]=value
+    assert(ffi.C.SDL_PushEvent(e))
+ end,
  click=function(id,x,y,vw,vh)
     local size=ffi.new("int[2]")
     assert(ffi.C.SDL_GetWindowSize(ffi.C.SDL_GetWindowFromID(id),size,size+1))

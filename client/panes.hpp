@@ -11,6 +11,8 @@ struct Panes {
   bool drives_size = true;
   bool follow = true, save_prompt{};
   std::string filename;
+  BufferId selection_buffer{};
+  size_t selection_start{}, selection_end{};
   void editor(Scene &, Font &, Rect);
   void terminal(Scene &, Font &, Rect);
   void text(std::string_view);
