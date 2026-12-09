@@ -13,7 +13,8 @@ struct Font {
   bool dirty = true;
   void begin_frame();
   float text(Scene *, float x, float y, std::string_view, Tint,
-             bool bold = false, bool italic = false, float max_width = 0);
+             bool bold = false, bool italic = false, float max_width = 0,
+             const std::vector<Tint> *byte_colors = nullptr);
 
 private:
   struct Impl;

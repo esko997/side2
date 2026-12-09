@@ -1,4 +1,5 @@
 #pragma once
+#include "daemon/syntax.hpp"
 #include "shared/io.hpp"
 #include <deque>
 #include <map>
@@ -16,6 +17,7 @@ class Store {
     void index(std::string_view);
     void splice(const BufferEdit &);
   };
+  std::map<BufferId, Syntax> trees;
   std::map<BufferId, History> histories;
   void snapshot(BufferSnapshot);
   void apply_edit(const BufferEdit &, BufferSnapshot);
@@ -26,6 +28,10 @@ class Store {
   void compact();
 
 public:
+  const Syntax &syntax(BufferId id) const {
+    get(id);
+    return trees.at(id);
+  }
   explicit Store(std::string directory);
   const BufferSnapshot &open_buffer(const std::string &path);
   const BufferSnapshot &get(BufferId) const;

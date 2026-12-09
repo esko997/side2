@@ -306,6 +306,54 @@ void buffers(Fixture &f) {
   c.call<Ack>(BufferClose{id});
   check(c.call<BufferListing>(BufferList{}).buffers.empty(), "close buffer");
 }
+void syntax(Fixture &f) {
+  Client c(f.socket);
+  using K = HighlightKind;
+  for (bool lua : {false, true}) {
+    std::string path = f.root + (lua ? "/a.lua" : "/a.cpp");
+    std::string src =
+        lua ? "-- doc\nfunction one() return \"text\" end\nfunction two() end"
+            : "// doc\nconst char* one(){ return \"text\"; }\nint two(){}";
+    std::ofstream(path) << src;
+    auto b = c.call<BufferSnapshot>(BufferOpen{path});
+    auto id = b.buffer_id;
+    auto verify = [&](BufferRev rev, std::string_view word) {
+      auto h = c.call<BufferHighlights>(BufferHighlightsRead{id, 0, 3});
+      check(h.buffer_rev == rev, "highlight revision");
+      auto has = [&](K kind, std::string_view label) {
+        for (auto &v : h.spans)
+          if (v.kind == kind &&
+              src.substr(v.start_byte, v.end_byte - v.start_byte) == label)
+            return true;
+        return false;
+      };
+      check(has(K::Keyword, "return") && has(K::Function, word) &&
+                has(K::String, "\"text\"") &&
+                has(K::Comment, lua ? "-- doc" : "// doc"),
+            "expected syntax colors");
+    };
+    verify(b.buffer_rev, "one");
+    auto first =
+        c.call<BufferOffset>(BufferAstMove{id, 0, AstOp::NextDef}).offset;
+    auto second =
+        c.call<BufferOffset>(BufferAstMove{id, first, AstOp::NextDef}).offset;
+    check(first == 7 && second == src.rfind('\n') + 1 &&
+              c.call<BufferOffset>(BufferAstMove{id, second, AstOp::PrevDef})
+                      .offset == first,
+          "definition motion");
+    auto at = src.find("one");
+    auto r = c.call<BufferEditResult>(
+        BufferEdit{id, b.buffer_rev, at, at + 3, "three", at});
+    src.replace(at, 3, "three");
+    verify(r.buffer_rev, "three");
+    b = c.call<BufferSnapshot>(BufferUndo{id, r.buffer_rev});
+    src = b.text;
+    verify(b.buffer_rev, "one");
+    b = c.call<BufferSnapshot>(BufferRedo{id, b.buffer_rev});
+    src = b.text;
+    verify(b.buffer_rev, "three");
+  }
+}
 void undo_redo(Fixture &f) {
   BufferId id;
   BufferRev rev;
@@ -584,6 +632,8 @@ int main(int argc, char **argv) {
       codec(f);
     else if (suite == "terminal")
       terminal(f, fs::canonical("/proc/self/exe"));
+    else if (suite == "syntax")
+      syntax(f);
     else if (suite == "undo_redo")
       undo_redo(f);
     else if (suite == "buffers")

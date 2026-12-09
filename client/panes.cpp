@@ -167,6 +167,19 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
   size_t offset = 0;
   for (int i = 0; i < editor_top && offset < s.size(); ++i)
     offset = std::min(s.size(), line_end(s, offset) + 1);
+  if (highlights.buffer_id != b.buffer_id ||
+      highlights.buffer_rev != b.buffer_rev || highlight_top != editor_top ||
+      highlight_count != visible + 1) {
+    auto requested = b.buffer_rev;
+    auto result = std::get<BufferHighlights>(ws.request(BufferHighlightsRead{
+        b.buffer_id, uint32_t(editor_top), uint32_t(visible + 1)}));
+    if (result.buffer_rev != requested || requested != b.buffer_rev)
+      return scene.pop();
+    highlights = std::move(result);
+    highlight_top = editor_top;
+    highlight_count = visible + 1;
+  }
+  auto span = highlights.spans.begin();
   for (int row = 0; row <= visible; ++row) {
     auto end = line_end(s, offset);
     float y = box.y + row * f.line;
@@ -183,8 +196,31 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
       scene.rect({box.x - editor_left + left, y, right - left, float(f.line)},
                  0x39546bff);
     }
-    f.text(&scene, box.x - editor_left, y,
-           expand(s.substr(offset, end - offset)), 0xdde4eaff);
+    auto line_text = expand(s.substr(offset, end - offset));
+    constexpr Tint ink = 0xdde4eaff;
+    std::vector<Tint> colors;
+    while (span != highlights.spans.end() && span->end_byte <= offset)
+      ++span;
+    if (span != highlights.spans.end() && span->start_byte < end) {
+      constexpr Tint palette[] = {0xc3a6dfff, 0x94dec3ff, 0x9bc4f0ff,
+                                  0xddc384ff, 0x84948fff, 0xe0a587ff,
+                                  0xa6bcd0ff, 0x9acfd1ff, 0xe4aed0ff};
+      int col = 0;
+      for (size_t i = offset; i < end;) {
+        while (span != highlights.spans.end() && span->end_byte <= i)
+          ++span;
+        Tint tint = span != highlights.spans.end() && span->start_byte <= i
+                        ? palette[unsigned(span->kind)]
+                        : ink;
+        auto n = next(s, i);
+        int width = s[i] == '\t' ? 4 - col % 4 : 1;
+        colors.insert(colors.end(), s[i] == '\t' ? width : n - i, tint);
+        col += width;
+        i = n;
+      }
+    }
+    f.text(&scene, box.x - editor_left, y, line_text, ink, false, false, 0,
+           colors.empty() ? nullptr : &colors);
     if (ws.focus == "editor" && caret_line == row + editor_top)
       scene.rect({box.x + cx - editor_left, y, 2, float(f.line)}, 0x89d6baff);
     if (end == s.size())

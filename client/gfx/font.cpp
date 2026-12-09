@@ -54,6 +54,7 @@ struct Face {
 struct Placement {
   Face *face;
   unsigned glyph;
+  size_t cluster;
   float dx, dy, advance;
 };
 struct Glyph {
@@ -189,8 +190,9 @@ std::vector<Placement> Font::Impl::shape(std::string_view s) {
     auto p = hb_buffer_get_glyph_positions(b, &count);
     for (unsigned i = 0; i < count; ++i) {
       float unit = face->scale / 64.f;
-      placements.push_back({face, info[i].codepoint, p[i].x_offset * unit,
-                            p[i].y_offset * unit, p[i].x_advance * unit});
+      placements.push_back({face, info[i].codepoint, start + info[i].cluster,
+                            p[i].x_offset * unit, p[i].y_offset * unit,
+                            p[i].x_advance * unit});
     }
     hb_buffer_destroy(b);
     start = end;
@@ -198,7 +200,8 @@ std::vector<Placement> Font::Impl::shape(std::string_view s) {
   return placements;
 }
 float Font::text(Scene *scene, float x, float y, std::string_view s, Tint color,
-                 bool bold, bool italic, float max_width) {
+                 bool bold, bool italic, float max_width,
+                 const std::vector<Tint> *byte_colors) {
   const float origin = x;
   // Cache short shaped runs shared by cells and pane labels. Cache entries
   // reference font glyphs, so atlas repacking does not invalidate them.
@@ -230,7 +233,7 @@ float Font::text(Scene *scene, float x, float y, std::string_view s, Tint color,
       constexpr float uv = 1.f / atlas_size;
       Quad q{{std::round(left), std::round(top), w, h},
              {g.x * uv, g.y * uv, (g.x + g.w) * uv, (g.y + g.h) * uv},
-             color,
+             byte_colors ? byte_colors->at(placed.cluster) : color,
              -1,
              italic ? h * .16f : 0};
       scene->add(q);

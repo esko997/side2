@@ -79,9 +79,10 @@ local function action(s,k)
     local t,p=editor.snapshot()
     if s.pending then
         k=s.pending..k;s.pending=nil
-    elseif k=="g" or (s.mode=="NORMAL" and (k=="d" or k=="y")) then
+    elseif k=="g" or (s.mode=="NORMAL" and (k=="d" or k=="y" or k=="c" or k=="[" or k=="]")) then
         s.pending=k;return
     end
+    if k=="]f" or k=="[f" then editor.ast_move(k=="]f" and "next_def" or "prev_def");return end
     local dest=motion(t,p,k)
     if dest then
         move(p,dest)
@@ -89,11 +90,11 @@ local function action(s,k)
         return
     end
     if s.mode=="VISUAL" then
-        if k=="d" or k=="x" or k=="y" then
+        if k=="d" or k=="x" or k=="y" or k=="c" then
             local a,b=selected(s,t,p)
             s.register=t:sub(a+1,b);s.linewise=false
             if k~="y" then editor.replace(a,b,"",a) else move(p,a) end
-            normal(s)
+            normal(s);if k=="c" then s.mode="INSERT" end
         elseif k=="v" then normal(s) end
         return
     end
@@ -111,6 +112,8 @@ local function action(s,k)
         local n=following(t,p)
         s.register=t:sub(p+1,n);s.linewise=false
         editor.replace(p,n,"",n==b and math.max(a,previous(t,p)) or p)
+    elseif k=="cc" then
+        editor.replace(a,b,"",a);s.mode="INSERT"
     elseif k=="dd" or k=="yy" then
         s.register=t:sub(a+1,b);s.linewise=true
         if k=="dd" then
@@ -150,7 +153,9 @@ local function event(s,ev)
             elseif k=="Return" or k=="Keypad Enter" then
                 local cmd,arg=s.command:match("^%s*(%S+)%s*(.-)%s*$")
                 normal(s)
-                if cmd=="w" then editor.save(arg)
+                if cmd=="q" then
+                    if info.dirty then s.message="Save changes before closing" else side2.window.close(ev.window) end
+                elseif cmd=="w" then editor.save(arg)
                 elseif cmd=="e" and arg~="" then editor.open(arg)
                 else s.message="Unknown command" end
             end

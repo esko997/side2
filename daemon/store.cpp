@@ -137,6 +137,7 @@ void Store::snapshot(BufferSnapshot b) {
   }
   if (!b.dirty)
     h.saved = h.content;
+  trees[b.buffer_id].open(b);
   buffers.insert_or_assign(b.buffer_id, std::move(b));
 }
 namespace {
@@ -159,6 +160,7 @@ void Store::apply_edit(const BufferEdit &e, BufferSnapshot next) {
     h.redo.clear();
     h.content = next.buffer_rev;
     h.splice(e);
+    trees.at(e.buffer_id).edit(old, e, next);
   }
   old = std::move(next);
 }
@@ -183,6 +185,7 @@ const BufferSnapshot &Store::step(BufferId id, BufferRev rev, bool redo,
   stack.pop_back();
   h.remember(std::move(back));
   h.splice(edit);
+  trees.at(id).edit(old, edit, next);
   return buffers.at(id) = std::move(next);
 }
 BufferOffset Store::position(const BufferPosition &req) const {
@@ -272,6 +275,7 @@ void Store::recover(int journal_fd) {
     } else if (auto *c = std::get_if<BufferClose>(&msg)) {
       buffers.erase(c->buffer_id);
       histories.erase(c->buffer_id);
+      trees.erase(c->buffer_id);
     } else
       throw Problem(ErrorCode::Io, "unexpected journal record");
     valid += 4 + body.size();
@@ -368,6 +372,7 @@ void Store::close_buffer(BufferId id) {
   append(BufferClose{id});
   buffers.erase(id);
   histories.erase(id);
+  trees.erase(id);
 }
 void Store::layout_set(const std::string &blob) {
   if (blob.size() > 1024 * 1024 || !valid_utf8(blob))

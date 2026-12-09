@@ -328,6 +328,46 @@ struct HistoryDelta {
   std::string replacement;
   FIELDS(buffer_id, redo, content, start, end, cursor, replacement)
 };
+enum class HighlightKind : uint8_t {
+  Keyword,
+  Type,
+  Function,
+  String,
+  Comment,
+  Number,
+  Operator,
+  Property,
+  Constant
+};
+struct HighlightSpan {
+  uint32_t start_byte{}, end_byte{};
+  HighlightKind kind{};
+  FIELDS(start_byte, end_byte, kind)
+};
+struct BufferHighlightsRead {
+  BufferId buffer_id;
+  uint32_t start_line{}, line_count{};
+  FIELDS(buffer_id, start_line, line_count)
+};
+struct BufferHighlights {
+  BufferId buffer_id;
+  BufferRev buffer_rev;
+  std::vector<HighlightSpan> spans;
+  FIELDS(buffer_id, buffer_rev, spans)
+};
+enum class AstOp : uint8_t {
+  NextDef,
+  PrevDef,
+  ParentNode,
+  NextSibling,
+  PrevSibling
+};
+struct BufferAstMove {
+  BufferId buffer_id;
+  uint64_t cursor_byte{};
+  AstOp op{};
+  FIELDS(buffer_id, cursor_byte, op)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -339,7 +379,8 @@ using Message = std::variant<
     BufferEditResult, BufferSave, BufferClose, BufferUpdated, LayoutGet,
     LayoutSnapshot, LayoutSet, LayoutUpdated, Ack, ErrorResponse,
     TerminalBlocksRead, TerminalBlocks, BufferUndo, BufferRedo, BufferPosition,
-    BufferOffset, HistoryCheckpoint, HistoryDelta>;
+    BufferOffset, HistoryCheckpoint, HistoryDelta, BufferHighlightsRead,
+    BufferHighlights, BufferAstMove>;
 struct Packet {
   RequestId request_id;
   Message message;

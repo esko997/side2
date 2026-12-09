@@ -68,6 +68,7 @@ enum Op {
   Blocks,
   Jump,
   RegularFile,
+  AstMove,
   BufferText,
   Replace,
   Select,
@@ -173,6 +174,18 @@ int binding(lua_State *l) {
       lua_pushboolean(l, path.find('\0') == path.npos &&
                              std::filesystem::is_regular_file(path, ec));
       return 1;
+    }
+    case AstMove: {
+      static const char *ops[] = {"next_def",     "prev_def",     "parent",
+                                  "next_sibling", "prev_sibling", nullptr};
+      auto op = AstOp(luaL_checkoption(l, 1, nullptr, ops));
+      auto &b = ws.buffer;
+      auto p = std::get<BufferOffset>(
+          ws.request(BufferAstMove{b.buffer_id, b.cursor_byte_offset, op}));
+      if (p.buffer_rev == b.buffer_rev && p.offset != b.cursor_byte_offset)
+        ws.edit(0, 0, {}, p.offset);
+      u.panes->follow = true;
+      return 0;
     }
     case BufferText:
       push(l, ws.buffer.text);
@@ -583,6 +596,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
   table(L, this, "editor",
         {{"jump", Jump},
          {"is_file", RegularFile},
+         {"ast_move", AstMove},
          {"snapshot", BufferText},
          {"replace", Replace},
          {"select", Select},

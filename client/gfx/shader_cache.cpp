@@ -63,14 +63,18 @@ std::vector<uint32_t> compile(const std::string &path) {
 }
 } // namespace
 const ShaderSource &ShaderCache::get(const std::string &path, int epoch) {
-  auto &s = entries[path];
+  auto source = std::filesystem::path(path);
+  if (source.is_relative() && !std::filesystem::exists(source))
+    source =
+        std::filesystem::read_symlink("/proc/self/exe").parent_path() / source;
+  auto &s = entries[source.string()];
   std::error_code ec;
-  auto m = std::filesystem::last_write_time(path, ec);
+  auto m = std::filesystem::last_write_time(source, ec);
   if (s.epoch != epoch || s.modified != m) {
     s.epoch = epoch;
     s.modified = m;
     try {
-      s.spirv = compile(path);
+      s.spirv = compile(source.string());
       ++s.revision;
       s.diagnostic.clear();
     } catch (const std::exception &e) {

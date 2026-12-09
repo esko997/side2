@@ -8,6 +8,8 @@ struct Panes {
   Workspace &ws;
   Rect editor_box, terminal_box;
   int editor_top{}, editor_left{};
+  BufferHighlights highlights;
+  int highlight_top{-1}, highlight_count{};
   bool drives_size = true;
   bool follow = true, save_prompt{};
   std::string filename;
