@@ -107,6 +107,7 @@ return {
                     info.dirty and "Modified  " or "", path)
         local keymap = side2.ui.mount("keymap",{x=pad,y=h-footer+2,w=math.max(64,math.floor(w/4)),h=footer-4},SIDE2_UI_DIR.."/keymap_modal.lua")
         label(pad+(keymap.width or 80)+pad, h-footer+math.floor(pad/2), info.notice ~= "" and info.notice or status, muted)
+        side2.ui.mount("picker",{x=0,y=0,w=w,h=h})
         if s.crt then d.pop_shader() end
     end,
 }

@@ -47,6 +47,7 @@ function ui.mount(name,r,path)
         current.panes[name]=p
         invoke(p,"init")
     end
+    current.order[#current.order+1]=p
     p.rect=r
     local _,_,_,_,depth=d.clip()
     d.push_clip(r.x,r.y,r.w,r.h)
@@ -68,7 +69,7 @@ end
 function side2_wrap(root)
     local draw,event,reload=root.draw,root.on_event,root.on_reload
     root.draw=function(s,w,h,id)
-        current=window(id);current.hits={};scope=nil
+        current=window(id);current.hits={};current.order={};scope=nil
         for _,p in pairs(current.panes) do p.rect=nil end
         draw(s,w,h,id)
         current.clicked=nil
@@ -88,7 +89,8 @@ function side2_wrap(root)
                 current.pressed=nil
             end
         end
-        for _,p in pairs(current.panes) do
+        for i=#(current.order or {}),1,-1 do
+            local p=current.order[i]
             if p.rect and (not pointer or inside(p.rect,ev.x,ev.y)) and invoke(p,"on_event",ev) then return true end
         end
         return event and event(s,ev)

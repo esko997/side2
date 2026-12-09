@@ -68,6 +68,7 @@ enum Op {
   Blocks,
   Jump,
   RegularFile,
+  SearchOp,
   AstMove,
   BufferText,
   Replace,
@@ -173,6 +174,36 @@ int binding(lua_State *l) {
       std::error_code ec;
       lua_pushboolean(l, path.find('\0') == path.npos &&
                              std::filesystem::is_regular_file(path, ec));
+      return 1;
+    }
+    case SearchOp: {
+      static const char *modes[] = {"files",   "grep",     "symbols",
+                                    "buffers", "sessions", nullptr};
+      WorkspaceSearch req{luaL_optstring(l, 3, "."),
+                          SearchMode(luaL_checkoption(l, 1, nullptr, modes)),
+                          str(l, 2), 50, bool(lua_toboolean(l, 4))};
+      auto result = std::get<WorkspaceSearchResult>(ws.request(req));
+      lua_newtable(l);
+      int i = 0;
+      for (auto &r : result.items) {
+        lua_newtable(l);
+        auto strfield = [&](const char *key, const std::string &v) {
+          push(l, v);
+          lua_setfield(l, -2, key);
+        };
+        auto number = [&](const char *key, double v) {
+          lua_pushnumber(l, v);
+          lua_setfield(l, -2, key);
+        };
+        strfield("label", r.label);
+        strfield("detail", r.detail);
+        strfield("path", r.path);
+        number("line", r.line);
+        number("col", r.col);
+        number("buffer", r.buffer_id.value);
+        number("session", r.session_id.value);
+        lua_rawseti(l, -2, ++i);
+      }
       return 1;
     }
     case AstMove: {
@@ -639,6 +670,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"layout_get", GetLayout},
          {"layout_set", SetLayout},
          {"focus", Focus},
+         {"search", SearchOp},
          {"info", Info}});
   lua_setglobal(L, "side2");
   namespace fs = std::filesystem;

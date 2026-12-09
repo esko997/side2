@@ -1,3 +1,4 @@
+#include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
 #include <array>
@@ -27,6 +28,7 @@ struct Client {
 };
 class Server {
   Store store;
+  Search search;
   std::string path;
   Fd socket_lock, listener, loop, signals;
   bool bound{}, running{true};
@@ -104,7 +106,9 @@ class Server {
       throw Problem(ErrorCode::Version, "send Hello first");
     return std::visit(
         [&]<class T>(T &m) -> Message {
-          if constexpr (std::is_same_v<T, TerminalCreate>) {
+          if constexpr (std::is_same_v<T, WorkspaceSearch>)
+            return search.run(m, store, list());
+          else if constexpr (std::is_same_v<T, TerminalCreate>) {
             if (terminals.size() >= 128)
               throw Problem(ErrorCode::Limit, "terminal limit reached");
             SessionId sid{next_session++};

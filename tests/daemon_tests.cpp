@@ -306,6 +306,31 @@ void buffers(Fixture &f) {
   c.call<Ack>(BufferClose{id});
   check(c.call<BufferListing>(BufferList{}).buffers.empty(), "close buffer");
 }
+void search(Fixture &f) {
+  Client c(f.socket);
+  fs::create_directories(f.root + "/src");
+  std::ofstream(f.root + "/.gitignore") << "ignored*\n";
+  auto path = f.root + "/src/render.cpp";
+  std::ofstream(path) << "// é target\nint render_scene(){return 1;}";
+  std::ofstream(f.root + "/ignored_render") << "target";
+  std::ofstream(f.root + "/renderer_extra.cpp") << "";
+  c.call<BufferSnapshot>(BufferOpen{path});
+  auto find = [&](SearchMode m, std::string q) {
+    return c.call<WorkspaceSearchResult>(WorkspaceSearch{f.root, m, q, 30})
+        .items;
+  };
+  auto files = find(SearchMode::Files, "src/rend");
+  check(files.size() == 1 && files[0].path == path, "fuzzy ranking");
+  check(find(SearchMode::Files, "ignored_render").empty(), "gitignore");
+  auto grep = find(SearchMode::Grep, "target");
+  check(grep.size() == 1 && grep[0].path == path && grep[0].line == 1 &&
+            grep[0].col == 6,
+        "grep Unicode column");
+  auto syms = find(SearchMode::Symbols, "rscene");
+  check(syms.size() == 1 && syms[0].label == "render_scene" &&
+            syms[0].line == 2,
+        "AST symbols");
+}
 void syntax(Fixture &f) {
   Client c(f.socket);
   using K = HighlightKind;
@@ -628,7 +653,9 @@ int main(int argc, char **argv) {
         "usage: side2_daemon_tests suite daemon-path [desktop-path ui-script]");
     Fixture f(fs::absolute(argv[2]));
     std::string suite = argv[1];
-    if (suite == "codec")
+    if (suite == "search")
+      search(f);
+    else if (suite == "codec")
       codec(f);
     else if (suite == "terminal")
       terminal(f, fs::canonical("/proc/self/exe"));

@@ -368,6 +368,27 @@ struct BufferAstMove {
   AstOp op{};
   FIELDS(buffer_id, cursor_byte, op)
 };
+enum class SearchMode : uint8_t { Files, Grep, Symbols, Buffers, Sessions };
+struct WorkspaceSearch {
+  std::string root_dir;
+  SearchMode mode{};
+  std::string query;
+  uint32_t max_results{50};
+  bool scan_workspace{};
+  FIELDS(root_dir, mode, query, max_results, scan_workspace)
+};
+struct SearchItem {
+  std::string label, detail, path;
+  uint32_t line{1}, col{1};
+  SessionId session_id;
+  BufferId buffer_id;
+  int32_t score{};
+  FIELDS(label, detail, path, line, col, session_id, buffer_id, score)
+};
+struct WorkspaceSearchResult {
+  std::vector<SearchItem> items;
+  FIELDS(items)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -380,7 +401,7 @@ using Message = std::variant<
     LayoutSnapshot, LayoutSet, LayoutUpdated, Ack, ErrorResponse,
     TerminalBlocksRead, TerminalBlocks, BufferUndo, BufferRedo, BufferPosition,
     BufferOffset, HistoryCheckpoint, HistoryDelta, BufferHighlightsRead,
-    BufferHighlights, BufferAstMove>;
+    BufferHighlights, BufferAstMove, WorkspaceSearch, WorkspaceSearchResult>;
 struct Packet {
   RequestId request_id;
   Message message;
