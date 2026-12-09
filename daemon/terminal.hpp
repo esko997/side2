@@ -1,0 +1,48 @@
+#pragma once
+#include "shared/io.hpp"
+#include <deque>
+#include <ghostty/vt.h>
+
+namespace side2 {
+class Terminal {
+  GhosttyTerminal vt{};
+  GhosttyRenderState render{};
+  GhosttyRenderStateRowIterator iter{};
+  GhosttyKeyEncoder encoder{};
+  GhosttyKeyEvent event{};
+  TerminalFrame screen;
+  std::deque<TerminalFrame> ring;
+  struct CommandBlock {
+    Generation start, end;
+    std::optional<Generation> input_start, output_start;
+    std::optional<int32_t> status;
+    bool complete{};
+  };
+  std::deque<CommandBlock> commands;
+  std::string input;
+  std::vector<TerminalSignal> signals;
+  Row read_row(uint32_t y, GhosttyPointTag tag) const;
+  void add_signal(SignalKind kind, std::optional<int32_t> status = {},
+                  std::string title = {}, std::string body = {});
+
+public:
+  TerminalSummary summary;
+  Fd master;
+  pid_t pid{-1};
+  Terminal(SessionId id, const TerminalCreate &, DaemonId,
+           const std::string &socket);
+  ~Terminal();
+  Terminal(const Terminal &) = delete;
+  void feed(std::span<const uint8_t>);
+  std::optional<TerminalFrame> capture();
+  TerminalFrame attach(Generation seen) const;
+  std::vector<TerminalSignal> take_signals();
+  ScrollbackRows history(const TerminalScrollbackRead &) const;
+  void resize(const TerminalResize &);
+  void queue(std::string_view bytes);
+  void key(const TerminalKeyEvent &);
+  bool wants_write() const { return !input.empty(); }
+  void flush();
+  void send_signal(int sig);
+};
+} // namespace side2

@@ -1,0 +1,13 @@
+.tools/
+build/
+cmake-build-*/
+spikes/*/build/
+spikes/*/.zig-cache/
+spikes/*/zig-out/
+spikes/phase0-hooks/logs/
+spikes/phase0-hooks/sandbox/
+*.o
+*.a
+*.swp
+.DS_Store
+compile_commands.json

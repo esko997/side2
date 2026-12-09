@@ -1,0 +1,418 @@
+#include "daemon/store.hpp"
+#include "daemon/terminal.hpp"
+#include <array>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <set>
+#include <sys/epoll.h>
+#include <sys/random.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+namespace side2 {
+namespace {
+constexpr size_t queue_limit = 24 * 1024 * 1024;
+struct Client {
+  Fd socket;
+  bool ready{}, drop{}, closing{};
+  Bytes incoming;
+  std::deque<std::shared_ptr<const Bytes>> outgoing;
+  size_t offset{}, queued{};
+  std::set<SessionId> attached;
+};
+class Server {
+  Store store;
+  std::string path;
+  Fd socket_lock, listener, loop, signals;
+  bool bound{}, running{true};
+  DaemonId id;
+  uint64_t next_session{1};
+  std::map<int, Client> clients;
+  std::map<SessionId, std::unique_ptr<Terminal>> terminals;
+  std::map<int, SessionId> masters;
+  std::map<SessionId, TerminalExited> pending_exit;
+  void watch(int fd, uint32_t events, int op = EPOLL_CTL_MOD) {
+    epoll_event e{};
+    e.events = events;
+    e.data.fd = fd;
+    sys_check(epoll_ctl(loop.fd, op, fd, &e) == 0, "epoll_ctl");
+  }
+  void arm(Client &c) {
+    watch(c.socket.fd, (c.closing ? 0u : (EPOLLIN | EPOLLRDHUP)) |
+                           (!c.outgoing.empty() ? EPOLLOUT : 0u));
+  }
+  void enqueue(Client &c, std::shared_ptr<const Bytes> data) {
+    if (c.drop || c.closing)
+      return;
+    if (data->size() > queue_limit - c.queued) {
+      c.drop = true;
+      return;
+    }
+    c.queued += data->size();
+    bool first = c.outgoing.empty();
+    c.outgoing.push_back(std::move(data));
+    if (first)
+      arm(c);
+  }
+  void emit(const Message &m, std::optional<SessionId> session = {}) {
+    std::shared_ptr<const Bytes> blob;
+    for (auto &[fd, c] : clients)
+      if (c.ready && !c.drop && (!session || c.attached.contains(*session))) {
+        if (!blob)
+          blob = std::make_shared<const Bytes>(encode({{}, m}));
+        enqueue(c, blob);
+      }
+  }
+  Terminal &term(SessionId sid) {
+    auto it = terminals.find(sid);
+    if (it == terminals.end())
+      throw Problem(ErrorCode::Missing, "unknown terminal");
+    return *it->second;
+  }
+  auto list() const {
+    std::vector<TerminalSummary> out;
+    for (auto &[sid, t] : terminals)
+      out.push_back(t->summary);
+    return out;
+  }
+  void arm(Terminal &t) {
+    if (t.master.fd >= 0)
+      watch(t.master.fd, EPOLLIN | (t.wants_write() ? EPOLLOUT : 0u));
+  }
+  void publish(Terminal &t) {
+    if (auto frame = t.capture())
+      emit(*frame, t.summary.session_id);
+    for (auto &s : t.take_signals())
+      emit(s, t.summary.session_id);
+  }
+  Message handle(Client &c, Message &message) {
+    if (auto *h = std::get_if<Hello>(&message)) {
+      if (h->version != protocol_version)
+        throw Problem(ErrorCode::Version, "unsupported protocol version");
+      if (c.ready)
+        throw Problem(ErrorCode::Invalid, "duplicate Hello");
+      c.ready = true;
+      return Welcome{id, protocol_version, list(), store.list(),
+                     store.layout()};
+    }
+    if (!c.ready)
+      throw Problem(ErrorCode::Version, "send Hello first");
+    return std::visit(
+        [&]<class T>(T &m) -> Message {
+          if constexpr (std::is_same_v<T, TerminalCreate>) {
+            if (terminals.size() >= 128)
+              throw Problem(ErrorCode::Limit, "terminal limit reached");
+            SessionId sid{next_session++};
+            auto obj = std::make_unique<Terminal>(sid, m, id, path);
+            auto &t = *obj;
+            watch(t.master.fd, EPOLLIN, EPOLL_CTL_ADD);
+            masters.emplace(t.master.fd, sid);
+            terminals.emplace(sid, std::move(obj));
+            c.attached.insert(sid);
+            return TerminalCreated{sid, t.attach({})};
+          } else if constexpr (std::is_same_v<T, TerminalList>)
+            return TerminalListing{list()};
+          else if constexpr (std::is_same_v<T, TerminalAttach>) {
+            auto frame = term(m.session_id).attach(m.last_seen_generation);
+            c.attached.insert(m.session_id);
+            return frame;
+          } else if constexpr (std::is_same_v<T, TerminalDetach>) {
+            c.attached.erase(m.session_id);
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, TerminalInputBytes> ||
+                               std::is_same_v<T, TerminalKeyEvent>) {
+            auto &t = term(m.session_id);
+            if constexpr (std::is_same_v<T, TerminalKeyEvent>)
+              t.key(m);
+            else
+              t.queue(m.bytes);
+            t.flush();
+            arm(t);
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, TerminalScrollbackRead>)
+            return term(m.session_id).history(m);
+          else if constexpr (std::is_same_v<T, TerminalResize>) {
+            auto &t = term(m.session_id);
+            t.resize(m);
+            publish(t);
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, TerminalClose>) {
+            auto &t = term(m.session_id);
+            if (m.signal < 0 || m.signal >= NSIG)
+              throw Problem(ErrorCode::Invalid, "invalid signal");
+            if (t.summary.alive)
+              t.send_signal(m.signal ? m.signal : SIGHUP);
+            else {
+              for (auto &[fd, p] : clients)
+                p.attached.erase(m.session_id);
+              terminals.erase(m.session_id);
+            }
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, BufferOpen>)
+            return store.open_buffer(m.path);
+          else if constexpr (std::is_same_v<T, BufferGet>)
+            return store.get(m.buffer_id);
+          else if constexpr (std::is_same_v<T, BufferList>)
+            return BufferListing{store.list()};
+          else if constexpr (std::is_same_v<T, BufferEdit>) {
+            auto result = store.edit(m);
+            if (result.ok)
+              emit(BufferUpdated{m.buffer_id, result.buffer_rev,
+                                 store.get(m.buffer_id).dirty,
+                                 m.new_cursor_byte_offset, m.start_byte,
+                                 m.end_byte, m.replacement_utf8});
+            return result;
+          } else if constexpr (std::is_same_v<T, BufferSave>) {
+            auto &b = store.save(m);
+            emit(BufferUpdated{b.buffer_id,
+                               b.buffer_rev,
+                               false,
+                               b.cursor_byte_offset,
+                               0,
+                               0,
+                               {}});
+            return b;
+          } else if constexpr (std::is_same_v<T, BufferClose>) {
+            store.close_buffer(m.buffer_id);
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, LayoutGet>)
+            return store.layout();
+          else if constexpr (std::is_same_v<T, LayoutSet>) {
+            store.layout_set(m.blob);
+            emit(LayoutUpdated{store.layout()});
+            return store.layout();
+          } else
+            throw Problem(ErrorCode::Invalid, "expected request opcode");
+        },
+        message);
+  }
+  void read_client(Client &c) {
+    uint8_t block[32768];
+    auto n = recv(c.socket.fd, block, sizeof block, 0);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN))
+      return;
+    if (n <= 0) {
+      c.closing = true;
+      if (n < 0 || c.outgoing.empty())
+        c.drop = true;
+      else
+        arm(c);
+      return;
+    }
+    c.incoming.insert(c.incoming.end(), block, block + n);
+    size_t offset = 0;
+    try {
+      while (!c.drop && c.incoming.size() - offset >= 4) {
+        auto data = std::span(c.incoming).subspan(offset);
+        size_t size = payload_size(data);
+        if (data.size() < size + 4)
+          break;
+        auto packet = decode(data.subspan(4, size));
+        offset += 4 + size;
+        try {
+          if (!packet.request_id.value)
+            throw Problem(ErrorCode::Invalid, "request ID zero reserved");
+          packet.message = handle(c, packet.message);
+        } catch (const Problem &e) {
+          packet.message = ErrorResponse{e.code, e.what()};
+        } catch (const std::system_error &e) {
+          packet.message = ErrorResponse{ErrorCode::Io, e.what()};
+        }
+        enqueue(c, std::make_shared<const Bytes>(encode(packet)));
+      }
+    } catch (const Problem &e) {
+      enqueue(c, std::make_shared<const Bytes>(
+                     encode({{}, ErrorResponse{e.code, e.what()}})));
+      c.closing = true;
+      arm(c);
+    }
+    c.incoming.erase(c.incoming.begin(), c.incoming.begin() + offset);
+  }
+  void write_client(Client &c) {
+    size_t budget = 256 * 1024;
+    while (budget && !c.outgoing.empty()) {
+      auto &b = *c.outgoing.front();
+      auto n = send(c.socket.fd, b.data() + c.offset,
+                    std::min(budget, b.size() - c.offset), MSG_NOSIGNAL);
+      if (n < 0 && (errno == EAGAIN || errno == EINTR))
+        break;
+      if (n <= 0) {
+        c.drop = true;
+        return;
+      }
+      budget -= n;
+      c.offset += n;
+      c.queued -= n;
+      if (c.offset == b.size()) {
+        c.offset = 0;
+        c.outgoing.pop_front();
+      }
+    }
+    if (c.closing && c.outgoing.empty())
+      c.drop = true;
+    else
+      arm(c);
+  }
+  void accept_client() {
+    Fd s(accept4(listener.fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+    if (s.fd < 0 && (errno == EINTR || errno == EAGAIN))
+      return;
+    sys_check(s.fd >= 0, "accept");
+    if (clients.size() >= 64 || !peer_is(s.fd, geteuid()))
+      return;
+    int fd = s.fd;
+    watch(fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
+    clients.emplace(fd, Client{std::move(s)});
+  }
+  void finish(Terminal &t) {
+    auto sid = t.summary.session_id;
+    auto it = pending_exit.find(sid);
+    if (t.master.fd >= 0 || it == pending_exit.end())
+      return;
+    t.summary.alive = false;
+    t.summary.exit_status = it->second.term_signal
+                                ? 128 + it->second.term_signal
+                                : it->second.exit_code;
+    emit(it->second, sid);
+    pending_exit.erase(it);
+  }
+  void handle_pty(int fd, uint32_t events) {
+    auto &t = term(masters.at(fd));
+    if (events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
+      uint8_t data[16384];
+      auto n = read(fd, data, sizeof data);
+      if (n > 0) {
+        t.feed({data, size_t(n)});
+        publish(t);
+      } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+        masters.erase(fd);
+        t.master = Fd{};
+        finish(t);
+        return;
+      }
+    }
+    if (events & EPOLLOUT)
+      t.flush();
+    arm(t);
+  }
+  void handle_signal() {
+    signalfd_siginfo s{};
+    if (read(signals.fd, &s, sizeof s) != sizeof s)
+      return;
+    if (s.ssi_signo != SIGCHLD) {
+      running = false;
+      return;
+    }
+    int status;
+    pid_t pid;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+      for (auto &[sid, t] : terminals)
+        if (t->pid == pid) {
+          t->pid = -1;
+          pending_exit[sid] =
+              TerminalExited{sid, WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                             WIFSIGNALED(status) ? WTERMSIG(status) : 0};
+          finish(*t);
+          break;
+        }
+  }
+
+public:
+  Server(std::string socket_path, std::string state)
+      : store(std::move(state)), path(std::move(socket_path)) {
+    sys_check(getrandom(&id.value, sizeof id.value, 0) == sizeof id.value,
+              "daemon id");
+    auto address_ = address(path);
+    private_directory(std::filesystem::path(path).parent_path().string());
+    socket_lock = lock_file(path + ".lock");
+    struct stat s{};
+    if (lstat(path.c_str(), &s) == 0) {
+      if (!S_ISSOCK(s.st_mode) || s.st_uid != geteuid())
+        throw Problem(ErrorCode::Invalid,
+                      "existing path is not an owned socket");
+      sys_check(unlink(path.c_str()) == 0, "remove stale socket");
+    }
+    listener =
+        Fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    sys_check(listener.fd >= 0, "socket");
+    sys_check(bind(listener.fd, (sockaddr *)&address_, sizeof address_) == 0,
+              "bind");
+    bound = true;
+    sys_check(chmod(path.c_str(), 0600) == 0 && listen(listener.fd, 32) == 0,
+              "listen");
+    sigset_t mask;
+    sigemptyset(&mask);
+    for (int sig : {SIGTERM, SIGINT, SIGCHLD})
+      sigaddset(&mask, sig);
+    sys_check(sigprocmask(SIG_BLOCK, &mask, nullptr) == 0, "mask signals");
+    signals = Fd(signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK));
+    loop = Fd(epoll_create1(EPOLL_CLOEXEC));
+    sys_check(loop.fd >= 0 && signals.fd >= 0, "event loop");
+    watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
+    watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
+  }
+  ~Server() {
+    if (bound)
+      unlink(path.c_str());
+  }
+  void run() {
+    std::array<epoll_event, 64> events;
+    while (running) {
+      int n = epoll_wait(loop.fd, events.data(), events.size(), -1);
+      if (n < 0 && errno == EINTR)
+        continue;
+      sys_check(n >= 0, "epoll_wait");
+      for (int i = 0; i < n && running; i++) {
+        int fd = events[i].data.fd;
+        auto flags = events[i].events;
+        if (fd == listener.fd)
+          accept_client();
+        else if (fd == signals.fd)
+          handle_signal();
+        else if (masters.contains(fd))
+          handle_pty(fd, flags);
+        else if (auto it = clients.find(fd); it != clients.end()) {
+          auto &c = it->second;
+          if (!c.drop && !c.closing && (flags & (EPOLLIN | EPOLLRDHUP)))
+            read_client(c);
+          if (!c.drop && (flags & EPOLLOUT))
+            write_client(c);
+          if (flags & (EPOLLHUP | EPOLLERR))
+            c.drop = true;
+        }
+      }
+      std::erase_if(clients,
+                    [](const auto &entry) { return entry.second.drop; });
+    }
+  }
+};
+} // namespace
+} // namespace side2
+int main(int argc, char **argv) {
+  try {
+    auto path = side2::default_socket(), state = side2::default_state();
+    for (int i = 1; i < argc; i++) {
+      std::string opt = argv[i];
+      if (i + 1 >= argc)
+        throw std::runtime_error("expected path");
+      if (opt == "--socket")
+        path = argv[++i];
+      else if (opt == "--state-dir")
+        state = argv[++i];
+      else
+        throw std::runtime_error("unknown option " + opt);
+    }
+    side2::Server server(std::filesystem::absolute(path),
+                         std::filesystem::absolute(state));
+    server.run();
+    return 0;
+  } catch (const std::exception &e) {
+    std::cerr << "side2d: " << e.what() << '\n';
+    return 1;
+  }
+}

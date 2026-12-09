@@ -1,0 +1,297 @@
+#pragma once
+#include <compare>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <variant>
+#include <vector>
+
+namespace side2 {
+constexpr uint16_t protocol_version = 1;
+constexpr size_t max_frame = 16 * 1024 * 1024;
+using Bytes = std::vector<uint8_t>;
+#define FIELDS(...)                                                            \
+  auto fields() { return std::tie(__VA_ARGS__); }                              \
+  auto fields() const { return std::tie(__VA_ARGS__); }
+template <class Tag> struct Id {
+  uint64_t value{};
+  auto operator<=>(const Id &) const = default;
+  FIELDS(value)
+};
+using DaemonId = Id<struct DaemonTag>;
+using SessionId = Id<struct SessionTag>;
+using BufferId = Id<struct BufferTag>;
+using Generation = Id<struct GenerationTag>;
+using BufferRev = Id<struct BufferRevTag>;
+using RequestId = Id<struct RequestTag>;
+
+enum class ErrorCode : uint8_t {
+  Invalid,
+  Version,
+  Missing,
+  RevisionConflict,
+  Limit,
+  Io
+};
+struct Problem : std::runtime_error {
+  ErrorCode code;
+  Problem(ErrorCode code, const std::string &text)
+      : std::runtime_error(text), code(code) {}
+};
+enum class ColorTag : uint8_t { Default, Palette, RGB };
+struct Color {
+  ColorTag tag{};
+  uint8_t index{}, r{}, g{}, b{};
+  FIELDS(tag, index, r, g, b)
+};
+enum Attr : uint8_t {
+  Bold = 1,
+  Italic = 2,
+  Inverse = 4,
+  Strike = 8,
+  Faint = 16
+};
+struct Cell {
+  std::vector<uint32_t> grapheme;
+  Color fg, bg;
+  uint8_t attrs{}, underline{},
+      wide{}; // underline/wide use the pinned Ghostty enum values.
+  FIELDS(grapheme, fg, bg, attrs, underline, wide)
+};
+struct Row {
+  uint32_t y{};
+  std::vector<Cell> cells;
+  FIELDS(y, cells)
+};
+struct Cursor {
+  uint16_t x{}, y{};
+  bool visible{};
+  uint8_t style{};
+  FIELDS(x, y, visible, style)
+};
+struct TerminalSummary {
+  SessionId session_id;
+  uint16_t cols{}, rows{};
+  bool alive{};
+  int32_t exit_status{-1};
+  Generation generation;
+  FIELDS(session_id, cols, rows, alive, exit_status, generation)
+};
+struct BufferSummary {
+  BufferId buffer_id;
+  std::string path;
+  BufferRev buffer_rev;
+  bool dirty{};
+  FIELDS(buffer_id, path, buffer_rev, dirty)
+};
+struct LayoutSnapshot {
+  uint64_t layout_rev{};
+  std::string blob;
+  FIELDS(layout_rev, blob)
+};
+struct Hello {
+  uint16_t version{protocol_version};
+  std::string client_name;
+  FIELDS(version, client_name)
+};
+struct Welcome {
+  DaemonId daemon_id;
+  uint16_t version{protocol_version};
+  std::vector<TerminalSummary> terminals;
+  std::vector<BufferSummary> buffers;
+  LayoutSnapshot layout;
+  FIELDS(daemon_id, version, terminals, buffers, layout)
+};
+struct TerminalCreate {
+  uint16_t cols{80}, rows{24};
+  std::string cwd;
+  std::vector<std::string> argv;
+  FIELDS(cols, rows, cwd, argv)
+};
+struct TerminalFrame {
+  SessionId session_id;
+  Generation generation;
+  bool is_full_snapshot{};
+  uint16_t cols{}, rows{};
+  uint8_t active_screen{};
+  Cursor cursor;
+  std::vector<Row> changed;
+  FIELDS(session_id, generation, is_full_snapshot, cols, rows, active_screen,
+         cursor, changed)
+};
+struct TerminalCreated {
+  SessionId session_id;
+  TerminalFrame frame;
+  FIELDS(session_id, frame)
+};
+struct TerminalList {
+  FIELDS()
+};
+struct TerminalListing {
+  std::vector<TerminalSummary> terminals;
+  FIELDS(terminals)
+};
+struct TerminalAttach {
+  SessionId session_id;
+  Generation last_seen_generation;
+  FIELDS(session_id, last_seen_generation)
+};
+struct TerminalDetach {
+  SessionId session_id;
+  FIELDS(session_id)
+};
+struct TerminalInputBytes {
+  SessionId session_id;
+  std::string bytes;
+  FIELDS(session_id, bytes)
+};
+struct TerminalKeyEvent {
+  SessionId session_id;
+  uint32_t key{};
+  uint8_t action{1};
+  uint16_t mods{};
+  std::string utf8;
+  FIELDS(session_id, key, action, mods, utf8)
+};
+struct TerminalResize {
+  SessionId session_id;
+  uint16_t cols{}, rows{}, cell_w_px{}, cell_h_px{};
+  FIELDS(session_id, cols, rows, cell_w_px, cell_h_px)
+};
+struct TerminalScrollbackRead {
+  SessionId session_id;
+  uint32_t start_row{}, max_rows{};
+  FIELDS(session_id, start_row, max_rows)
+};
+struct ScrollbackRows {
+  SessionId session_id;
+  uint64_t total{};
+  std::vector<Row> rows;
+  FIELDS(session_id, total, rows)
+};
+struct TerminalClose {
+  SessionId session_id;
+  int32_t signal{};
+  FIELDS(session_id, signal)
+};
+enum class SignalKind : uint8_t {
+  PromptStart,
+  InputStart,
+  OutputStart,
+  CommandEnd,
+  Notification,
+  Bell
+};
+struct TerminalSignal {
+  SessionId session_id;
+  Generation generation;
+  SignalKind kind{};
+  std::optional<int32_t> exit_code;
+  std::string title, body;
+  FIELDS(session_id, generation, kind, exit_code, title, body)
+};
+struct TerminalExited {
+  SessionId session_id;
+  int32_t exit_code{}, term_signal{};
+  FIELDS(session_id, exit_code, term_signal)
+};
+struct BufferOpen {
+  std::string path;
+  FIELDS(path)
+};
+struct BufferList {
+  FIELDS()
+};
+struct BufferListing {
+  std::vector<BufferSummary> buffers;
+  FIELDS(buffers)
+};
+struct BufferGet {
+  BufferId buffer_id;
+  FIELDS(buffer_id)
+};
+struct BufferSnapshot {
+  BufferId buffer_id;
+  std::string path, text;
+  BufferRev buffer_rev;
+  bool dirty{};
+  uint64_t cursor_byte_offset{};
+  FIELDS(buffer_id, path, text, buffer_rev, dirty, cursor_byte_offset)
+};
+struct BufferEdit {
+  BufferId buffer_id;
+  BufferRev base_rev;
+  uint64_t start_byte{}, end_byte{};
+  std::string replacement_utf8;
+  uint64_t new_cursor_byte_offset{};
+  FIELDS(buffer_id, base_rev, start_byte, end_byte, replacement_utf8,
+         new_cursor_byte_offset)
+};
+struct BufferEditResult {
+  bool ok{};
+  BufferRev buffer_rev;
+  std::optional<ErrorCode> error;
+  FIELDS(ok, buffer_rev, error)
+}; // false = revision conflict
+struct BufferSave {
+  BufferId buffer_id;
+  std::string path;
+  FIELDS(buffer_id, path)
+};
+struct BufferClose {
+  BufferId buffer_id;
+  FIELDS(buffer_id)
+};
+struct BufferUpdated {
+  BufferId buffer_id;
+  BufferRev buffer_rev;
+  bool dirty{};
+  uint64_t cursor_byte_offset{}, start_byte{}, end_byte{};
+  std::string replacement_utf8;
+  FIELDS(buffer_id, buffer_rev, dirty, cursor_byte_offset, start_byte, end_byte,
+         replacement_utf8)
+};
+struct LayoutGet {
+  FIELDS()
+};
+struct LayoutSet {
+  std::string blob;
+  FIELDS(blob)
+};
+struct LayoutUpdated {
+  LayoutSnapshot layout;
+  FIELDS(layout)
+};
+struct Ack {
+  FIELDS()
+};
+struct ErrorResponse {
+  ErrorCode code{};
+  std::string message;
+  FIELDS(code, message)
+};
+// The zero-based position is the v1 wire opcode. Append new types or bump the
+// version.
+using Message = std::variant<
+    Hello, Welcome, TerminalCreate, TerminalCreated, TerminalList,
+    TerminalListing, TerminalAttach, TerminalDetach, TerminalInputBytes,
+    TerminalKeyEvent, TerminalResize, TerminalScrollbackRead, ScrollbackRows,
+    TerminalClose, TerminalFrame, TerminalSignal, TerminalExited, BufferOpen,
+    BufferList, BufferListing, BufferGet, BufferSnapshot, BufferEdit,
+    BufferEditResult, BufferSave, BufferClose, BufferUpdated, LayoutGet,
+    LayoutSnapshot, LayoutSet, LayoutUpdated, Ack, ErrorResponse>;
+struct Packet {
+  RequestId request_id;
+  Message message;
+};
+#undef FIELDS
+Bytes encode(
+    const Packet &); // Includes length prefix. Pushes use request ID zero.
+Packet decode(std::span<const uint8_t> payload); // Excludes prefix.
+uint32_t payload_size(std::span<const uint8_t> prefix);
+bool valid_utf8(std::string_view);
+} // namespace side2

@@ -1,0 +1,239 @@
+#include "daemon/store.hpp"
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <sys/stat.h>
+
+namespace side2 {
+namespace fs = std::filesystem;
+namespace {
+constexpr size_t text_limit = 8 * 1024 * 1024;
+void write_all(int fd, std::span<const uint8_t> b) {
+  while (!b.empty()) {
+    auto n = write(fd, b.data(), b.size());
+    if (n < 0 && errno == EINTR)
+      continue;
+    sys_check(n > 0, "write");
+    b = b.subspan(n);
+  }
+}
+std::string checked_path(const std::string &p) {
+  if (p.empty() || p.size() > 4096 || p.find('\0') != p.npos || !valid_utf8(p))
+    throw Problem(ErrorCode::Invalid, "invalid path");
+  return fs::weakly_canonical(fs::absolute(p)).string();
+}
+void sync_directory(const fs::path &p) {
+  Fd d(::open(p.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+  sys_check(d.fd >= 0, "open directory");
+  sys_check(fsync(d.fd) == 0, "fsync directory");
+}
+void atomic_file(const fs::path &target,
+                 const std::function<void(int)> &writer) {
+  auto temp = (target.parent_path() / ".side2-write-XXXXXX").string();
+  Fd f(mkostemp(temp.data(), O_CLOEXEC));
+  sys_check(f.fd >= 0, "mkstemp");
+  try {
+    struct stat s{};
+    if (stat(target.c_str(), &s) == 0) {
+      if (!S_ISREG(s.st_mode))
+        throw Problem(ErrorCode::Invalid, "expected regular file");
+      sys_check(fchmod(f.fd, s.st_mode & 0777) == 0, "preserve mode");
+    }
+    writer(f.fd);
+    sys_check(fsync(f.fd) == 0, "fsync temp");
+    sys_check(rename(temp.c_str(), target.c_str()) == 0, "rename");
+    sync_directory(target.parent_path());
+  } catch (...) {
+    unlink(temp.c_str());
+    throw;
+  }
+}
+std::string read_text(const std::string &path) {
+  Fd f(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+  if (f.fd < 0 && errno == ENOENT)
+    return {};
+  sys_check(f.fd >= 0, "open text");
+  struct stat s{};
+  sys_check(fstat(f.fd, &s) == 0, "stat text");
+  if (!S_ISREG(s.st_mode) || s.st_size > off_t(text_limit))
+    throw Problem(ErrorCode::Limit, "expected regular file up to 8 MiB");
+  std::string result;
+  char buf[16384];
+  for (;;) {
+    auto n = read(f.fd, buf, sizeof buf);
+    if (n == 0)
+      break;
+    if (n < 0 && errno == EINTR)
+      continue;
+    sys_check(n > 0, "read text");
+    if (result.size() + n > text_limit)
+      throw Problem(ErrorCode::Limit, "file grew past limit");
+    result.append(buf, n);
+  }
+  if (!valid_utf8(result))
+    throw Problem(ErrorCode::Invalid, "file is not UTF-8");
+  return result;
+}
+bool boundary(std::string_view s, uint64_t i) {
+  return i <= s.size() && (i == s.size() || (uint8_t(s[i]) & 0xc0) != 0x80);
+}
+BufferSnapshot edited(const BufferSnapshot &old, const BufferEdit &edit) {
+  if (edit.start_byte > edit.end_byte || !boundary(old.text, edit.start_byte) ||
+      !boundary(old.text, edit.end_byte) || !valid_utf8(edit.replacement_utf8))
+    throw Problem(ErrorCode::Invalid, "invalid UTF-8 edit range");
+  if (old.text.size() - (edit.end_byte - edit.start_byte) +
+          edit.replacement_utf8.size() >
+      text_limit)
+    throw Problem(ErrorCode::Limit, "buffer exceeds 8 MiB");
+  auto out = old;
+  out.text.replace(edit.start_byte, edit.end_byte - edit.start_byte,
+                   edit.replacement_utf8);
+  if (!boundary(out.text, edit.new_cursor_byte_offset))
+    throw Problem(ErrorCode::Invalid, "invalid cursor offset");
+  out.cursor_byte_offset = edit.new_cursor_byte_offset;
+  out.buffer_rev.value++;
+  out.dirty = old.dirty || out.text != old.text;
+  return out;
+}
+} // namespace
+Store::Store(std::string directory) : dir(std::move(directory)) {
+  private_directory(dir);
+  lock = lock_file(dir + "/state.lock");
+  auto journal =
+      Fd(::open((dir + "/buffers.journal").c_str(),
+                O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600));
+  sys_check(journal.fd >= 0, "open journal");
+  sync_directory(dir);
+  recover(journal.fd);
+  std::ifstream file(dir + "/layout", std::ios::binary);
+  if (file) {
+    uint8_t prefix[4];
+    if (!file.read((char *)prefix, 4))
+      throw Problem(ErrorCode::Io, "invalid stored layout");
+    Bytes data(payload_size(prefix));
+    if (!file.read((char *)data.data(), data.size()) || file.peek() != EOF)
+      throw Problem(ErrorCode::Io, "truncated stored layout");
+    layout_ = std::get<LayoutSnapshot>(decode(data).message);
+  }
+}
+void Store::recover(int journal_fd) {
+  std::ifstream in(dir + "/buffers.journal", std::ios::binary);
+  if (!in)
+    throw Problem(ErrorCode::Io, "read journal");
+  off_t valid = 0;
+  for (;;) {
+    uint8_t prefix[4];
+    if (!in.read((char *)prefix, 4))
+      break;
+    Bytes body(payload_size(prefix));
+    if (!in.read((char *)body.data(), body.size()))
+      break;
+    auto msg = decode(body).message;
+    if (auto *s = std::get_if<BufferSnapshot>(&msg)) {
+      next_id = std::max(next_id, s->buffer_id.value + 1);
+      buffers[s->buffer_id] = std::move(*s);
+    } else if (auto *e = std::get_if<BufferEdit>(&msg)) {
+      auto &b = buffers.at(e->buffer_id);
+      if (b.buffer_rev != e->base_rev)
+        throw Problem(ErrorCode::Io, "journal revision mismatch");
+      b = edited(b, *e);
+    } else if (auto *c = std::get_if<BufferClose>(&msg)) {
+      buffers.erase(c->buffer_id);
+    } else
+      throw Problem(ErrorCode::Io, "unexpected journal record");
+    valid += 4 + body.size();
+  }
+  if (in.bad())
+    throw Problem(ErrorCode::Io, "journal read failure");
+  sys_check(ftruncate(journal_fd, valid) == 0, "trim incomplete journal tail");
+}
+void Store::append(const Message &msg) {
+  auto bytes = encode({{}, msg});
+  Fd journal(::open((dir + "/buffers.journal").c_str(),
+                    O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW));
+  sys_check(journal.fd >= 0, "open journal for append");
+  off_t start = lseek(journal.fd, 0, SEEK_END);
+  sys_check(start >= 0, "seek journal");
+  try {
+    write_all(journal.fd, bytes);
+    sys_check(fdatasync(journal.fd) == 0, "sync journal");
+  } catch (...) {
+    if (ftruncate(journal.fd, start) || fdatasync(journal.fd))
+      std::terminate();
+    throw;
+  }
+}
+void Store::compact() {
+  atomic_file(dir + "/buffers.journal", [&](int fd) {
+    for (auto &[id, b] : buffers)
+      write_all(fd, encode({{}, b}));
+  });
+}
+const BufferSnapshot &Store::open_buffer(const std::string &path) {
+  auto canonical = path.empty() ? std::string{} : checked_path(path);
+  if (!canonical.empty())
+    for (auto &[id, b] : buffers)
+      if (b.path == canonical)
+        return b;
+  if (buffers.size() >= 256)
+    throw Problem(ErrorCode::Limit, "too many buffers");
+  BufferSnapshot b{
+      {next_id++}, canonical, canonical.empty() ? "" : read_text(canonical),
+      {1},         false,     0};
+  append(b);
+  return buffers.emplace(b.buffer_id, std::move(b)).first->second;
+}
+const BufferSnapshot &Store::get(BufferId id) const {
+  auto it = buffers.find(id);
+  if (it == buffers.end())
+    throw Problem(ErrorCode::Missing, "unknown buffer");
+  return it->second;
+}
+std::vector<BufferSummary> Store::list() const {
+  std::vector<BufferSummary> out;
+  for (auto &[id, b] : buffers)
+    out.push_back({id, b.path, b.buffer_rev, b.dirty});
+  return out;
+}
+BufferEditResult Store::edit(const BufferEdit &e) {
+  auto &old = get(e.buffer_id);
+  if (old.buffer_rev != e.base_rev)
+    return {false, old.buffer_rev, ErrorCode::RevisionConflict};
+  auto b = edited(old, e);
+  append(e);
+  auto rev = b.buffer_rev;
+  buffers.at(e.buffer_id) = std::move(b);
+  return {true, rev};
+}
+const BufferSnapshot &Store::save(const BufferSave &req) {
+  auto b = get(req.buffer_id);
+  auto path = checked_path(req.path.empty() ? b.path : req.path);
+  for (auto &[id, other] : buffers)
+    if (id != b.buffer_id && other.path == path)
+      throw Problem(ErrorCode::Invalid, "path open in another buffer");
+  atomic_file(path, [&](int fd) {
+    write_all(fd, {(const uint8_t *)b.text.data(), b.text.size()});
+  });
+  b.path = path;
+  b.dirty = false;
+  ++b.buffer_rev.value;
+  append(b);
+  buffers.at(b.buffer_id) = std::move(b);
+  compact();
+  return get(req.buffer_id);
+}
+void Store::close_buffer(BufferId id) {
+  get(id);
+  append(BufferClose{id});
+  buffers.erase(id);
+}
+void Store::layout_set(const std::string &blob) {
+  if (blob.size() > 1024 * 1024 || !valid_utf8(blob))
+    throw Problem(ErrorCode::Invalid, "expected UTF-8 layout up to 1 MiB");
+  LayoutSnapshot next{layout_.layout_rev + 1, blob};
+  auto bytes = encode({{}, next});
+  atomic_file(dir + "/layout", [&](int fd) { write_all(fd, bytes); });
+  layout_ = std::move(next);
+}
+} // namespace side2

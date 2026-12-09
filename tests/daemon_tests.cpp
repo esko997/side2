@@ -1,0 +1,437 @@
+#include "shared/io.hpp"
+#include <chrono>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <ghostty/vt/key/event.h>
+#include <iostream>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <thread>
+
+namespace fs = std::filesystem;
+using namespace side2;
+using namespace std::chrono_literals;
+namespace {
+void check(bool b, const char *msg) {
+  if (!b)
+    throw std::runtime_error(msg);
+}
+struct Fixture {
+  std::string root, socket, daemon;
+  pid_t pid{-1};
+  explicit Fixture(std::string exe) : daemon(std::move(exe)) {
+    std::string tmp = fs::absolute(".side2-test-XXXXXX");
+    check(mkdtemp(tmp.data()), "mkdtemp");
+    root = tmp;
+    socket = root + "/run/side2.sock";
+    try {
+      start();
+    } catch (...) {
+      stop();
+      fs::remove_all(root);
+      throw;
+    }
+  }
+  void start() {
+    pid = fork();
+    sys_check(pid >= 0, "fork daemon");
+    if (pid == 0) {
+      prctl(PR_SET_PDEATHSIG, SIGTERM);
+      execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
+            "--state-dir", (root + "/state").c_str(), nullptr);
+      _exit(127);
+    }
+    for (int i = 0; i < 300; i++) {
+      try {
+        auto s = connect_local(socket);
+        return;
+      } catch (const std::system_error &) {
+      }
+      if (waitpid(pid, nullptr, WNOHANG) == pid) {
+        pid = -1;
+        throw std::runtime_error("daemon exited during startup");
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    throw std::runtime_error("daemon startup timed out");
+  }
+  void stop(int sig = SIGTERM) {
+    if (pid > 0) {
+      kill(pid, sig);
+      while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+      }
+      pid = -1;
+    }
+  }
+  ~Fixture() {
+    stop();
+    fs::remove_all(root);
+  }
+};
+struct Client {
+  Fd fd;
+  uint64_t seq{};
+  Welcome welcome;
+  std::deque<Message> pushes;
+  explicit Client(const std::string &path) : fd(connect_local(path)) {
+    timeval timeout{4, 0};
+    setsockopt(fd.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    welcome = call<Welcome>(Hello{protocol_version, "test"});
+  }
+  Message request(Message m) {
+    send_packet(fd.fd, {{++seq}, std::move(m)});
+    for (;;) {
+      auto p = receive_packet(fd.fd);
+      if (!p.request_id.value) {
+        pushes.push_back(std::move(p.message));
+        continue;
+      }
+      check(p.request_id.value == seq, "request correlation");
+      return std::move(p.message);
+    }
+  }
+  template <class T> T call(Message m) {
+    auto reply = request(std::move(m));
+    if (auto e = std::get_if<ErrorResponse>(&reply))
+      throw std::runtime_error("daemon error: " + e->message);
+    return std::get<T>(std::move(reply));
+  }
+  template <class T, class Pred> T push(Pred match) {
+    for (;;) {
+      for (auto it = pushes.begin(); it != pushes.end(); ++it)
+        if (auto p = std::get_if<T>(&*it); p && match(*p)) {
+          auto found = std::move(*p);
+          pushes.erase(it);
+          return found;
+        }
+      auto p = receive_packet(fd.fd);
+      check(!p.request_id.value, "push request ID");
+      pushes.push_back(std::move(p.message));
+    }
+  }
+};
+std::string ascii(const Row &row) {
+  std::string s;
+  for (auto &c : row.cells)
+    s += c.grapheme.empty()    ? ' '
+         : c.grapheme[0] < 128 ? char(c.grapheme[0])
+                               : '?';
+  return s;
+}
+bool contains(const TerminalFrame &frame, const std::string &text) {
+  for (auto &row : frame.changed)
+    if (ascii(row).find(text) != std::string::npos)
+      return true;
+  return false;
+}
+TerminalFrame see(Client &c, const std::string &s) {
+  return c.push<TerminalFrame>([&](auto &f) { return contains(f, s); });
+}
+void codec(Fixture &f) {
+  Packet p{{42}, TerminalInputBytes{{9}, std::string("a\0b", 3)}};
+  auto wire = encode(p);
+  check(payload_size(wire) == wire.size() - 4, "prefix");
+  auto copy = decode(std::span(wire).subspan(4));
+  check(encode(copy) == wire, "round trip");
+  auto fd = connect_local(f.socket);
+  check(peer_is(fd.fd, geteuid()) && !peer_is(fd.fd, geteuid() + 1),
+        "kernel uid");
+  struct stat s{};
+  stat(f.socket.c_str(), &s);
+  check((s.st_mode & 0777) == 0600, "socket permissions");
+  stat((f.root + "/run").c_str(), &s);
+  check((s.st_mode & 0777) == 0700, "socket directory permissions");
+  wire = encode({{2}, Hello{77, "bad"}});
+  for (auto byte : wire)
+    check(send(fd.fd, &byte, 1, MSG_NOSIGNAL) == 1, "fragment send");
+  check(std::get<ErrorResponse>(receive_packet(fd.fd).message).code ==
+            ErrorCode::Version,
+        "version rejection");
+  uint8_t huge[] = {1, 0, 0, 1};
+  check(send(fd.fd, huge, 4, MSG_NOSIGNAL) == 4, "send oversized prefix");
+  check(std::get<ErrorResponse>(receive_packet(fd.fd).message).code ==
+            ErrorCode::Limit,
+        "oversized frame");
+  Client fresh(f.socket);
+  check(fresh.welcome.version == protocol_version, "daemon survived bad frame");
+}
+void terminal(Fixture &f, const std::string &self) {
+  Client c(f.socket);
+  auto created = c.call<TerminalCreated>(
+      TerminalCreate{32, 4, f.root, {self, "--pty-fixture", f.root}});
+  auto id = created.session_id;
+  auto initial = see(c, "READY");
+  auto snap = c.call<TerminalFrame>(TerminalAttach{id, {}});
+  auto &text = snap.changed.at(0).cells;
+  check(text.at(0).grapheme == std::vector<uint32_t>{0xe9} &&
+            text[1].grapheme == std::vector<uint32_t>{0x754c} &&
+            text[1].wide == 1 && text[2].wide == 2,
+        "wide UTF-8");
+  auto &cell = text[0];
+  check(cell.fg.tag == ColorTag::RGB && cell.fg.r == 1 && cell.fg.g == 2 &&
+            cell.fg.b == 3 && cell.bg.tag == ColorTag::Palette &&
+            cell.bg.index == 202,
+        "colors");
+  check(cell.attrs == (Bold | Italic | Strike | Faint | Inverse) &&
+            cell.underline == 1,
+        "attributes");
+  check(text.at(8).bg.tag == ColorTag::Palette && text.at(8).bg.index == 202 &&
+            text.at(8).grapheme.empty(),
+        "erased background cell");
+  c.call<Ack>(TerminalInputBytes{id, "x"});
+  auto delta = see(c, "READY!");
+  check(!delta.is_full_snapshot && delta.changed.size() == 1 &&
+            delta.changed[0].y == 1,
+        "one-row damage");
+  auto replay = c.call<TerminalFrame>(TerminalAttach{id, initial.generation});
+  check(replay.generation == delta.generation && !replay.is_full_snapshot &&
+            contains(replay, "READY!"),
+        "ring replay");
+  c.call<Ack>(TerminalInputBytes{id, "s"});
+  for (SignalKind k : {SignalKind::PromptStart, SignalKind::InputStart,
+                       SignalKind::OutputStart, SignalKind::CommandEnd,
+                       SignalKind::Notification, SignalKind::Bell}) {
+    auto e = c.push<TerminalSignal>([](auto &) { return true; });
+    check(e.kind == k && e.session_id == id && e.generation >= delta.generation,
+          "signal order and ownership");
+    if (k == SignalKind::CommandEnd)
+      check(e.exit_code == 0, "command status");
+    if (k == SignalKind::Notification)
+      check(e.body == "notice", "notification body");
+  }
+  see(c, "line8");
+  auto h = c.call<ScrollbackRows>(TerminalScrollbackRead{id, 0, 128});
+  bool historic = false;
+  for (auto &row : h.rows)
+    historic |= ascii(row).starts_with("line1");
+  check(h.total >= 5 && historic, "historical rows");
+  for (auto key : {GHOSTTY_KEY_ENTER, GHOSTTY_KEY_ARROW_UP, GHOSTTY_KEY_C}) {
+    c.call<Ack>(
+        TerminalKeyEvent{id, uint32_t(key), 1,
+                         uint16_t(key == GHOSTTY_KEY_C ? GHOSTTY_MODS_CTRL : 0),
+                         key == GHOSTTY_KEY_C ? "c" : ""});
+  }
+  see(c, "KEYS:0d1b5b4103");
+  c.call<Ack>(TerminalResize{id, 40, 6, 8, 16});
+  snap = c.call<TerminalFrame>(TerminalAttach{id, {}});
+  check(snap.cols == 40 && snap.changed.size() == 6, "resize");
+  c.call<Ack>(TerminalClose{id, SIGTERM});
+  auto exit = c.push<TerminalExited>([](auto &) { return true; });
+  check(exit.term_signal == SIGTERM, "child signal");
+  c.call<Ack>(TerminalClose{id, {}});
+  check(c.call<TerminalListing>(TerminalList{}).terminals.empty(),
+        "close retired session");
+}
+void buffers(Fixture &f) {
+  BufferId id;
+  BufferRev rev;
+  DaemonId original;
+  std::string path = f.root + "/file";
+  {
+    Client c(f.socket);
+    original = c.welcome.daemon_id;
+    std::ofstream(path) << "α";
+    auto b = c.call<BufferSnapshot>(BufferOpen{path});
+    id = b.buffer_id;
+    check(c.call<BufferSnapshot>(BufferOpen{f.root + "/./file"}).buffer_id ==
+              id,
+          "canonical file");
+    auto bad = c.request(BufferEdit{id, b.buffer_rev, 1, 1, "x", 2});
+    check(std::get<ErrorResponse>(bad).code == ErrorCode::Invalid,
+          "UTF-8 boundary");
+    auto ok = c.call<BufferEditResult>(
+        BufferEdit{id, b.buffer_rev, 2, 2, " beta", 4});
+    check(ok.ok, "edit");
+    auto conflict = c.call<BufferEditResult>(
+        BufferEdit{id, b.buffer_rev, 0, 0, "wrong", 0});
+    check(!conflict.ok && conflict.buffer_rev == ok.buffer_rev &&
+              conflict.error == ErrorCode::RevisionConflict,
+          "stale edit");
+    auto saved = c.call<BufferSnapshot>(BufferSave{id, {}});
+    check(!saved.dirty && saved.text == "α beta", "saved bytes");
+    std::ifstream file(path);
+    std::string line;
+    getline(file, line);
+    check(line == saved.text, "file on disk");
+    auto change = c.call<BufferEditResult>(
+        BufferEdit{id, saved.buffer_rev, 2, 7, "!", 2});
+    rev = change.buffer_rev;
+    c.call<LayoutSnapshot>(LayoutSet{"two panes"});
+  }
+  f.stop(SIGKILL);
+  {
+    std::ofstream tail(f.root + "/state/buffers.journal",
+                       std::ios::binary | std::ios::app);
+    tail.write("\0\0", 2);
+  }
+  f.start();
+  Client c(f.socket);
+  check(c.welcome.daemon_id != original, "new incarnation");
+  auto b = c.call<BufferSnapshot>(BufferGet{id});
+  check(b.text == "α!" && b.dirty && b.cursor_byte_offset == 2 &&
+            b.buffer_rev == rev,
+        "crash recovery");
+  check(c.welcome.layout.blob == "two panes" && c.welcome.buffers.size() == 1,
+        "workspace recovery");
+  c.call<Ack>(BufferClose{id});
+  check(c.call<BufferListing>(BufferList{}).buffers.empty(), "close buffer");
+}
+void reconnect(Fixture &f) {
+  SessionId id;
+  BufferId buf;
+  DaemonId daemon;
+  {
+    Client c(f.socket);
+    daemon = c.welcome.daemon_id;
+    id = c.call<TerminalCreated>(
+              TerminalCreate{40,
+                             6,
+                             "",
+                             {"/bin/sh", "-c",
+                              "printf 'WAIT_PROMPT> '; read -r ans; printf "
+                              "'ANSWERED:%s\\n' \"$ans\""}})
+             .session_id;
+    see(c, "WAIT_PROMPT> ");
+    auto b = c.call<BufferSnapshot>(BufferOpen{});
+    buf = b.buffer_id;
+    check(c.call<BufferEditResult>(
+               BufferEdit{buf, b.buffer_rev, 0, 0, "unsaved ✓", 3})
+              .ok,
+          "scratch edit");
+    c.call<LayoutSnapshot>(LayoutSet{"split: editor | terminal"});
+  }
+  Client c(f.socket);
+  check(c.welcome.daemon_id == daemon && c.welcome.terminals.at(0).alive &&
+            c.welcome.layout.blob == "split: editor | terminal",
+        "welcome hydration");
+  auto b = c.call<BufferSnapshot>(BufferGet{buf});
+  check(b.dirty && b.text == "unsaved ✓" && b.cursor_byte_offset == 3,
+        "buffer hydration");
+  auto screen = c.call<TerminalFrame>(TerminalAttach{id, {}});
+  check(screen.is_full_snapshot && contains(screen, "WAIT_PROMPT> "),
+        "terminal hydration");
+  c.call<Ack>(TerminalInputBytes{id, "approved\n"});
+  see(c, "ANSWERED:approved");
+  check(c.push<TerminalExited>([](auto &) { return true; }).exit_code == 0,
+        "prompt subprocess completed");
+}
+void lag(Fixture &f) {
+  Client c(f.socket), viewer(f.socket);
+  auto id = c.call<TerminalCreated>(
+                 TerminalCreate{40,
+                                5,
+                                "",
+                                {"/bin/sh", "-c",
+                                 "stty -echo; echo READY; while read -r v; do "
+                                 "echo got-$v; done"}})
+                .session_id;
+  see(c, "READY");
+  auto baseline = viewer.call<TerminalFrame>(TerminalAttach{id, {}});
+  viewer.call<Ack>(TerminalDetach{id});
+  for (int i = 0; i < 36; i++) {
+    auto s = std::to_string(i);
+    c.call<Ack>(TerminalInputBytes{id, s + "\n"});
+    see(c, "got-" + s);
+  }
+  auto frame =
+      viewer.call<TerminalFrame>(TerminalAttach{id, baseline.generation});
+  check(frame.is_full_snapshot && frame.changed.size() == 5 &&
+            contains(frame, "got-35"),
+        "fallback after 32 generations");
+  // This client never drains its layout notifications. Flood beyond the
+  // server's queue cap.
+  auto slow = connect_local(f.socket);
+  send_packet(slow.fd, {{1}, Hello{protocol_version, "slow"}});
+  receive_packet(slow.fd);
+  std::string blob(1024 * 1024, 'w');
+  for (int i = 0; i < 26; i++) {
+    c.call<LayoutSnapshot>(LayoutSet{blob});
+    c.pushes.clear();
+  }
+  char drained[65536];
+  ssize_t count;
+  do {
+    count = recv(slow.fd, drained, sizeof drained, MSG_DONTWAIT);
+  } while (count > 0 || (count < 0 && errno == EINTR));
+  check(count == 0, "slow client evicted upon reaching queue bound");
+  check(c.call<TerminalListing>(TerminalList{}).terminals.at(0).alive,
+        "responsive peer during slow-client overflow");
+}
+int pty_fixture(const char *expected_cwd) {
+  if (fs::current_path() != expected_cwd || !getenv("SIDE2_SESSION_ID") ||
+      !getenv("SIDE2_DAEMON_ID") || !getenv("SIDE2_SOCKET") ||
+      fs::path(getenv("SIDE2_SOCKET")) !=
+          fs::path(expected_cwd) / "run/side2.sock" ||
+      !getenv("TERM") || std::string_view(getenv("TERM")) != "xterm-256color")
+    return 6;
+  termios t{};
+  if (tcgetattr(0, &t))
+    return 2;
+  cfmakeraw(&t);
+  if (tcsetattr(0, TCSANOW, &t))
+    return 2;
+  auto out = [](std::string_view s) { std::cout << s << std::flush; };
+  out("\033[1;2;3;4;7;9;38;2;1;2;3;48;5;202mé界\033[K\033[0m\033[2;1HREADY");
+  char ch;
+  if (read(0, &ch, 1) != 1 || ch != 'x')
+    return 3;
+  out("!");
+  if (read(0, &ch, 1) != 1 || ch != 's')
+    return 4;
+  out("\033]133;A\a$\033]133;B\ax\033]133;C\aok\033]133;D;0\a\033]9;"
+      "notice\a\a");
+  for (int i = 0; i <= 8; i++)
+    out("\r\nline" + std::to_string(i));
+  std::string hex = "\r\nKEYS:";
+  for (int i = 0; i < 5; i++) {
+    if (read(0, &ch, 1) != 1)
+      return 5;
+    char buf[3];
+    snprintf(buf, 3, "%02x", uint8_t(ch));
+    hex += buf;
+  }
+  out(hex);
+  pause();
+  return 0;
+}
+} // namespace
+int main(int argc, char **argv) {
+  try {
+    if (argc == 3 && std::string_view(argv[1]) == "--pty-fixture")
+      return pty_fixture(argv[2]);
+    check(argc == 3, "usage: side2_daemon_tests suite daemon-path");
+    Fixture f(fs::absolute(argv[2]));
+    std::string suite = argv[1];
+    if (suite == "codec")
+      codec(f);
+    else if (suite == "terminal")
+      terminal(f, fs::canonical("/proc/self/exe"));
+    else if (suite == "buffers")
+      buffers(f);
+    else if (suite == "reconnect")
+      reconnect(f);
+    else if (suite == "lag")
+      lag(f);
+    else
+      throw std::runtime_error("unknown suite");
+    auto pid = std::to_string(f.pid);
+    std::ifstream children("/proc/" + pid + "/task/" + pid + "/children");
+    std::vector<pid_t> owned;
+    for (pid_t child; children >> child;)
+      owned.push_back(child);
+    f.stop();
+    for (auto child : owned)
+      check(kill(child, 0) < 0 && errno == ESRCH,
+            "PTY child survived daemon shutdown");
+    check(!fs::exists(f.socket), "socket cleaned");
+    std::cout << "PASS " << suite << "\n";
+    return 0;
+  } catch (const std::exception &e) {
+    std::cerr << "FAIL: " << e.what() << '\n';
+    return 1;
+  }
+}
