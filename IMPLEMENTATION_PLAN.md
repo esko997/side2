@@ -58,26 +58,11 @@ side2/
 
 ---
 
-## 3. Phase 1 — Thin Vertical Slice (The Rebuild-and-Reattach Proof)
+## 3. Phase 1 — Thin Vertical Slice (The Rebuild-and-Reattach Proof) *(Completed 2026-12-09)*
 
-Build the smallest real end-to-end system across `side2d` and `side2`:
-
-- **`shared/`:** Framed binary/length-prefixed IPC over Unix domain socket (`~/.local/state/side2/side2d.sock`), canonical `(daemon_id, session_id, buffer_id)` types.
-- **`daemon/` (`side2d`):**
-  - Spawn and manage PTYs (`forkpty`, `epoll`), inject `SIDE2_SESSION_ID` + `SIDE2_SOCKET`.
-  - Feed PTY bytes into `libghostty-vt`; broadcast dirty row updates to attached clients.
-  - Hold one or more in-memory text buffers with `buffer_rev`, simple edits, cursor state, and an append-only local recovery journal.
-  - Persist minimal workspace layout snapshot on change.
-- **`client/` (`side2`):**
-  - Single `SDL3` + Vulkan window (`volk`, `VMA`).
-  - `FreeType` + `HarfBuzz` monospace glyph atlas + batched Vulkan shader for solid/rounded rects and text/terminal cells.
-  - Minimal embedded **UI LuaJIT** runtime that lays out a split containing one `ctx:terminal(...)` and one `ctx:editor(...)`, plus a reload keybinding (`Ctrl+Shift+R`).
-
-**Phase 1 Exit Gate (North-Star Test):**
-1. Launch `side2d` and `side2`.
-2. Start an interactive agent session (or prompt-waiting process) in the SIDE2 terminal pane and type unsaved edits into the SIDE2 editor pane.
-3. Modify a C++ string/color in `client/`, run `ninja` inside SIDE2's own terminal pane, close `side2`, and launch the rebuilt `side2`.
-4. Confirm: reconnect < 200 ms, agent prompt is still live and answerable, unsaved buffer and cursor position are restored exactly.
+- **Phase 1A (`shared/`, `daemon/`, `tools/side2ctl.cpp`):** Framed Unix-socket binary IPC (`SO_PEERCRED`, canonical multi-daemon-ready IDs), single-threaded `epoll` `side2d` with `libghostty-vt` v1.4.0 generation-tracked damage + 32-generation delta ring + OSC-133/OSC-9/BEL/`ghostty_key_encoder_*`, revisioned UTF-8 buffers with crash-recovery journal (including torn 4-byte/zero-extended tail recovery), layout snapshots, and full headless disconnect/reconnect tests.
+- **Phase 1B (`client/`, `shaders/quad.*`, `lua/ui/init.lua`):** Native C++20 `SDL3` + Vulkan 1.3 dynamic-rendering client (`volk`, `VMA`, pinned `Vulkan-Headers`, `FreeType`/`HarfBuzz`/`Fontconfig`, `LuaJIT 2.1`) with unified instanced SDF-rect + text pipeline, dirty-driven sleep loop, live `Ctrl+Shift+R` Lua reload with error banner, and reconciled onto `main`.
+- **Verified Results (2026-12-09):** 7/7 CTest suites passed on both `chungus2` (0.15 s) and `steam-machine`; desktop hydration **0.57–0.75 ms** (< 200 ms target); PTY-initiated incremental `side2` rebuild **1.031 s** (< 5 s target); live Vulkan presentation verified on `AMD Steam Machine (RADV NAVI33)` (Wayland + X11) with 0 CPU ticks over 0.5 s idle and full live rebuild-and-reattach continuity (`PROMPT> ` → `ANSWERED:approved`, unsaved buffer + cursor intact).
 
 ---
 
@@ -160,6 +145,9 @@ Bring the ToS-safe agent inbox and mobile terminal workflow online:
 
 ## 8. Immediate Next Action
 
-Phase 0 is complete. Proceed to **Phase 1** in two clean, reviewable slices:
-1. **Phase 1A (`delegate/astra2a.md`):** Root CMake build + `shared/` framed Unix-socket IPC protocol + `side2d` headless daemon (multi-PTY + `libghostty-vt` generation-tracked damage & OSC-133/OSC-9/BEL + revisioned buffers with recovery journal + layout snapshots + headless disconnect/reconnect proof).
-2. **Phase 1B (`delegate/astra2b.md`):** `side2` SDL3/Vulkan client (`volk`/`VMA`/`FreeType`/`HarfBuzz` batched rects+text) + minimal UI LuaJIT split (`ctx:terminal` + `ctx:editor`) + live Lua reload + the full **rebuild-and-reattach north-star proof**.
+Phase 0 and Phase 1 are complete and pushed on `main` (`https://github.com/esko997/side2`). Proceed to **Phase 2 (+ Phase 3A stretch)** via the autonomous multi-milestone runbook in `delegate/astra3-autonomous.md` on branch `feat/phase2-autonomous`:
+- **M1:** Multi-OS-window on shared `VkDevice` (`side2.window.*`, tear-off `Ctrl+Shift+N`).
+- **M2:** Stateful hot-reloadable pane modules, full SDF 2D primitives & hit targets, and the **Session Timeline Pane**.
+- **M3:** Offscreen `VkImage` targets + history texture + live `shaderc` GLSL shader juice (`crt.frag`, `phosphor.frag`).
+- **M4:** Scriptable terminal overlays (`TerminalBlocksRead` OSC-133 blocks + `file:line` clickable jump links).
+- **M5 (Stretch):** Buffer undo/redo + live-reloadable modal Vim/Helix keymap in LuaJIT.
