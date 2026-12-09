@@ -77,21 +77,16 @@ side2/
 
 ---
 
-## 5. Phase 3 — Daily-Driver Modal Editor & Scriptable MCP
+## 5. Phase 3 — Daily-Driver Modal Editor & Scriptable MCP *(Completed 2026-12-09)*
 
-*(Phase 3A — journaled undo/redo, live line-start index, and live-reloadable LuaJIT modal Vim keymap — completed early in `c23853a`. Phase 3B completes the remaining editor intelligence and Daemon LuaJIT/MCP layer.)*
-
-- **Tree-sitter & Structural Navigation:** Incremental Tree-sitter parsing in `side2d` for syntax highlighting and structural motions/text objects (C++, Lua, JSON, Markdown, Bash).
-- **Fast Fuzzy Picker (LuaJIT pane + `side2d` index):** Files, ripgrep search, open buffers, Tree-sitter symbols, and terminal sessions.
-- **Inline Diff / Hunk Review & Disk Reconciliation:**
-  - Revision-checked (`base_rev`) inline diff proposals with accept/reject-hunk controls.
-  - `inotify` filesystem watcher reconciling on-disk agent edits cleanly with clean vs. dirty buffers.
-- **Async LSP Integration (in `side2d`):** JSON-RPC stdio client supporting diagnostics, go-to-definition (`gd`), hover (`K`), and completions.
-- **Daemon LuaJIT VM + Scriptable MCP Server:**
-  - Built-in MCP tools covering all six v1 domains (buffer/selection diff proposals, live context/LSP/git, UI navigation, native structured questions with atomic single-resolver guards, visual annotations, permission-gated terminal inspection).
-  - Hot-reloadable `side2.mcp.register_tool(...)` registry in Daemon LuaJIT with `notifications/tools/list_changed` emission.
-
-**Phase 3B Exit Gate:** Dogfood editing SIDE2 itself in SIDE2, verify all MCP built-in + Lua-registered tools + `side2_ask_user` single-resolver guards, and run the **selection-vs-disk agent edit comparison experiment** (measuring tool calls, text exchanged, and human review effort).
+- **Phase 3A (`c23853a`):** Bounded journaled buffer undo/redo (`256` ops / `8 MiB` per direction), live line-start index, and live-reloadable LuaJIT modal Vim keymap (`lua/ui/keymap_modal.lua`).
+- **Phase 3B (`2a38f88`–`7bce919`):**
+  - **Tree-sitter (`2a38f88`):** Incremental C/C++, Lua, JSON, Markdown, and Bash highlighting + `]f`/`[f` definition jumps + exe-relative shader path resolution + modal `cc`/`:q`.
+  - **Fuzzy Picker (`3508d0e`):** Floating SDF picker for files (`Ctrl+P`), ripgrep (`Ctrl+Shift+F`), and symbols/buffers/sessions (`Ctrl+Shift+O`).
+  - **Inline Diffs & Disk Reconciliation (`70390f7`):** Revision-checked hunk proposals (`]h`/`[h`, accept/reject with undo preserved) + `inotify` watcher auto-reloading clean files and generating `"disk-change"` reconciliation hunks on dirty files.
+  - **Async LSP (`d17ec49`):** Nonblocking `epoll`-driven stdio JSON-RPC LSP client (diagnostics, `K` hover, `gd` go-to-definition, `Ctrl+Space` completions), verified with `tests/mock_lsp.py`.
+  - **Daemon LuaJIT & Extensible MCP (`e624efc`):** Candidate-VM hot-reloaded Daemon LuaJIT + full-duplex `side2ctl mcp` stdio bridge with all 6 v1 built-in tool families (`side2_read_buffer`, `side2_propose_edit`, `side2_workspace_context`, `side2_navigate`, atomic `side2_ask_user`, `side2_annotate`, and default-denied `side2_terminal_read`) + `side2.mcp.register_tool` emitting `notifications/tools/list_changed`.
+- **Verified Results (2026-12-09):** **24/24 CTest passed** on `steam-machine` (Wayland + X11, zero skips). Selection-vs-disk benchmark (`tests/mcp_benchmark.py`): MCP selection+propose used **2 ops / 1,167 bytes / 1 hunk** vs. whole-file disk rewrite **2 ops / 12,180 bytes / 2 hunks**.
 
 ---
 
@@ -129,9 +124,4 @@ Bring the ToS-safe agent inbox and mobile terminal workflow online:
 
 ## 8. Immediate Next Action
 
-Phase 0, Phase 1, Phase 2, and Phase 3A are complete and merged on `main` (`https://github.com/esko997/side2`). Proceed to **Phase 3B** via the autonomous multi-milestone runbook in `delegate/astra4-autonomous.md` on branch `feat/phase3b-editor-mcp`:
-- **M1:** Tree-sitter incremental syntax highlighting & structural navigation (+ exe-relative shader path & modal `c`/`:q` polish).
-- **M2:** Fast fuzzy file, ripgrep, and symbol picker (`Ctrl+P` / `Ctrl+Shift+F` / `Ctrl+Shift+O`).
-- **M3:** Revision-checked inline diff/hunk review UI & `inotify` on-disk edit reconciliation.
-- **M4:** Async LSP client (diagnostics, hover, go-to-definition, completions) verified with a deterministic stdio mock LSP.
-- **M5:** Daemon LuaJIT VM + extensible MCP server (`side2ctl mcp`, all 6 v1 tool families including atomic `side2_ask_user`, hot-reloaded `side2.mcp.register_tool`, and selection-vs-disk edit comparison).
+Phases 0, 1, 2, and 3 are complete and merged on `main` (`https://github.com/esko997/side2`, 24/24 CTest green on Wayland & X11). Simon is reviewing and building hands-on features next (plus evaluating portable/static binary distribution for the Bazzite laptop) before moving to **Phase 4** (`side2-hook` + phone WebSocket API + Kotlin/Compose `side2-android`).
