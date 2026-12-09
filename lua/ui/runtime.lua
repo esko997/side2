@@ -3,6 +3,7 @@ local windows, modules = {}, {}
 local current, scope
 local ui = {}
 side2.ui = ui
+ui.request_animation_frame=d.request_animation_frame
 
 local function window(id)
     windows[id] = windows[id] or {panes={}, hits={}, x=-1, y=-1}
@@ -51,7 +52,9 @@ function ui.mount(name,r,path)
     d.push_clip(r.x,r.y,r.w,r.h)
     local parent=scope
     scope=name
+    local before=d.shader_scope()
     invoke(p,"draw",d,r)
+    while d.shader_scope()>before do d.pop_shader() end
     scope=parent
     d.restore_clip(depth)
     if p.error then

@@ -1,10 +1,12 @@
 #include "client/gfx/backend.hpp"
+#include "client/gfx/shader_cache.hpp"
 #include <SDL3/SDL_vulkan.h>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <vk_mem_alloc.h>
 #include <volk.h>
@@ -22,6 +24,33 @@ constexpr uint32_t vert[] =
 constexpr uint32_t frag[] =
 #include "quad_frag.inc"
     ;
+constexpr uint32_t effect_vert[] =
+#include "effect_vert.inc"
+    ;
+constexpr uint32_t copy_frag[] =
+#include "copy_frag.inc"
+    ;
+struct Image {
+  VkImage image{};
+  VkImageView view{};
+  VmaAllocation mem{};
+};
+struct Controls {
+  float resolution[2], time{}, dt{};
+  Rect cursor;
+  std::array<float, 8> uniforms{};
+};
+struct EffectTarget {
+  std::array<Image, 3> images{};
+  VkDescriptorPool pool{};
+  std::array<VkDescriptorSet, 4> sets{};
+  VkRect2D area{};
+  VkFormat format{};
+  int last{};
+  bool initialized{}, visible{};
+  uint64_t ticks{};
+  std::string path;
+};
 struct Buffer {
   VkBuffer handle{};
   VmaAllocation memory{};
@@ -38,6 +67,7 @@ struct Swapchain {
   std::vector<VkImage> images;
   std::vector<VkImageView> views;
   std::vector<VkSemaphore> finished;
+  std::vector<EffectTarget> targets;
   bool stale = true;
 };
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from,
@@ -76,7 +106,18 @@ struct GfxBackend::Impl {
   VkDescriptorPool descriptors{};
   VkDescriptorSet set{};
   VkPipelineLayout layout{};
-  Buffer staging, instances;
+  Buffer staging, instances, readback;
+  int sample_x = -1, sample_y = -1;
+  VkPipelineLayout effect_layout{};
+  VkDescriptorSetLayout effect_set_layout{};
+  ShaderCache shaders;
+  struct CachedPipeline {
+    unsigned revision{};
+    VkPipeline handle{};
+    std::string error;
+  };
+  std::map<std::pair<std::string, VkFormat>, CachedPipeline> effects;
+  std::map<VkFormat, VkPipeline> copies;
   void init(SDL_Window *window) {
     auto &swap = swaps[SDL_GetWindowID(window)];
     swap.window = window;
@@ -174,6 +215,7 @@ struct GfxBackend::Impl {
     VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     VK_TRY(vkCreateSemaphore(dev, &sc, nullptr, &acquired));
     init_atlas();
+    init_effect_layout();
   }
   Buffer buffer(size_t size, VkBufferUsageFlags usage) {
     Buffer b{};
@@ -256,14 +298,18 @@ struct GfxBackend::Impl {
     pl.pPushConstantRanges = &push;
     VK_TRY(vkCreatePipelineLayout(dev, &pl, nullptr, &layout));
   }
-  VkPipeline make_pipeline(VkFormat format) {
+  VkPipeline make_pipeline(VkFormat format,
+                           std::span<const uint32_t> pixel = frag,
+                           bool post = false) {
     VkPipeline pipeline{};
     std::array<VkShaderModule, 2> modules{};
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
     for (int i = 0; i < 2; ++i) {
       VkShaderModuleCreateInfo m{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-      m.codeSize = i ? sizeof(frag) : sizeof(vert);
-      m.pCode = i ? frag : vert;
+      m.codeSize = i      ? pixel.size_bytes()
+                   : post ? sizeof(effect_vert)
+                          : sizeof(vert);
+      m.pCode = i ? pixel.data() : post ? effect_vert : vert;
       VK_TRY(vkCreateShaderModule(dev, &m, nullptr, &modules[i]));
       stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
       stages[i].module = modules[i];
@@ -282,9 +328,9 @@ struct GfxBackend::Impl {
         {5, 0, VK_FORMAT_R32_SFLOAT, offsetof(Quad, width)}};
     VkPipelineVertexInputStateCreateInfo vi{
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = 1;
+    vi.vertexBindingDescriptionCount = post ? 0 : 1;
     vi.pVertexBindingDescriptions = &binding;
-    vi.vertexAttributeDescriptionCount = std::size(attrs);
+    vi.vertexAttributeDescriptionCount = post ? 0 : std::size(attrs);
     vi.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo ia{
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -300,7 +346,8 @@ struct GfxBackend::Impl {
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState blend{};
     blend.blendEnable = VK_TRUE;
-    blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blend.srcColorBlendFactor =
+        post ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA;
     blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -329,7 +376,7 @@ struct GfxBackend::Impl {
     pi.pMultisampleState = &ms;
     pi.pColorBlendState = &cb;
     pi.pDynamicState = &dy;
-    pi.layout = layout;
+    pi.layout = post ? effect_layout : layout;
     auto result =
         vkCreateGraphicsPipelines(dev, {}, 1, &pi, nullptr, &pipeline);
     for (auto m : modules)
@@ -396,6 +443,11 @@ struct GfxBackend::Impl {
     ci.imageExtent = swap.extent;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (sample_x >= 0) {
+      if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        throw std::runtime_error("surface readback unsupported");
+      ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = VkCompositeAlphaFlagBitsKHR(
         caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);
@@ -415,46 +467,289 @@ struct GfxBackend::Impl {
     swap.stale = false;
     return true;
   }
-  void record_scene(const Scene &scene, VkImageView view, VkExtent2D extent,
-                    VkPipeline pipeline) {
+  void init_effect_layout() {
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    for (unsigned i = 0; i < 2; ++i)
+      bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                     VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo sl{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    sl.bindingCount = 2;
+    sl.pBindings = bindings;
+    VK_TRY(vkCreateDescriptorSetLayout(dev, &sl, nullptr, &effect_set_layout));
+    VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Controls)};
+    VkPipelineLayoutCreateInfo pl{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &effect_set_layout;
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &push;
+    VK_TRY(vkCreatePipelineLayout(dev, &pl, nullptr, &effect_layout));
+  }
+  void release(EffectTarget &t) {
+    vkDestroyDescriptorPool(dev, t.pool, nullptr);
+    for (auto &im : t.images) {
+      vkDestroyImageView(dev, im.view, nullptr);
+      vmaDestroyImage(allocator, im.image, im.mem);
+    }
+    t = {};
+  }
+  void prepare_target(EffectTarget &t, VkRect2D area, VkFormat format,
+                      const std::string &path) {
+    if (t.pool && t.area.extent.width == area.extent.width &&
+        t.area.extent.height == area.extent.height && t.format == format &&
+        t.path == path) {
+      t.area = area;
+      return;
+    }
+    release(t);
+    t.area = area;
+    t.format = format;
+    t.path = path;
+    for (auto &im : t.images) {
+      VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      ci.imageType = VK_IMAGE_TYPE_2D;
+      ci.format = format;
+      ci.extent = {area.extent.width, area.extent.height, 1};
+      ci.mipLevels = ci.arrayLayers = 1;
+      ci.samples = VK_SAMPLE_COUNT_1_BIT;
+      ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      VmaAllocationCreateInfo ac{};
+      ac.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+      VK_TRY(vmaCreateImage(allocator, &ci, &ac, &im.image, &im.mem, nullptr));
+      im.view = view(im.image, format);
+    }
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8};
+    VkDescriptorPoolCreateInfo dp{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp.maxSets = 4;
+    dp.poolSizeCount = 1;
+    dp.pPoolSizes = &ps;
+    VK_TRY(vkCreateDescriptorPool(dev, &dp, nullptr, &t.pool));
+    std::array<VkDescriptorSetLayout, 4> layouts;
+    layouts.fill(effect_set_layout);
+    VkDescriptorSetAllocateInfo sa{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sa.descriptorPool = t.pool;
+    sa.descriptorSetCount = 4;
+    sa.pSetLayouts = layouts.data();
+    VK_TRY(vkAllocateDescriptorSets(dev, &sa, t.sets.data()));
+    for (int i = 0; i < 4; ++i) {
+      // Filter set 0/1 samples source and opposite history. Copy set 2/3
+      // samples the newly filtered result.
+      int inputs[] = {i < 2 ? 0 : 1 + i % 2, 1 + (1 - i % 2)};
+      for (unsigned b = 0; b < 2; ++b) {
+        VkDescriptorImageInfo img{sampler, t.images[inputs[b]].view,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr.dstSet = t.sets[i];
+        wr.dstBinding = b;
+        wr.descriptorCount = 1;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr.pImageInfo = &img;
+        vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
+      }
+    }
+    auto &prev = t.images[2];
+    transition(cmd, prev.image, VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkClearColorValue black{};
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, prev.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         &black, 1, &range);
+    transition(cmd, prev.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+  }
+  VkPipeline effect_pipeline(const ShaderScope &scope, VkFormat format,
+                             int epoch, std::string &notice) {
+    auto &source = shaders.get(scope.path, epoch);
+    auto &entry = effects[{scope.path, format}];
+    if (!source.diagnostic.empty())
+      notice = source.diagnostic;
+    if (source.revision != entry.revision) {
+      try {
+        auto p = make_pipeline(format, source.spirv, true);
+        vkDestroyPipeline(dev, entry.handle, nullptr);
+        entry.handle = p;
+        entry.error.clear();
+      } catch (const std::exception &e) {
+        entry.error = e.what();
+      }
+      entry.revision = source.revision;
+    }
+    if (!entry.error.empty())
+      notice = entry.error;
+    return entry.handle ? entry.handle : copy_pipeline(format);
+  }
+  VkPipeline copy_pipeline(VkFormat format) {
+    auto &p = copies[format];
+    if (!p)
+      p = make_pipeline(format, copy_frag, true);
+    return p;
+  }
+  void begin_target(VkImageView view, VkExtent2D extent, bool desktop) {
     VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     att.imageView = view;
     att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    att.clearValue.color = {{.045f, .055f, .065f, 1}};
+    if (desktop)
+      att.clearValue.color = {{.045f, .055f, .065f, 1}};
     VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};
     render.renderArea.extent = extent;
     render.layerCount = 1;
     render.colorAttachmentCount = 1;
     render.pColorAttachments = &att;
     vkCmdBeginRendering(cmd, &render);
-    VkViewport vp{0, 0, float(extent.width), float(extent.height), 0, 1};
+  }
+  static VkRect2D clip_to(Rect r, VkRect2D area) {
+    int x = std::clamp(int(std::floor(r.x)) - area.offset.x, 0,
+                       int(area.extent.width)),
+        y = std::clamp(int(std::floor(r.y)) - area.offset.y, 0,
+                       int(area.extent.height));
+    int ex = std::clamp(int(std::ceil(r.x + r.w)) - area.offset.x, x,
+                        int(area.extent.width)),
+        ey = std::clamp(int(std::ceil(r.y + r.h)) - area.offset.y, y,
+                        int(area.extent.height));
+    return {{x, y}, {unsigned(ex - x), unsigned(ey - y)}};
+  }
+  void quads(const Scene &scene, Swapchain &swap, VkRect2D area, uint32_t first,
+             uint32_t end) {
+    if (first >= end)
+      return;
+    VkViewport vp{-float(area.offset.x),
+                  -float(area.offset.y),
+                  float(swap.extent.width),
+                  float(swap.extent.height),
+                  0,
+                  1};
     vkCmdSetViewport(cmd, 0, 1, &vp);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, swap.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                             &set, 0, nullptr);
     float size[] = {vp.width, vp.height};
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(size),
                        size);
-    if (!scene.quads.empty()) {
-      VkDeviceSize offset = 0;
-      vkCmdBindVertexBuffers(cmd, 0, 1, &instances.handle, &offset);
-    }
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &instances.handle, &offset);
     for (auto &b : scene.batches) {
-      int x = std::clamp(int(b.clip.x), 0, int(vp.width)),
-          y = std::clamp(int(b.clip.y), 0, int(vp.height));
-      int endx =
-              std::clamp(int(std::ceil(b.clip.x + b.clip.w)), x, int(vp.width)),
-          endy = std::clamp(int(std::ceil(b.clip.y + b.clip.h)), y,
-                            int(vp.height));
-      if (endx == x || endy == y)
+      uint32_t from = std::max(first, b.first),
+               to = std::min(end, b.first + b.count);
+      if (to <= from)
         continue;
-      VkRect2D sc{{x, y}, {uint32_t(endx - x), uint32_t(endy - y)}};
+      auto sc = clip_to(b.clip, area);
+      if (!sc.extent.width || !sc.extent.height)
+        continue;
       vkCmdSetScissor(cmd, 0, 1, &sc);
-      vkCmdDraw(cmd, 4, b.count, 0, b.first);
+      vkCmdDraw(cmd, 4, to - from, 0, from);
     }
+  }
+  void triangle(VkPipeline pipeline, VkDescriptorSet descriptors,
+                const Controls &pc, VkViewport vp, VkRect2D sc) {
+    if (!sc.extent.width || !sc.extent.height)
+      return;
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, effect_layout,
+                            0, 1, &descriptors, 0, nullptr);
+    vkCmdPushConstants(cmd, effect_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof(pc), &pc);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+  }
+  void paint_layer(Scene &scene, Swapchain &swap, int parent,
+                   VkImageView target, VkRect2D area) {
+    begin_target(target, area.extent, parent < 0);
+    uint32_t first = parent < 0 ? 0 : scene.effects[parent].begin;
+    for (size_t i = 0; i < scene.effects.size(); ++i) {
+      auto &child = scene.effects[i];
+      if (child.parent != parent)
+        continue;
+      quads(scene, swap, area, first, child.begin);
+      first = child.end;
+      auto &t = swap.targets[i];
+      if (!t.visible)
+        continue;
+      auto &r = t.area;
+      Rect bounds{float(r.offset.x), float(r.offset.y), float(r.extent.width),
+                  float(r.extent.height)};
+      VkViewport vp{bounds.x - area.offset.x,
+                    bounds.y - area.offset.y,
+                    bounds.w,
+                    bounds.h,
+                    0,
+                    1};
+      triangle(copy_pipeline(swap.format), t.sets[2 + t.last], {}, vp,
+               clip_to(bounds, area));
+    }
+    quads(scene, swap, area, first,
+          parent < 0 ? scene.quads.size() : scene.effects[parent].end);
     vkCmdEndRendering(cmd);
+  }
+  void attachment(Image &im, bool ready) {
+    transition(cmd, im.image,
+               ready ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                     : VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+               ready ? VK_ACCESS_SHADER_READ_BIT : 0,
+               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+  }
+  void sampled(Image &im) {
+    transition(cmd, im.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+  }
+  void record_scene(Scene &scene, Swapchain &swap, unsigned index) {
+    while (swap.targets.size() > scene.effects.size()) {
+      release(swap.targets.back());
+      swap.targets.pop_back();
+    }
+    swap.targets.resize(scene.effects.size());
+    VkRect2D window{{}, swap.extent};
+    for (int i = int(scene.effects.size()) - 1; i >= 0; --i) {
+      auto &scope = scene.effects[i];
+      auto &t = swap.targets[i];
+      auto area = clip_to(scope.area, window);
+      if (!area.extent.width || !area.extent.height) {
+        t.visible = false;
+        continue;
+      }
+      prepare_target(t, area, swap.format, scope.path);
+      t.visible = true;
+      attachment(t.images[0], t.initialized);
+      paint_layer(scene, swap, i, t.images[0].view, area);
+      sampled(t.images[0]);
+      int next = t.initialized ? 1 - t.last : 0;
+      auto &result = t.images[next + 1];
+      attachment(result, t.initialized);
+      begin_target(result.view, area.extent, false);
+      float w = area.extent.width, h = area.extent.height;
+      auto now = SDL_GetTicksNS();
+      Controls pc{{w, h},
+                  float(now / 1e9),
+                  t.initialized ? float((now - t.ticks) / 1e9) : 0,
+                  scope.cursor,
+                  scope.uniforms};
+      triangle(
+          effect_pipeline(scope, swap.format, scene.epoch, scene.diagnostic),
+          t.sets[next], pc, {0, 0, w, h, 0, 1}, {{}, area.extent});
+      vkCmdEndRendering(cmd);
+      sampled(result);
+      t.initialized = true;
+      t.ticks = now;
+      t.last = next;
+    }
+    paint_layer(scene, swap, -1, swap.views[index], window);
   }
   bool draw(Swapchain &swap, Scene &scene, Font &font) {
     if (swap.stale && !rebuild(swap))
@@ -514,13 +809,36 @@ struct GfxBackend::Impl {
                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-    record_scene(scene, swap.views[index], swap.extent, swap.pipeline);
-    transition(cmd, swap.images[index],
-               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-               VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0);
+    record_scene(scene, swap, index);
+    if (sample_x >= 0) {
+      if (!readback.handle)
+        readback = buffer(4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+      transition(
+          cmd, swap.images[index], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT);
+      VkBufferImageCopy copy{};
+      copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      copy.imageExtent = {1, 1, 1};
+      copy.imageOffset = {std::clamp(sample_x, 0, int(swap.extent.width) - 1),
+                          std::clamp(sample_y, 0, int(swap.extent.height) - 1),
+                          0};
+      vkCmdCopyImageToBuffer(cmd, swap.images[index],
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             readback.handle, 1, &copy);
+      transition(
+          cmd, swap.images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0);
+    } else
+      transition(cmd, swap.images[index],
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0);
     VK_TRY(vkEndCommandBuffer(cmd));
     auto done = swap.finished[index];
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -545,10 +863,19 @@ struct GfxBackend::Impl {
       swap.stale = true;
     else
       VK_TRY(result);
+    if (sample_x >= 0) {
+      VK_TRY(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+      VK_TRY(vmaInvalidateAllocation(allocator, readback.memory, 0, 4));
+      auto *bytes = static_cast<unsigned char *>(readback.mapped);
+      std::printf("sample=%02x%02x%02x%02x\n", bytes[0], bytes[1], bytes[2],
+                  bytes[3]);
+    }
     return true;
   }
   void destroy(Swapchain &swap) {
     if (dev) {
+      for (auto &t : swap.targets)
+        release(t);
       clear_swap(swap);
       vkDestroyPipeline(dev, swap.pipeline, nullptr);
     }
@@ -560,6 +887,12 @@ struct GfxBackend::Impl {
       vkDeviceWaitIdle(dev);
       for (auto &[id, swap] : swaps)
         destroy(swap);
+      for (auto &[key, p] : effects)
+        vkDestroyPipeline(dev, p.handle, nullptr);
+      for (auto &[format, p] : copies)
+        vkDestroyPipeline(dev, p, nullptr);
+      vkDestroyPipelineLayout(dev, effect_layout, nullptr);
+      vkDestroyDescriptorSetLayout(dev, effect_set_layout, nullptr);
       vkDestroyPipelineLayout(dev, layout, nullptr);
       vkDestroyDescriptorPool(dev, descriptors, nullptr);
       vkDestroyDescriptorSetLayout(dev, set_layout, nullptr);
@@ -567,6 +900,7 @@ struct GfxBackend::Impl {
       vkDestroyImageView(dev, atlas_view, nullptr);
       if (allocator) {
         vmaDestroyImage(allocator, atlas, atlas_mem);
+        vmaDestroyBuffer(allocator, readback.handle, readback.memory);
         vmaDestroyBuffer(allocator, instances.handle, instances.memory);
         vmaDestroyBuffer(allocator, staging.handle, staging.memory);
         vmaDestroyAllocator(allocator);
@@ -609,6 +943,10 @@ void GfxBackend::destroy_window(SDL_WindowID id) {
   VK_TRY(vkDeviceWaitIdle(impl->dev));
   impl->destroy(impl->swaps.at(id));
   impl->swaps.erase(id);
+}
+void GfxBackend::sample_pixel(int x, int y) {
+  impl->sample_x = x;
+  impl->sample_y = y;
 }
 void GfxBackend::resize(SDL_WindowID id) { impl->swaps.at(id).stale = true; }
 bool GfxBackend::present(SDL_WindowID id, Scene &s, Font &f) {

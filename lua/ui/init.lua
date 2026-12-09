@@ -48,6 +48,7 @@ return {
         persist(s)
     end,
     on_windows = persist,
+    on_crt = function(s) s.crt=not s.crt end,
     on_reload = function(s)
         if s.default_split ~= default_split then
             s.split = math.max(0.1, math.min(0.9, default_split))
@@ -64,6 +65,7 @@ return {
     end,
 
     draw = function(s, w, h)
+        if s.crt then d.push_shader("shaders/effects/crt.frag") end
         local info = api.info()
         local line = info.line
         local pad = math.ceil(line * 0.65)
@@ -98,6 +100,7 @@ return {
             :format(info.focus, info.revision, info.cursor, info.reloads,
                     info.dirty and "Modified  " or "", path)
         label(pad, h-footer+math.floor(pad/2), info.notice ~= "" and info.notice or status, muted)
+        if s.crt then d.pop_shader() end
     end,
 }
 

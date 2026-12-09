@@ -12,7 +12,7 @@ constexpr char title[] = "SIDE2 · Editor & Terminal";
 struct Options {
   std::string socket = default_socket(), ui, font;
   bool check{};
-  int frames{};
+  int frames{}, sample_x = -1, sample_y = -1;
 };
 Options options(int argc, char **argv) {
   Options o;
@@ -35,7 +35,10 @@ Options options(int argc, char **argv) {
       o.font = value();
     else if (arg == "--hydrate-check")
       o.check = true;
-    else if (arg == "--smoke-frames") {
+    else if (arg == "--sample-pixel") {
+      o.sample_x = std::stoi(value());
+      o.sample_y = std::stoi(value());
+    } else if (arg == "--smoke-frames") {
       o.frames = std::stoi(value());
       if (o.frames < 1)
         throw std::runtime_error("frame count must be positive");
@@ -117,6 +120,8 @@ int run(const Options &o) {
     return 0;
   }
   std::unique_ptr<Font> font;
+  if (o.sample_x >= 0)
+    windows.gfx->sample_pixel(o.sample_x, o.sample_y);
   int font_px = 0;
   bool running = true, layout_changed = false;
   auto process = [&](SDL_Event &e) {
@@ -205,7 +210,12 @@ int run(const Options &o) {
       case SDL_EVENT_KEY_DOWN: {
         auto k = e.key;
         if ((k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_SHIFT) &&
-            k.scancode == SDL_SCANCODE_R) {
+            k.scancode == SDL_SCANCODE_C) {
+          if (!k.repeat)
+            ui.notify("on_crt");
+          windows.invalidate();
+        } else if ((k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_SHIFT) &&
+                   k.scancode == SDL_SCANCODE_R) {
           if (!k.repeat) {
             ui.reload();
             windows.invalidate();
@@ -263,13 +273,15 @@ int run(const Options &o) {
       font_px = px;
       windows.invalidate();
     }
+    int delay = -1;
     bool retry = false, done = o.frames > 0;
     for (auto &[id, win] : windows.all) {
       if (win.closing) {
         retry = true;
         continue;
       }
-      if (win.dirty || (o.frames && win.frames < o.frames)) {
+      if (win.dirty || (win.next_frame && SDL_GetTicksNS() >= win.next_frame) ||
+          (o.frames && win.frames < o.frames)) {
         auto *target = win.handle.get();
         int w, h;
         SDL_GetWindowSizeInPixels(target, &w, &h);
@@ -296,6 +308,10 @@ int run(const Options &o) {
         }
         for (auto &b : scene.batches)
           scaled(b.clip);
+        for (auto &fx : scene.effects) {
+          scaled(fx.area);
+          scaled(fx.cursor);
+        }
         bool presented = windows.gfx->present(id, scene, *font);
         if (presented) {
           ++win.frames;
@@ -304,7 +320,23 @@ int run(const Options &o) {
         }
         win.dirty =
             !presented && !(SDL_GetWindowFlags(target) & SDL_WINDOW_MINIMIZED);
+        if (scene.diagnostic != win.shader_error) {
+          if (ws.notice == win.shader_error || !scene.diagnostic.empty())
+            ws.notice = scene.diagnostic;
+          win.shader_error = scene.diagnostic;
+          win.dirty = true;
+          if (!scene.diagnostic.empty())
+            std::cerr << "GLSL: " << scene.diagnostic << "\n";
+        }
+        win.next_frame =
+            scene.animate && presented ? SDL_GetTicksNS() + 16666667 : 0;
         retry |= win.dirty || win.closing;
+      }
+      if (win.next_frame) {
+        int ms = std::max<int64_t>(
+            0, (int64_t(win.next_frame) - int64_t(SDL_GetTicksNS()) + 999999) /
+                   1000000);
+        delay = delay < 0 ? ms : std::min(ms, delay);
       }
       done &= win.frames >= o.frames;
     }
@@ -313,8 +345,8 @@ int run(const Options &o) {
     if (count != windows.all.size())
       retry = true;
     SDL_Event e;
-    if (o.frames || retry) {
-      if (SDL_WaitEventTimeout(&e, 16))
+    if (o.frames || retry || delay >= 0) {
+      if (SDL_WaitEventTimeout(&e, delay >= 0 ? std::min(delay, 16) : 16))
         process(e);
     } else {
       if (!SDL_WaitEvent(&e))

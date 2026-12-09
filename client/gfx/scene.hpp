@@ -1,7 +1,9 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 namespace side2::ui {
 using Tint = uint32_t; // RRGGBBAA
@@ -26,7 +28,32 @@ struct Batch {
   Rect clip;
   uint32_t first{}, count{};
 };
+struct ShaderScope {
+  std::string path;
+  Rect area, cursor;
+  std::array<float, 8> uniforms{};
+  uint32_t begin{}, end{};
+  int parent = -1;
+};
 struct Scene {
+  std::vector<ShaderScope> effects;
+  int scope = -1, epoch = 0;
+  bool animate{};
+  std::string diagnostic;
+  void push_shader(ShaderScope fx) {
+    fx.area = clips.back();
+    fx.begin = quads.size();
+    fx.parent = scope;
+    scope = int(effects.size());
+    effects.push_back(std::move(fx));
+  }
+  void pop_shader() {
+    if (scope >= 0) {
+      effects[scope].end = quads.size();
+      scope = effects[scope].parent;
+    }
+  }
+
   std::vector<Quad> quads;
   std::vector<Batch> batches;
   std::vector<Rect> clips;

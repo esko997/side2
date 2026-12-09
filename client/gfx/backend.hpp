@@ -11,6 +11,7 @@ public:
   ~GfxBackend();
   void add_window(SDL_Window *);
   void destroy_window(SDL_WindowID);
+  void sample_pixel(int x, int y);
   void resize(SDL_WindowID);
   bool present(SDL_WindowID, Scene &, Font &);
 };

@@ -57,6 +57,10 @@ enum Op {
   Line,
   Clip,
   ClipReset,
+  ShaderPush,
+  ShaderPop,
+  Animate,
+  ShaderDepth,
   Summary,
   WinConfigure
 };
@@ -130,6 +134,60 @@ int binding(lua_State *l) {
       push(l, win.options.role);
       lua_setfield(l, -2, "role");
       return 1;
+    }
+    case Animate:
+      canvas(l).animate = true;
+      break;
+    case ShaderDepth:
+      lua_pushinteger(l, canvas(l).scope);
+      return 1;
+    case ShaderPop:
+      canvas(l).pop_shader();
+      break;
+    case ShaderPush: {
+      auto &c = canvas(l);
+      if (c.effects.size() >= 32)
+        throw std::runtime_error("maximum 32 shader scopes per window");
+      ShaderScope fx;
+      fx.path = str(l, 1);
+      auto path = std::filesystem::path(fx.path);
+      if (path.is_relative() && !std::filesystem::exists(path)) {
+        lua_getglobal(l, "SIDE2_UI_DIR");
+        path = std::filesystem::path(str(l, -1)).parent_path().parent_path() /
+               path;
+        lua_pop(l, 1);
+      }
+      fx.path = std::filesystem::absolute(path).lexically_normal().string();
+      auto &term = u.panes->terminal_box;
+      auto area = c.clips.back();
+      fx.cursor = {term.x + ws.screen.cursor.x * u.font->cell - area.x,
+                   term.y + ws.screen.cursor.y * u.font->line - area.y,
+                   float(u.font->cell), float(u.font->line)};
+      if (lua_istable(l, 2)) {
+        for (int i = 0; i < 8; i++) {
+          lua_rawgeti(l, 2, i + 1);
+          if (lua_isnil(l, -1)) {
+            lua_pop(l, 1);
+            lua_getfield(l, 2, ("u" + std::to_string(i)).c_str());
+          }
+          fx.uniforms[i] = luaL_optnumber(l, -1, 0);
+          lua_pop(l, 1);
+        }
+        lua_getfield(l, 2, "cursor");
+        if (lua_istable(l, -1)) {
+          float *fields[] = {&fx.cursor.x, &fx.cursor.y, &fx.cursor.w,
+                             &fx.cursor.h};
+          int i = 0;
+          for (auto name : {"x", "y", "w", "h"}) {
+            lua_getfield(l, -1, name);
+            *fields[i++] = luaL_optnumber(l, -1, 0);
+            lua_pop(l, 1);
+          }
+        }
+        lua_pop(l, 1);
+      }
+      c.push_shader(std::move(fx));
+      break;
     }
     case Border:
     case Gradient:
@@ -357,6 +415,10 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"configure", WinConfigure}});
   table(L, this, "draw",
         {{"rect", RectOp},
+         {"push_shader", ShaderPush},
+         {"pop_shader", ShaderPop},
+         {"shader_scope", ShaderDepth},
+         {"request_animation_frame", Animate},
          {"border", Border},
          {"gradient", Gradient},
          {"shadow", Shadow},
@@ -507,6 +569,9 @@ void Ui::draw(Scene &s, Font &f, int w, int h) {
     lua_pushinteger(L, current);
     call(module, "draw", 3);
   }
+  while (s.scope >= 0)
+    s.pop_shader();
+  s.epoch = reloads;
   scene = nullptr;
   font = nullptr;
   s.clips.resize(1);

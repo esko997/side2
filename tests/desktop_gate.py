@@ -21,9 +21,9 @@ def run_gate(name, desktop, daemon, root):
                 if sock.exists():
                     break
                 time.sleep(.01)
-            def run(stage, frames):
+            def run(stage, frames, extra=()):
                 result = subprocess.run([desktop, "--socket", sock, "--ui", root/"tests"/(name+".lua"),
-                                         "--smoke-frames", str(frames)], timeout=15, capture_output=True,
+                                         "--smoke-frames", str(frames), *extra], timeout=15, capture_output=True,
                                         text=True, env=dict(env, SIDE2_STAGE=stage), cwd=root)
                 print(result.stdout, result.stderr, flush=True)
                 result.check_returncode()
@@ -33,8 +33,34 @@ def run_gate(name, desktop, daemon, root):
                 assert first.stdout.count("presented=3\n") == 2 and first.stderr.count("Vulkan:") == 1
                 run("close", 7)
                 run("single", 3)
+            elif name == "shader_effects":
+                assert "presented=5" in run("crt",5,["--sample-pixel","24","24"]).stdout
+                result = run("verify", 8, ["--sample-pixel", "24", "24"])
+                samples = [s[7:] for s in result.stdout.splitlines() if s.startswith("sample=")]
+                assert len(samples)==8 and samples[0]!=samples[1] and samples[2]==samples[3], samples
+                # Returned BGRA8 sample. Red is uniform u0, green is cursor.x/10
+                # and blue comes from the source texture. The new history shader
+                # halves the previous red each frame and clears the blue channel.
+                b,g,r,a=bytes.fromhex(samples[2])
+                assert b==187 and abs(g-179)<=8 and abs(r-77)<=1 and a==255, samples
+                for prev, curr in zip(samples[3:7],samples[4:8]):
+                    pixel=bytes.fromhex(curr)
+                    assert pixel[0]==0 and abs(pixel[2]-bytes.fromhex(prev)[2]/2)<=1, samples
+                assert "GLSL:" in result.stderr and "uniform and history verified" in result.stdout
+                idle = subprocess.Popen([desktop, "--socket", sock, "--ui", root/"lua/ui/init.lua"], cwd=root, env=env)
+                try:
+                    time.sleep(.45)
+                    def ticks():
+                        fields=Path(f"/proc/{idle.pid}/stat").read_text().rsplit(") ",1)[1].split()
+                        return int(fields[11])+int(fields[12])
+                    before=ticks();time.sleep(.5);used=ticks()-before
+                    assert idle.poll() is None and used<=2, used
+                    print("static idle CPU ticks/0.5s:",used)
+                finally:
+                    idle.terminate();idle.wait(timeout=5)
             else:
-                run("verify", 5)
+                result=run("verify", 5)
+                assert "verified" in result.stdout
         finally:
             proc.terminate()
             proc.wait(timeout=5)

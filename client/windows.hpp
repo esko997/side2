@@ -15,6 +15,8 @@ struct DesktopWindow {
   Panes panes;
   bool dirty = true, closing = false;
   int frames{};
+  uint64_t next_frame{};
+  std::string shader_error;
   DesktopWindow(Workspace &ws) : panes{ws} {}
 };
 class Windows {
