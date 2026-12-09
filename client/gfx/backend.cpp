@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <vk_mem_alloc.h>
 #include <volk.h>
@@ -61,7 +62,7 @@ struct GfxBackend::Impl {
   VkQueue queue{};
   uint32_t family{};
   VmaAllocator allocator{};
-  Swapchain swap;
+  std::map<SDL_WindowID, Swapchain> swaps;
   VkCommandPool pool{};
   VkCommandBuffer cmd{};
   VkFence fence{};
@@ -77,6 +78,7 @@ struct GfxBackend::Impl {
   VkPipelineLayout layout{};
   Buffer staging, instances;
   void init(SDL_Window *window) {
+    auto &swap = swaps[SDL_GetWindowID(window)];
     swap.window = window;
     VK_TRY(volkInitialize());
     uint32_t n;
@@ -543,11 +545,19 @@ struct GfxBackend::Impl {
       VK_TRY(result);
     return true;
   }
+  void destroy(Swapchain &swap) {
+    if (dev) {
+      clear_swap(swap);
+      vkDestroyPipeline(dev, swap.pipeline, nullptr);
+    }
+    if (swap.surface)
+      SDL_Vulkan_DestroySurface(instance, swap.surface, nullptr);
+  }
   ~Impl() {
     if (dev) {
       vkDeviceWaitIdle(dev);
-      clear_swap(swap);
-      vkDestroyPipeline(dev, swap.pipeline, nullptr);
+      for (auto &[id, swap] : swaps)
+        destroy(swap);
       vkDestroyPipelineLayout(dev, layout, nullptr);
       vkDestroyDescriptorPool(dev, descriptors, nullptr);
       vkDestroyDescriptorSetLayout(dev, set_layout, nullptr);
@@ -564,8 +574,9 @@ struct GfxBackend::Impl {
       vkDestroyCommandPool(dev, pool, nullptr);
       vkDestroyDevice(dev, nullptr);
     }
-    if (swap.surface)
-      SDL_Vulkan_DestroySurface(instance, swap.surface, nullptr);
+    if (!dev)
+      for (auto &[id, swap] : swaps)
+        destroy(swap);
     if (instance)
       vkDestroyInstance(instance, nullptr);
   }
@@ -574,8 +585,31 @@ GfxBackend::GfxBackend(SDL_Window *w) : impl(std::make_unique<Impl>()) {
   impl->init(w);
 }
 GfxBackend::~GfxBackend() = default;
-void GfxBackend::resize() { impl->swap.stale = true; }
-bool GfxBackend::present(Scene &s, Font &f) {
-  return impl->draw(impl->swap, s, f);
+void GfxBackend::add_window(SDL_Window *w) {
+  auto id = SDL_GetWindowID(w);
+  auto &target = impl->swaps[id];
+  target.window = w;
+  try {
+    if (!SDL_Vulkan_CreateSurface(w, impl->instance, nullptr, &target.surface))
+      throw std::runtime_error(SDL_GetError());
+    VkBool32 present{};
+    VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(impl->physical, impl->family,
+                                                target.surface, &present));
+    if (!present)
+      throw std::runtime_error("device cannot present to this surface");
+  } catch (...) {
+    impl->destroy(target);
+    impl->swaps.erase(id);
+    throw;
+  }
+}
+void GfxBackend::destroy_window(SDL_WindowID id) {
+  VK_TRY(vkDeviceWaitIdle(impl->dev));
+  impl->destroy(impl->swaps.at(id));
+  impl->swaps.erase(id);
+}
+void GfxBackend::resize(SDL_WindowID id) { impl->swaps.at(id).stale = true; }
+bool GfxBackend::present(SDL_WindowID id, Scene &s, Font &f) {
+  return impl->draw(impl->swaps.at(id), s, f);
 }
 } // namespace side2::ui

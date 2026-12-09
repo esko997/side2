@@ -10,21 +10,44 @@ local function select_id(ids, preferred)
 end
 
 local function persist(s)
-    api.layout_set(("side2/1 %s %d %d %.4f"):format(api.focus(), s.term, s.buf, s.split))
+    local rows = {("side2/1 %s %d %d %.4f"):format(api.focus(), s.term, s.buf, s.split)}
+    local function escape(v) return (v:gsub("[^%w ]", function(c) return ("%%%02x"):format(c:byte()) end)) end
+    for _, id in ipairs(side2.window.list()) do
+        local w = side2.window.describe(id)
+        rows[#rows + 1] = ("%d %d %s|%s"):format(w.width, w.height, escape(w.role), escape(w.title))
+    end
+    api.layout_set(table.concat(rows, "\n"))
 end
 
 return {
     init = function(s)
         local layout = api.layout_get()
-        local focus, term, buf, split = layout:match("^side2/1 (%a+) (%d+) (%d+) ?([%d.]*)$")
+        local focus, term, buf, split = layout:match("^[^\n]*"):match("^side2/1 (%a+) (%d+) (%d+) ?([%d.]*)$")
         s.split = math.max(0.1, math.min(0.9, tonumber(split) or default_split))
         s.default_split = default_split
         s.term = api.terminal(select_id(api.sessions(), tonumber(term)))
         s.buf = api.buffer(select_id(api.buffers(), tonumber(buf)))
         api.focus(focus == "terminal" and "terminal" or "editor")
+        local primary = side2.window.list()[1]
+        if primary then
+            local function unescape(v) return (v:gsub("%%(%x%x)", function(c) return string.char(tonumber(c, 16)) end)) end
+            for width, height, role, title in layout:gmatch("\n(%d+) (%d+) ([^|\n]*)|([^\n]*)") do
+                local opts = {width=tonumber(width),height=tonumber(height),role=unescape(role),title=unescape(title)}
+                if primary then
+                    side2.window.configure(primary, opts.width, opts.height, opts.role)
+                    side2.window.set_title(primary, opts.title)
+                    primary = nil
+                else side2.window.open(opts) end
+            end
+        end
         if layout == "" then persist(s) end
     end,
 
+    on_new_window = function(s)
+        side2.window.open({title="SIDE2 · Workspace", role="workspace"})
+        persist(s)
+    end,
+    on_windows = persist,
     on_reload = function(s)
         if s.default_split ~= default_split then
             s.split = math.max(0.1, math.min(0.9, default_split))

@@ -80,12 +80,7 @@ void diagnostic(const Workspace &ws) {
             << "\n";
 }
 struct Video {
-  SDL_Window *window{};
-  ~Video() {
-    if (window)
-      SDL_DestroyWindow(window);
-    SDL_Quit();
-  }
+  ~Video() { SDL_Quit(); }
 };
 int run(const Options &o) {
   Video video;
@@ -93,12 +88,6 @@ int run(const Options &o) {
   if (!o.check) {
     if (!SDL_Init(SDL_INIT_VIDEO))
       throw std::runtime_error(SDL_GetError());
-    video.window = SDL_CreateWindow(title, 1080, 680,
-                                    SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
-                                        SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    if (!video.window)
-      throw std::runtime_error(SDL_GetError());
-    SDL_SetWindowMinimumSize(video.window, 360, 220);
     wake = SDL_RegisterEvents(1);
     if (!wake)
       throw std::runtime_error(SDL_GetError());
@@ -112,7 +101,10 @@ int run(const Options &o) {
     }
   });
   Panes panes{ws};
-  Ui ui(panes, o.ui);
+  Windows windows(ws);
+  if (!o.check)
+    windows.open({});
+  Ui ui(panes, windows, o.ui);
   double ms = std::chrono::duration<double, std::milli>(
                   std::chrono::steady_clock::now() - start)
                   .count();
@@ -124,40 +116,60 @@ int run(const Options &o) {
     diagnostic(ws);
     return 0;
   }
-  GfxBackend gfx(video.window);
   std::unique_ptr<Font> font;
   int font_px = 0;
-  if (!SDL_StartTextInput(video.window))
-    throw std::runtime_error(SDL_GetError());
-  bool dirty = true, running = true;
-  int frames = 0;
+  bool running = true, layout_changed = false;
   auto process = [&](SDL_Event &e) {
-    if (e.type == SDL_EVENT_QUIT ||
-        e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+    if (e.type == SDL_EVENT_QUIT) {
       running = false;
       return;
     }
     if (e.type == wake) {
       ws.drain();
-      dirty = true;
+      windows.invalidate();
       return;
     }
+    auto *target = SDL_GetWindowFromEvent(&e);
+    if (!target)
+      return;
+    auto id = SDL_GetWindowID(target);
+    auto it = windows.all.find(id);
+    if (it == windows.all.end())
+      return;
+    auto &win = it->second;
+    auto &panes = win.panes;
+    ui.panes = &panes;
+    ui.current = id;
+    if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+      win.closing = true;
+      return;
+    }
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+      windows.active = id;
+      windows.invalidate();
+      return;
+    }
+    if (e.type == SDL_EVENT_WINDOW_RESIZED)
+      layout_changed = true;
     if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
         e.type == SDL_EVENT_WINDOW_RESTORED ||
         e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
-      gfx.resize();
-      dirty = true;
+      windows.gfx->resize(id);
+      win.dirty = true;
       return;
     }
     if (e.type == SDL_EVENT_WINDOW_EXPOSED) {
-      dirty = true;
+      win.dirty = true;
       return;
     }
     int w, h, lw, lh;
-    SDL_GetWindowSizeInPixels(video.window, &w, &h);
-    SDL_GetWindowSize(video.window, &lw, &lh);
+    SDL_GetWindowSizeInPixels(target, &w, &h);
+    SDL_GetWindowSize(target, &lw, &lh);
     auto xy = [&](float x, float y) {
-      return std::pair{x * w / std::max(1, lw), y * h / std::max(1, lh)};
+      float scale =
+          16 * SDL_GetWindowDisplayScale(target) / std::max(1, font_px);
+      return std::pair{x * w / std::max(1, lw) / scale,
+                       y * h / std::max(1, lh) / scale};
     };
     try {
       switch (e.type) {
@@ -180,8 +192,14 @@ int run(const Options &o) {
         auto k = e.key;
         if ((k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_SHIFT) &&
             k.scancode == SDL_SCANCODE_R) {
-          if (!k.repeat)
+          if (!k.repeat) {
             ui.reload();
+            windows.invalidate();
+          }
+        } else if ((k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_SHIFT) &&
+                   k.scancode == SDL_SCANCODE_N) {
+          if (!k.repeat)
+            ui.notify("on_new_window");
         } else if ((k.mod & SDL_KMOD_CTRL) && k.scancode == SDL_SCANCODE_TAB)
           ui.focus(ws.focus == "editor" ? "terminal" : "editor");
         else if ((k.mod & SDL_KMOD_ALT) &&
@@ -201,31 +219,85 @@ int run(const Options &o) {
     } catch (const Problem &err) {
       ws.notice = err.what();
     }
-    dirty = true;
+    win.dirty = true;
   };
-  while (running) {
-    if (dirty || o.frames) {
-      int w, h;
-      SDL_GetWindowSizeInPixels(video.window, &w, &h);
-      int px = std::max(
-          10, int(std::lround(16 * SDL_GetWindowDisplayScale(video.window))));
-      if (px != font_px) {
-        font = std::make_unique<Font>(o.font, px);
-        font_px = px;
-      }
-      font->begin_frame();
-      Scene scene(w, h);
-      ui.draw(scene, *font, w, h);
-      bool presented = gfx.present(scene, *font);
-      dirty = !presented &&
-              !(SDL_GetWindowFlags(video.window) & SDL_WINDOW_MINIMIZED);
-      if (presented && o.frames && ++frames >= o.frames) {
-        std::cout << "presented=" << frames << "\n";
-        return ui.error.empty() ? 0 : 1;
-      }
+  size_t count = windows.all.size();
+  while (running && !windows.all.empty()) {
+    for (auto it = windows.all.begin(); it != windows.all.end();) {
+      auto id = it->first;
+      bool closing = it->second.closing;
+      ++it;
+      if (closing)
+        windows.destroy(id);
     }
+    if (windows.all.empty())
+      break;
+    ui.panes = &windows.all.begin()->second.panes;
+    if (layout_changed || count != windows.all.size()) {
+      count = windows.all.size();
+      ui.notify("on_windows");
+      layout_changed = false;
+      windows.invalidate();
+    }
+    int px = 16;
+    for (auto &[id, win] : windows.all)
+      px = std::max(px, int(std::lround(
+                            16 * SDL_GetWindowDisplayScale(win.handle.get()))));
+    if (px != font_px) {
+      font = std::make_unique<Font>(o.font, px);
+      font_px = px;
+      windows.invalidate();
+    }
+    bool retry = false, done = o.frames > 0;
+    for (auto &[id, win] : windows.all) {
+      if (win.closing) {
+        retry = true;
+        continue;
+      }
+      if (win.dirty || (o.frames && win.frames < o.frames)) {
+        auto *target = win.handle.get();
+        int w, h;
+        SDL_GetWindowSizeInPixels(target, &w, &h);
+        float scale = 16 * SDL_GetWindowDisplayScale(target) / font_px;
+        int vw = std::lround(w / scale), vh = std::lround(h / scale);
+        font->begin_frame();
+        Scene scene(vw, vh);
+        ui.current = id;
+        ui.panes = &win.panes;
+        win.panes.drives_size = windows.active == id;
+        ui.draw(scene, *font, vw, vh);
+        auto scaled = [scale](Rect &r) {
+          r.x *= scale;
+          r.y *= scale;
+          r.w *= scale;
+          r.h *= scale;
+        };
+        for (auto &q : scene.quads) {
+          scaled(q.box);
+          if (q.radius > 0)
+            q.radius *= scale;
+          q.shear *= scale;
+        }
+        for (auto &b : scene.batches)
+          scaled(b.clip);
+        bool presented = windows.gfx->present(id, scene, *font);
+        if (presented) {
+          ++win.frames;
+          if (o.frames)
+            std::cout << "window=" << id << " presented=" << win.frames << "\n";
+        }
+        win.dirty =
+            !presented && !(SDL_GetWindowFlags(target) & SDL_WINDOW_MINIMIZED);
+        retry |= win.dirty || win.closing;
+      }
+      done &= win.frames >= o.frames;
+    }
+    if (done)
+      return ui.error.empty() ? 0 : 1;
+    if (count != windows.all.size())
+      retry = true;
     SDL_Event e;
-    if (o.frames) {
+    if (o.frames || retry) {
       if (SDL_WaitEventTimeout(&e, 16))
         process(e);
     } else {

@@ -7,6 +7,7 @@ struct Panes {
   Workspace &ws;
   Rect editor_box, terminal_box;
   int editor_top{}, editor_left{};
+  bool drives_size = true;
   bool follow = true, save_prompt{};
   std::string filename;
   void editor(Scene &, Font &, Rect);

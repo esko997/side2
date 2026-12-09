@@ -9,7 +9,9 @@ class GfxBackend {
 public:
   explicit GfxBackend(SDL_Window *);
   ~GfxBackend();
-  void resize();
-  bool present(Scene &, Font &);
+  void add_window(SDL_Window *);
+  void destroy_window(SDL_WindowID);
+  void resize(SDL_WindowID);
+  bool present(SDL_WindowID, Scene &, Font &);
 };
 } // namespace side2::ui

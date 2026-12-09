@@ -1,0 +1,35 @@
+#pragma once
+#include "client/gfx/backend.hpp"
+#include "client/panes.hpp"
+#include <map>
+namespace side2::ui {
+using WindowId = SDL_WindowID;
+struct WindowOptions {
+  std::string title = "SIDE2 · Editor & Terminal", role = "workspace";
+  int width = 1080, height = 680;
+};
+struct DesktopWindow {
+  std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> handle{
+      nullptr, SDL_DestroyWindow};
+  WindowOptions options;
+  Panes panes;
+  bool dirty = true, closing = false;
+  int frames{};
+  DesktopWindow(Workspace &ws) : panes{ws} {}
+};
+class Windows {
+  Workspace &ws;
+
+public:
+  std::map<WindowId, DesktopWindow> all;
+  std::unique_ptr<GfxBackend> gfx;
+  WindowId active{};
+  explicit Windows(Workspace &workspace) : ws(workspace) {}
+  WindowId open(WindowOptions);
+  void destroy(WindowId);
+  void invalidate() {
+    for (auto &[id, w] : all)
+      w.dirty = true;
+  }
+};
+} // namespace side2::ui

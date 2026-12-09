@@ -183,7 +183,8 @@ void Panes::terminal(Scene &scene, Font &f, Rect box) {
   terminal_box = box;
   scene.push(box);
   auto &t = ws.screen;
-  ws.resize(int(box.w) / f.cell, int(box.h) / f.line, f.cell, f.line);
+  if (drives_size)
+    ws.resize(int(box.w) / f.cell, int(box.h) / f.line, f.cell, f.line);
   int out = 0;
   auto draw = [&](const Row &row) {
     float y = box.y + out++ * f.line;

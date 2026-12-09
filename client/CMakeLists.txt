@@ -25,7 +25,7 @@ foreach(shader IN ITEMS quad.vert quad.frag)
     DEPENDS "${PROJECT_SOURCE_DIR}/shaders/${shader}" VERBATIM)
   list(APPEND shader_headers "${header}")
 endforeach()
-add_executable(side2 main.cpp workspace.cpp panes.cpp lua/ui.cpp gfx/font.cpp gfx/backend.cpp
+add_executable(side2 main.cpp windows.cpp workspace.cpp panes.cpp lua/ui.cpp gfx/font.cpp gfx/backend.cpp
   gfx/allocator.cpp "${volk_SOURCE_DIR}/volk.c" ${shader_headers})
 target_include_directories(side2 SYSTEM PRIVATE "${volk_SOURCE_DIR}" "${vma_SOURCE_DIR}/include"
   "${vkheaders_SOURCE_DIR}/include")
@@ -45,4 +45,13 @@ if(BUILD_TESTING)
   add_test(NAME client_hydration COMMAND side2_daemon_tests client_hydration
     $<TARGET_FILE:side2d> $<TARGET_FILE:side2> "${PROJECT_SOURCE_DIR}/lua/ui/init.lua")
   set_tests_properties(client_hydration PROPERTIES TIMEOUT 30)
+endif()
+if(BUILD_TESTING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  function(desktop_gate name)
+    add_test(NAME ${name} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/desktop_gate.py"
+      "${name}" $<TARGET_FILE:side2> $<TARGET_FILE:side2d> "${PROJECT_SOURCE_DIR}")
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endfunction()
+  desktop_gate(multi_window)
 endif()

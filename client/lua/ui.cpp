@@ -43,15 +43,85 @@ enum Op {
   GetLayout,
   SetLayout,
   Focus,
-  Info
+  Info,
+  WinOpen,
+  WinClose,
+  WinList,
+  WinDescribe,
+  WinTitle,
+  WinConfigure
 };
 int binding(lua_State *l) {
   // Unwind native exceptions before lua_error transfers control back to pcall.
   try {
     auto &u = ui(l);
-    auto &ws = u.panes.ws;
+    auto &ws = u.panes->ws;
     auto op = Op(lua_tointeger(l, lua_upvalueindex(2)));
     switch (op) {
+    case WinOpen: {
+      WindowOptions o;
+      if (lua_istable(l, 1)) {
+        lua_getfield(l, 1, "title");
+        if (lua_isstring(l, -1))
+          o.title = str(l, -1);
+        lua_pop(l, 1);
+        lua_getfield(l, 1, "role");
+        if (lua_isstring(l, -1))
+          o.role = str(l, -1);
+        lua_pop(l, 1);
+        lua_getfield(l, 1, "width");
+        o.width = luaL_optinteger(l, -1, o.width);
+        lua_pop(l, 1);
+        lua_getfield(l, 1, "height");
+        o.height = luaL_optinteger(l, -1, o.height);
+        lua_pop(l, 1);
+      }
+      lua_pushinteger(l, u.windows.open(o));
+      return 1;
+    }
+    case WinList: {
+      lua_newtable(l);
+      int i = 1;
+      for (auto &[id, w] : u.windows.all)
+        if (!w.closing) {
+          lua_pushinteger(l, id);
+          lua_rawseti(l, -2, i++);
+        }
+      return 1;
+    }
+    case WinClose:
+    case WinTitle:
+    case WinDescribe:
+    case WinConfigure: {
+      auto &win = u.windows.all.at(luaL_checkinteger(l, 1));
+      auto *h = win.handle.get();
+      if (op == WinClose) {
+        win.closing = true;
+        return 0;
+      }
+      if (op == WinTitle) {
+        auto title = str(l, 2);
+        SDL_SetWindowTitle(h, title.c_str());
+        return 0;
+      }
+      if (op == WinConfigure) {
+        SDL_SetWindowSize(h, luaL_checkinteger(l, 2), luaL_checkinteger(l, 3));
+        win.options.role = str(l, 4);
+        return 0;
+      }
+      int w, hgt;
+      SDL_GetWindowSize(h, &w, &hgt);
+      lua_newtable(l);
+      lua_pushinteger(l, w);
+      lua_setfield(l, -2, "width");
+      lua_pushinteger(l, hgt);
+      lua_setfield(l, -2, "height");
+      push(l, SDL_GetWindowTitle(h));
+      lua_setfield(l, -2, "title");
+      push(l, win.options.role);
+      lua_setfield(l, -2, "role");
+      return 1;
+    }
     case RectOp:
       canvas(l).rect(rect(l, 1), Tint(luaL_checknumber(l, 5)),
                      luaL_optnumber(l, 6, 0));
@@ -80,9 +150,9 @@ int binding(lua_State *l) {
       auto id = uint64_t(luaL_checknumber(l, 1));
       auto r = rect(l, 2);
       if (op == Terminal && id == ws.screen.session_id.value)
-        u.panes.terminal(c, *u.font, r);
+        u.panes->terminal(c, *u.font, r);
       if (op == Editor && id == ws.buffer.buffer_id.value)
-        u.panes.editor(c, *u.font, r);
+        u.panes->editor(c, *u.font, r);
       break;
     }
     case Sessions:
@@ -147,7 +217,8 @@ int binding(lua_State *l) {
       lua_setfield(l, -2, "focus");
       lua_pushboolean(l, ws.buffer.dirty);
       lua_setfield(l, -2, "dirty");
-      push(l, u.panes.save_prompt ? "Save as  " + u.panes.filename : ws.notice);
+      push(l,
+           u.panes->save_prompt ? "Save as  " + u.panes->filename : ws.notice);
       lua_setfield(l, -2, "notice");
       return 1;
     }
@@ -170,12 +241,20 @@ void table(lua_State *l, Ui *u, const char *name,
   lua_setfield(l, -2, name);
 }
 } // namespace
-Ui::Ui(Panes &p, std::string script) : path(std::move(script)), panes(p) {
+Ui::Ui(Panes &p, Windows &win, std::string script)
+    : path(std::move(script)), panes(&p), windows(win) {
   L = luaL_newstate();
   if (!L)
     throw std::runtime_error("Lua allocation failed");
   luaL_openlibs(L);
   lua_newtable(L);
+  table(L, this, "window",
+        {{"open", WinOpen},
+         {"close", WinClose},
+         {"list", WinList},
+         {"describe", WinDescribe},
+         {"set_title", WinTitle},
+         {"configure", WinConfigure}});
   table(L, this, "draw",
         {{"rect", RectOp},
          {"text", Text},
@@ -250,6 +329,10 @@ void Ui::reload() {
   module = candidate;
   error.clear();
 }
+void Ui::notify(const char *name) {
+  if (module != -1)
+    call(module, name, 0);
+}
 void Ui::focus(std::string name) {
   if (module == -1)
     return;
@@ -259,11 +342,12 @@ void Ui::focus(std::string name) {
 void Ui::draw(Scene &s, Font &f, int w, int h) {
   scene = &s;
   font = &f;
-  panes.editor_box = panes.terminal_box = {};
+  panes->editor_box = panes->terminal_box = {};
   if (module != -1) {
     lua_pushnumber(L, w);
     lua_pushnumber(L, h);
-    call(module, "draw", 2);
+    lua_pushinteger(L, current);
+    call(module, "draw", 3);
   }
   scene = nullptr;
   font = nullptr;

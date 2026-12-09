@@ -1,5 +1,5 @@
 #pragma once
-#include "client/panes.hpp"
+#include "client/windows.hpp"
 struct lua_State;
 namespace side2::ui {
 class Ui {
@@ -9,14 +9,17 @@ class Ui {
   bool call(int ref, const char *name, int args);
 
 public:
-  Panes &panes;
+  Panes *panes;
+  Windows &windows;
+  WindowId current{};
   Scene *scene{};
   Font *font{};
   int reloads{};
   std::string error;
-  explicit Ui(Panes &, std::string script);
+  explicit Ui(Panes &, Windows &, std::string script);
   ~Ui();
   void reload();
+  void notify(const char *name);
   void draw(Scene &, Font &, int w, int h);
   void focus(std::string name);
 };
