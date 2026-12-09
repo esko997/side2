@@ -1,10 +1,15 @@
 #include "shared/io.hpp"
+#ifdef SIDE2_TEST_DESKTOP
+#include "client/workspace.hpp"
+#endif
 #include <chrono>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <ghostty/vt/key/event.h>
 #include <iostream>
+#include <sstream>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -301,7 +306,87 @@ void buffers(Fixture &f) {
   c.call<Ack>(BufferClose{id});
   check(c.call<BufferListing>(BufferList{}).buffers.empty(), "close buffer");
 }
-void reconnect(Fixture &f) {
+uint64_t hash_bytes(std::string_view data) {
+  uint64_t value = 14695981039346656037ull;
+  for (unsigned char b : data)
+    value = (value ^ b) * 1099511628211ull;
+  return value;
+}
+#ifdef SIDE2_TEST_DESKTOP
+void rapid_editor_input(Fixture &f) {
+  ui::Workspace ws(f.socket, [] {});
+  ws.open({});
+  ws.edit(0, 0, "draft", 5);
+  auto path = f.root + "/note";
+  ws.save(path);
+  // Input can already be in SDL's queue before the socket wake is handled.
+  // Deliberately move twice and type without calling drain between events.
+  ws.edit(5, 5, "", 0);
+  ws.edit(0, 0, "", 2);
+  check(ws.buffer.cursor_byte_offset == 2 && !ws.buffer.dirty,
+        "clean cursor move acknowledged");
+  auto cursor = ws.buffer.cursor_byte_offset;
+  ws.edit(cursor, cursor, "!", cursor + 1);
+  ws.save({});
+  std::ifstream file(path);
+  std::string text;
+  std::getline(file, text);
+  check(text == "dr!aft" && ws.notice.empty(), "rapid move, type and save");
+}
+#endif
+void verify_desktop(Fixture &f, const char *binary, const char *ui,
+                    const TerminalFrame &frame, const BufferSnapshot &b,
+                    const std::string &layout) {
+  std::string output = f.root + "/hydration";
+  pid_t child = fork();
+  sys_check(child >= 0, "fork desktop");
+  if (!child) {
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int fd = open(output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0)
+      _exit(126);
+    close(fd);
+    execl(binary, binary, "--socket", f.socket.c_str(), "--ui", ui,
+          "--hydrate-check", nullptr);
+    _exit(127);
+  }
+  int status{};
+  pid_t done;
+  do {
+    done = waitpid(child, &status, 0);
+  } while (done < 0 && errno == EINTR);
+  check(done == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "desktop hydration process");
+  std::ifstream file(output);
+  std::string timing, field;
+  std::getline(file, timing);
+  check(timing.starts_with("hydrate_ms=") && std::stod(timing.substr(11)) < 200,
+        "desktop hydration exceeded 200 ms");
+  std::cout << timing << '\n';
+  std::string grid;
+  for (auto &row : frame.changed) {
+    for (auto &cell : row.cells)
+      for (auto cp : cell.grapheme)
+        for (int shift : {24, 16, 8, 0})
+          grid += static_cast<char>(cp >> shift);
+    grid += '\n';
+  }
+  std::ostringstream want;
+  want << "terminal=" << frame.session_id.value
+       << " buffer=" << b.buffer_id.value
+       << " dirty=1 cursor=" << b.cursor_byte_offset
+       << " revision=" << b.buffer_rev.value
+       << " text_hash=" << hash_bytes(b.text)
+       << " layout_hash=" << hash_bytes(layout)
+       << " grid_hash=" << hash_bytes(grid) << " focus=terminal";
+  std::getline(file, field);
+  check(field == want.str(),
+        "desktop restored exact screen, buffer, cursor and layout");
+}
+void reconnect(Fixture &f, const char *desktop = nullptr,
+               const char *ui = nullptr) {
+  std::string layout =
+      desktop ? "side2/1 terminal 1 1" : "split: editor | terminal";
   SessionId id;
   BufferId buf;
   DaemonId daemon;
@@ -323,11 +408,11 @@ void reconnect(Fixture &f) {
                BufferEdit{buf, b.buffer_rev, 0, 0, "unsaved ✓", 3})
               .ok,
           "scratch edit");
-    c.call<LayoutSnapshot>(LayoutSet{"split: editor | terminal"});
+    c.call<LayoutSnapshot>(LayoutSet{layout});
   }
   Client c(f.socket);
   check(c.welcome.daemon_id == daemon && c.welcome.terminals.at(0).alive &&
-            c.welcome.layout.blob == "split: editor | terminal",
+            c.welcome.layout.blob == layout,
         "welcome hydration");
   auto b = c.call<BufferSnapshot>(BufferGet{buf});
   check(b.dirty && b.text == "unsaved ✓" && b.cursor_byte_offset == 3,
@@ -335,6 +420,8 @@ void reconnect(Fixture &f) {
   auto screen = c.call<TerminalFrame>(TerminalAttach{id, {}});
   check(screen.is_full_snapshot && contains(screen, "WAIT_PROMPT> "),
         "terminal hydration");
+  if (desktop)
+    verify_desktop(f, desktop, ui, screen, b, layout);
   c.call<Ack>(TerminalInputBytes{id, "approved\n"});
   see(c, "ANSWERED:approved");
   check(c.push<TerminalExited>([](auto &) { return true; }).exit_code == 0,
@@ -424,7 +511,10 @@ int main(int argc, char **argv) {
   try {
     if (argc == 3 && std::string_view(argv[1]) == "--pty-fixture")
       return pty_fixture(argv[2]);
-    check(argc == 3, "usage: side2_daemon_tests suite daemon-path");
+    check(
+        argc == 3 ||
+            (argc == 5 && std::string_view(argv[1]) == "client_hydration"),
+        "usage: side2_daemon_tests suite daemon-path [desktop-path ui-script]");
     Fixture f(fs::absolute(argv[2]));
     std::string suite = argv[1];
     if (suite == "codec")
@@ -435,6 +525,12 @@ int main(int argc, char **argv) {
       buffers(f);
     else if (suite == "reconnect")
       reconnect(f);
+    else if (suite == "client_hydration")
+      reconnect(f, argv[3], argv[4]);
+#ifdef SIDE2_TEST_DESKTOP
+    else if (suite == "client_input")
+      rapid_editor_input(f);
+#endif
     else if (suite == "lag")
       lag(f);
     else

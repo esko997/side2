@@ -1,0 +1,47 @@
+#pragma once
+#include "shared/io.hpp"
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+namespace side2::ui {
+class Workspace {
+  Fd socket;
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::deque<Packet> packets;
+  std::string failure;
+  std::thread reader;
+  uint64_t serial{};
+  std::function<void()> wake_ui;
+  bool wake_pending{};
+  void read_loop();
+  void apply(Message &);
+  void frame(TerminalFrame);
+
+public:
+  Welcome welcome;
+  TerminalFrame screen;
+  BufferSnapshot buffer;
+  LayoutSnapshot layout;
+  std::vector<Row> history;
+  uint32_t scroll{};
+  std::string focus = "editor", notice;
+  bool refresh_buffer{};
+  bool terminal_exited{};
+  explicit Workspace(const std::string &path, std::function<void()> wake);
+  ~Workspace();
+  Message request(Message);
+  void drain();
+  void terminal(SessionId); // zero creates
+  void open(BufferId, const std::string &path = {});
+  void edit(size_t start, size_t end, std::string replacement, size_t cursor);
+  void save(std::string path);
+  void scroll_terminal(int lines);
+  void resize(int cols, int rows, int cw, int ch);
+
+private:
+  uint16_t last_cw{}, last_ch{};
+};
+} // namespace side2::ui

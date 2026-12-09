@@ -1,0 +1,254 @@
+#include "client/gfx/backend.hpp"
+#include "client/lua/ui.hpp"
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+namespace fs = std::filesystem;
+using namespace side2;
+using namespace side2::ui;
+namespace {
+constexpr char title[] = "SIDE2 · Editor & Terminal";
+struct Options {
+  std::string socket = default_socket(), ui, font;
+  bool check{};
+  int frames{};
+};
+Options options(int argc, char **argv) {
+  Options o;
+  if (auto p = getenv("SIDE2_FONT"))
+    o.font = p;
+  if (auto p = getenv("SIDE2_UI"))
+    o.ui = p;
+  for (int i = 1; i < argc; i++) {
+    std::string arg = argv[i];
+    auto value = [&] {
+      if (++i == argc)
+        throw std::runtime_error("missing value for " + arg);
+      return std::string(argv[i]);
+    };
+    if (arg == "--socket")
+      o.socket = value();
+    else if (arg == "--ui")
+      o.ui = value();
+    else if (arg == "--font")
+      o.font = value();
+    else if (arg == "--hydrate-check")
+      o.check = true;
+    else if (arg == "--smoke-frames") {
+      o.frames = std::stoi(value());
+      if (o.frames < 1)
+        throw std::runtime_error("frame count must be positive");
+    } else
+      throw std::runtime_error("unknown option " + arg);
+  }
+  if (o.ui.empty()) {
+    o.ui = "lua/ui/init.lua";
+    if (!fs::exists(o.ui))
+      o.ui = (fs::read_symlink("/proc/self/exe").parent_path() / o.ui).string();
+  }
+  return o;
+}
+uint64_t fingerprint(std::string_view s) {
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : s) {
+    h ^= c;
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+void diagnostic(const Workspace &ws) {
+  // Fingerprint codepoints in screen order for verification without logging
+  // file/terminal contents.
+  std::string grid;
+  for (auto &row : ws.screen.changed) {
+    for (auto &c : row.cells)
+      for (auto cp : c.grapheme) {
+        for (int shift : {24, 16, 8, 0})
+          grid += char(cp >> shift);
+      }
+    grid += '\n';
+  }
+  std::cout << "terminal=" << ws.screen.session_id.value
+            << " buffer=" << ws.buffer.buffer_id.value
+            << " dirty=" << ws.buffer.dirty
+            << " cursor=" << ws.buffer.cursor_byte_offset
+            << " revision=" << ws.buffer.buffer_rev.value
+            << " text_hash=" << fingerprint(ws.buffer.text)
+            << " layout_hash=" << fingerprint(ws.layout.blob)
+            << " grid_hash=" << fingerprint(grid) << " focus=" << ws.focus
+            << "\n";
+}
+struct Video {
+  SDL_Window *window{};
+  ~Video() {
+    if (window)
+      SDL_DestroyWindow(window);
+    SDL_Quit();
+  }
+};
+int run(const Options &o) {
+  Video video;
+  uint32_t wake = 0;
+  if (!o.check) {
+    if (!SDL_Init(SDL_INIT_VIDEO))
+      throw std::runtime_error(SDL_GetError());
+    video.window = SDL_CreateWindow(title, 1080, 680,
+                                    SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
+                                        SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!video.window)
+      throw std::runtime_error(SDL_GetError());
+    SDL_SetWindowMinimumSize(video.window, 360, 220);
+    wake = SDL_RegisterEvents(1);
+    if (!wake)
+      throw std::runtime_error(SDL_GetError());
+  }
+  auto start = std::chrono::steady_clock::now();
+  Workspace ws(o.socket, [wake] {
+    if (wake) {
+      SDL_Event e{};
+      e.type = wake;
+      SDL_PushEvent(&e);
+    }
+  });
+  Panes panes{ws};
+  Ui ui(panes, o.ui);
+  double ms = std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - start)
+                  .count();
+  std::cout << "hydrate_ms=" << ms << "\n" << std::flush;
+  if (o.check) {
+    if (!ui.error.empty() || !ws.screen.session_id.value ||
+        !ws.buffer.buffer_id.value)
+      return 1;
+    diagnostic(ws);
+    return 0;
+  }
+  GfxBackend gfx(video.window);
+  std::unique_ptr<Font> font;
+  int font_px = 0;
+  if (!SDL_StartTextInput(video.window))
+    throw std::runtime_error(SDL_GetError());
+  bool dirty = true, running = true;
+  int frames = 0;
+  auto process = [&](SDL_Event &e) {
+    if (e.type == SDL_EVENT_QUIT ||
+        e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+      running = false;
+      return;
+    }
+    if (e.type == wake) {
+      ws.drain();
+      dirty = true;
+      return;
+    }
+    if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+        e.type == SDL_EVENT_WINDOW_RESTORED ||
+        e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+      gfx.resize();
+      dirty = true;
+      return;
+    }
+    if (e.type == SDL_EVENT_WINDOW_EXPOSED) {
+      dirty = true;
+      return;
+    }
+    int w, h, lw, lh;
+    SDL_GetWindowSizeInPixels(video.window, &w, &h);
+    SDL_GetWindowSize(video.window, &lw, &lh);
+    auto xy = [&](float x, float y) {
+      return std::pair{x * w / std::max(1, lw), y * h / std::max(1, lh)};
+    };
+    try {
+      switch (e.type) {
+      case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+        auto [x, y] = xy(e.button.x, e.button.y);
+        if (panes.editor_box.contains(x, y))
+          ui.focus("editor");
+        if (panes.terminal_box.contains(x, y))
+          ui.focus("terminal");
+        break;
+      }
+      case SDL_EVENT_MOUSE_WHEEL: {
+        auto [x, y] = xy(e.wheel.mouse_x, e.wheel.mouse_y);
+        float amount =
+            e.wheel.y * (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1);
+        panes.wheel(x, y, std::lround(amount * 3));
+        break;
+      }
+      case SDL_EVENT_KEY_DOWN: {
+        auto k = e.key;
+        if ((k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_SHIFT) &&
+            k.scancode == SDL_SCANCODE_R) {
+          if (!k.repeat)
+            ui.reload();
+        } else if ((k.mod & SDL_KMOD_CTRL) && k.scancode == SDL_SCANCODE_TAB)
+          ui.focus(ws.focus == "editor" ? "terminal" : "editor");
+        else if ((k.mod & SDL_KMOD_ALT) &&
+                 (k.scancode == SDL_SCANCODE_H || k.scancode == SDL_SCANCODE_L))
+          ui.focus(k.scancode == SDL_SCANCODE_H ? "editor" : "terminal");
+        else
+          panes.key(k);
+        break;
+      }
+      case SDL_EVENT_TEXT_INPUT:
+        if (e.text.text)
+          panes.text(e.text.text);
+        break;
+      default:
+        return;
+      }
+    } catch (const Problem &err) {
+      ws.notice = err.what();
+    }
+    dirty = true;
+  };
+  while (running) {
+    if (dirty || o.frames) {
+      int w, h;
+      SDL_GetWindowSizeInPixels(video.window, &w, &h);
+      int px = std::max(
+          10, int(std::lround(16 * SDL_GetWindowDisplayScale(video.window))));
+      if (px != font_px) {
+        font = std::make_unique<Font>(o.font, px);
+        font_px = px;
+      }
+      font->begin_frame();
+      Scene scene(w, h);
+      ui.draw(scene, *font, w, h);
+      bool presented = gfx.present(scene, *font);
+      dirty = !presented &&
+              !(SDL_GetWindowFlags(video.window) & SDL_WINDOW_MINIMIZED);
+      if (presented && o.frames && ++frames >= o.frames) {
+        std::cout << "presented=" << frames << "\n";
+        return ui.error.empty() ? 0 : 1;
+      }
+    }
+    SDL_Event e;
+    if (o.frames) {
+      if (SDL_WaitEventTimeout(&e, 16))
+        process(e);
+    } else {
+      if (!SDL_WaitEvent(&e))
+        throw std::runtime_error(SDL_GetError());
+      process(e);
+    }
+    while (running && SDL_PollEvent(&e))
+      process(e);
+  }
+  return 0;
+}
+} // namespace
+int main(int argc, char **argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--help") {
+    std::cout << "side2 [--socket PATH] [--ui FILE] [--font FILE] "
+                 "[--hydrate-check | --smoke-frames N]\n";
+    return 0;
+  }
+  try {
+    return run(options(argc, argv));
+  } catch (const std::exception &e) {
+    std::cerr << "side2: " << e.what() << "\n";
+    return 1;
+  }
+}
