@@ -1,5 +1,6 @@
 #include "client/lua/ui.hpp"
 #include <cstdio>
+#include <filesystem>
 #include <lua.hpp>
 namespace side2::ui {
 namespace {
@@ -49,6 +50,14 @@ enum Op {
   WinList,
   WinDescribe,
   WinTitle,
+  Border,
+  Gradient,
+  Shadow,
+  Disc,
+  Line,
+  Clip,
+  ClipReset,
+  Summary,
   WinConfigure
 };
 int binding(lua_State *l) {
@@ -120,6 +129,94 @@ int binding(lua_State *l) {
       lua_setfield(l, -2, "title");
       push(l, win.options.role);
       lua_setfield(l, -2, "role");
+      return 1;
+    }
+    case Border:
+    case Gradient:
+    case Shadow:
+    case Disc:
+    case Line: {
+      auto &c = canvas(l);
+      Quad q{};
+      auto tint = [&](int i) { return Tint(luaL_checknumber(l, i)); };
+      if (op == Disc) {
+        float x = num(l, 1), y = num(l, 2), r = num(l, 3);
+        c.rect({x - r, y - r, 2 * r, 2 * r}, tint(4), r);
+        break;
+      }
+      if (op == Line) {
+        float x = num(l, 1), y = num(l, 2), ex = num(l, 3), ey = num(l, 4),
+              width = num(l, 5);
+        if (width <= 0)
+          break;
+        float pad = width / 2 + 1;
+        q.box = {std::min(x, ex) - pad, std::min(y, ey) - pad,
+                 std::abs(x - ex) + 2 * pad, std::abs(y - ey) + 2 * pad};
+        q.uv[0] = (x - q.box.x) / q.box.w;
+        q.uv[1] = (y - q.box.y) / q.box.h;
+        q.uv[2] = (ex - q.box.x) / q.box.w;
+        q.uv[3] = (ey - q.box.y) / q.box.h;
+        q.width = width;
+        q.kind = 5;
+        q.color = tint(6);
+      } else {
+        q.box = rect(l, 1);
+        if (op == Border) {
+          q.color = tint(5);
+          q.radius = num(l, 6);
+          q.width = num(l, 7);
+          q.secondary = tint(8);
+          q.kind = 1;
+        }
+        if (op == Gradient) {
+          q.color = tint(5);
+          q.secondary = tint(6);
+          q.kind = lua_toboolean(l, 7) ? 3 : 2;
+          q.radius = luaL_optnumber(l, 8, 0);
+        }
+        if (op == Shadow) {
+          q.width = std::max(0.5f, num(l, 6));
+          q.box.x -= q.width;
+          q.box.y -= q.width;
+          q.box.w += 2 * q.width;
+          q.box.h += 2 * q.width;
+          q.radius = num(l, 5) + q.width;
+          q.color = tint(7);
+          q.kind = 4;
+        }
+      }
+      c.add(q);
+      break;
+    }
+    case Clip: {
+      auto &c = canvas(l);
+      auto r = c.clips.back();
+      for (float v : {r.x, r.y, r.w, r.h})
+        lua_pushnumber(l, v);
+      lua_pushinteger(l, c.clips.size());
+      return 5;
+    }
+    case ClipReset: {
+      auto &c = canvas(l);
+      size_t depth = luaL_checkinteger(l, 1);
+      if (depth >= 1 && depth <= c.clips.size())
+        c.clips.resize(depth);
+      break;
+    }
+    case Summary: {
+      auto list = ws.sessions();
+      lua_newtable(l);
+      int i = 1;
+      for (auto &t : list) {
+        lua_newtable(l);
+        lua_pushnumber(l, t.session_id.value);
+        lua_setfield(l, -2, "id");
+        lua_pushboolean(l, t.alive);
+        lua_setfield(l, -2, "alive");
+        lua_pushboolean(l, ws.unread.contains(t.session_id));
+        lua_setfield(l, -2, "unread");
+        lua_rawseti(l, -2, i++);
+      }
       return 1;
     }
     case RectOp:
@@ -210,6 +307,9 @@ int binding(lua_State *l) {
       field("revision", ws.buffer.buffer_rev.value);
       field("cursor", ws.buffer.cursor_byte_offset);
       field("reloads", u.reloads);
+      field("session", ws.screen.session_id.value);
+      field("buffer", ws.buffer.buffer_id.value);
+      field("cell", u.font ? u.font->cell : 8);
       field("line", u.font ? u.font->line : 18);
       push(l, ws.buffer.path);
       lua_setfield(l, -2, "path");
@@ -257,6 +357,13 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"configure", WinConfigure}});
   table(L, this, "draw",
         {{"rect", RectOp},
+         {"border", Border},
+         {"gradient", Gradient},
+         {"shadow", Shadow},
+         {"circle", Disc},
+         {"line", Line},
+         {"clip", Clip},
+         {"restore_clip", ClipReset},
          {"text", Text},
          {"measure_text", Measure},
          {"push_clip", PushClip},
@@ -265,6 +372,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"editor", Editor}});
   table(L, this, "state",
         {{"sessions", Sessions},
+         {"summaries", Summary},
          {"buffers", Buffers},
          {"terminal", Attach},
          {"buffer", Open},
@@ -273,12 +381,25 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"focus", Focus},
          {"info", Info}});
   lua_setglobal(L, "side2");
+  namespace fs = std::filesystem;
+  auto assets = fs::path(path).parent_path();
+  if (!fs::exists(assets / "runtime.lua"))
+    assets = "lua/ui";
+  if (!fs::exists(assets / "runtime.lua"))
+    assets = fs::read_symlink("/proc/self/exe").parent_path() / "lua/ui";
+  push(L, fs::absolute(assets).string());
+  lua_setglobal(L, "SIDE2_UI_DIR");
+  if (luaL_dofile(L, (assets / "runtime.lua").c_str())) {
+    std::string msg = lua_tostring(L, -1);
+    lua_close(L);
+    throw std::runtime_error(msg);
+  }
   lua_newtable(L);
   state = luaL_ref(L, LUA_REGISTRYINDEX);
   reload();
 }
 Ui::~Ui() { lua_close(L); }
-bool Ui::call(int ref, const char *name, int args) {
+bool Ui::call(int ref, const char *name, int args, bool *handled) {
   int base = lua_gettop(L) - args;
   lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
   lua_getfield(L, -1, name);
@@ -290,8 +411,13 @@ bool Ui::call(int ref, const char *name, int args) {
   lua_insert(L, base + 1);
   lua_rawgeti(L, LUA_REGISTRYINDEX, state);
   lua_insert(L, base + 2);
-  if (!lua_pcall(L, args + 1, 0, 0))
+  if (!lua_pcall(L, args + 1, handled ? 1 : 0, 0)) {
+    if (handled) {
+      *handled = lua_toboolean(L, -1);
+      lua_pop(L, 1);
+    }
     return true;
+  }
   error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "Lua callback failed";
   lua_settop(L, base);
   std::fprintf(stderr, "Lua: %s\n", error.c_str());
@@ -317,6 +443,13 @@ void Ui::reload() {
     error = "UI module needs draw(state, width, height)";
     return;
   }
+  lua_getglobal(L, "side2_wrap");
+  lua_insert(L, -2);
+  if (lua_pcall(L, 1, 1, 0)) {
+    error = lua_tostring(L, -1);
+    lua_pop(L, 1);
+    return;
+  }
   int candidate = luaL_ref(L, LUA_REGISTRYINDEX);
   if (!call(candidate, module == -1 ? "init" : "on_reload", 0)) {
     luaL_unref(L, LUA_REGISTRYINDEX, candidate);
@@ -328,6 +461,31 @@ void Ui::reload() {
   }
   module = candidate;
   error.clear();
+}
+bool Ui::event(const char *kind, float x, float y, float delta, const char *key,
+               SDL_Keymod mods) {
+  if (module == -1)
+    return false;
+  lua_newtable(L);
+  push(L, kind);
+  lua_setfield(L, -2, "kind");
+  push(L, key);
+  lua_setfield(L, -2, "key");
+  lua_pushnumber(L, x);
+  lua_setfield(L, -2, "x");
+  lua_pushnumber(L, y);
+  lua_setfield(L, -2, "y");
+  lua_pushnumber(L, delta);
+  lua_setfield(L, -2, "delta");
+  lua_pushinteger(L, current);
+  lua_setfield(L, -2, "window");
+  lua_pushboolean(L, mods & SDL_KMOD_CTRL);
+  lua_setfield(L, -2, "ctrl");
+  lua_pushboolean(L, mods & SDL_KMOD_SHIFT);
+  lua_setfield(L, -2, "shift");
+  bool handled = false;
+  call(module, "on_event", 1, &handled);
+  return handled;
 }
 void Ui::notify(const char *name) {
   if (module != -1)

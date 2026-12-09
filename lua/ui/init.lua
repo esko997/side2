@@ -84,9 +84,14 @@ return {
         label(pad, pad, path:match("[^/]+$") or path, ink)
         d.pop_clip()
         label(split+pad, pad, "Terminal  "..s.term, ink)
+        local timeline_h = line + 10
+        d.shadow(split+pad,header+2,w-split-pad*2,timeline_h,4,3,0x00000066)
+        side2.ui.mount("timeline",{x=split+pad,y=header,w=math.max(1,w-split-pad*2),h=timeline_h})
+        local selected = api.info().session
+        if selected~=s.term then s.term=selected;persist(s) end
         local body = math.max(1, h-header-footer-pad*2)
         d.editor(s.buf, pad, header+pad, math.max(1,split-pad*2), body)
-        d.terminal(s.term, split+pad, header+pad, math.max(1,w-split-pad*2), body)
+        d.terminal(s.term, split+pad, header+pad+timeline_h, math.max(1,w-split-pad*2), math.max(1,body-timeline_h))
 
         d.rect(0, h-footer, w, footer, 0x232d34ff)
         local status = ("Connected   /   %s   /   rev %d   byte %d   /   UI %d   /   %s%s")

@@ -277,12 +277,14 @@ struct GfxBackend::Impl {
         {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Quad, box)},
         {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Quad, uv)},
         {2, 0, VK_FORMAT_R32_UINT, offsetof(Quad, color)},
-        {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Quad, radius)}};
+        {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Quad, radius)},
+        {4, 0, VK_FORMAT_R32G32_UINT, offsetof(Quad, secondary)},
+        {5, 0, VK_FORMAT_R32_SFLOAT, offsetof(Quad, width)}};
     VkPipelineVertexInputStateCreateInfo vi{
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &binding;
-    vi.vertexAttributeDescriptionCount = 4;
+    vi.vertexAttributeDescriptionCount = std::size(attrs);
     vi.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo ia{
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};

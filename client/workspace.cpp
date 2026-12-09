@@ -120,6 +120,11 @@ void Workspace::apply(Message &m) {
   if (auto f = std::get_if<TerminalFrame>(&m)) {
     if (f->session_id == screen.session_id)
       frame(std::move(*f));
+    else
+      unread.insert(f->session_id);
+  } else if (auto s = std::get_if<TerminalSignal>(&m)) {
+    if (s->session_id != screen.session_id)
+      unread.insert(s->session_id);
   } else if (auto u = std::get_if<BufferUpdated>(&m)) {
     if (u->buffer_id != buffer.buffer_id || u->buffer_rev <= buffer.buffer_rev)
       return;
@@ -147,14 +152,23 @@ void Workspace::apply(Message &m) {
     }
   }
 }
+std::vector<TerminalSummary> Workspace::sessions() {
+  auto list = std::get<TerminalListing>(request(TerminalList{})).terminals;
+  for (auto &t : list)
+    if (!subscribed.contains(t.session_id)) {
+      request(TerminalAttach{t.session_id, t.generation});
+      subscribed.insert(t.session_id);
+    }
+  return list;
+}
 void Workspace::terminal(SessionId id) {
-  auto old = screen.session_id;
+
   if (id.value)
     frame(std::get<TerminalFrame>(request(TerminalAttach{id, {}})));
   else
     frame(std::get<TerminalCreated>(request(TerminalCreate{})).frame);
-  if (old.value && old != screen.session_id)
-    request(TerminalDetach{old});
+  subscribed.insert(screen.session_id);
+  unread.erase(screen.session_id);
   auto listing = std::get<TerminalListing>(request(TerminalList{}));
   terminal_exited = std::none_of(
       listing.terminals.begin(), listing.terminals.end(), [&](const auto &t) {

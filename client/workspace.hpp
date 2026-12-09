@@ -4,6 +4,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <thread>
 namespace side2::ui {
 class Workspace {
@@ -21,6 +22,8 @@ class Workspace {
   void frame(TerminalFrame);
 
 public:
+  std::set<SessionId> subscribed, unread;
+  std::vector<TerminalSummary> sessions();
   Welcome welcome;
   TerminalFrame screen;
   BufferSnapshot buffer;

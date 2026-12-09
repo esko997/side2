@@ -3,6 +3,12 @@ layout(location=0) in vec4 bounds;
 layout(location=1) in vec4 tex;
 layout(location=2) in uint tint;
 layout(location=3) in vec2 shape; // negative radius selects atlas; y is italic shear
+layout(location=4) in uvec2 material;
+layout(location=5) in float width;
+layout(location=5) flat out vec4 secondary;
+layout(location=6) flat out uint kind;
+layout(location=7) flat out float stroke;
+layout(location=8) flat out vec4 endpoints;
 layout(push_constant) uniform Window { vec2 extent; } window;
 layout(location=0) out vec2 uv;
 layout(location=1) out vec2 pos;
@@ -17,5 +23,6 @@ void main() {
     uv = mix(tex.xy,tex.zw,corner);
     size = bounds.zw;
     color = unpackUnorm4x8(tint).abgr;
-    radius = shape.x;
+    radius = shape.x; kind=material.y; secondary=unpackUnorm4x8(material.x).abgr;
+    stroke=width; endpoints=tex*bounds.zwzw;
 }

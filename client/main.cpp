@@ -173,8 +173,20 @@ int run(const Options &o) {
     };
     try {
       switch (e.type) {
+      case SDL_EVENT_MOUSE_MOTION: {
+        auto [x, y] = xy(e.motion.x, e.motion.y);
+        ui.event("move", x, y);
+        break;
+      }
+      case SDL_EVENT_MOUSE_BUTTON_UP: {
+        auto [x, y] = xy(e.button.x, e.button.y);
+        ui.event("up", x, y);
+        break;
+      }
       case SDL_EVENT_MOUSE_BUTTON_DOWN: {
         auto [x, y] = xy(e.button.x, e.button.y);
+        if (ui.event("down", x, y))
+          break;
         if (panes.editor_box.contains(x, y))
           ui.focus("editor");
         if (panes.terminal_box.contains(x, y))
@@ -185,6 +197,8 @@ int run(const Options &o) {
         auto [x, y] = xy(e.wheel.mouse_x, e.wheel.mouse_y);
         float amount =
             e.wheel.y * (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1);
+        if (ui.event("wheel", x, y, amount))
+          break;
         panes.wheel(x, y, std::lround(amount * 3));
         break;
       }
@@ -205,12 +219,13 @@ int run(const Options &o) {
         else if ((k.mod & SDL_KMOD_ALT) &&
                  (k.scancode == SDL_SCANCODE_H || k.scancode == SDL_SCANCODE_L))
           ui.focus(k.scancode == SDL_SCANCODE_H ? "editor" : "terminal");
-        else
+        else if (!ui.event("key", 0, 0, 0, SDL_GetScancodeName(k.scancode),
+                           k.mod))
           panes.key(k);
         break;
       }
       case SDL_EVENT_TEXT_INPUT:
-        if (e.text.text)
+        if (e.text.text && !ui.event("text", 0, 0, 0, e.text.text))
           panes.text(e.text.text);
         break;
       default:
@@ -277,6 +292,7 @@ int run(const Options &o) {
           if (q.radius > 0)
             q.radius *= scale;
           q.shear *= scale;
+          q.width *= scale;
         }
         for (auto &b : scene.batches)
           scaled(b.clip);

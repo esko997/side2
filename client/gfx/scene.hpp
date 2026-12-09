@@ -17,6 +17,10 @@ struct Quad {
   float uv[4]{};
   Tint color;
   float radius{}, shear{};
+  Tint secondary{};
+  uint32_t kind{}; // 1 border, 2 vertical or 3 horizontal gradient, 4 shadow, 5
+                   // segment
+  float width{};
 };
 struct Batch {
   Rect clip;
