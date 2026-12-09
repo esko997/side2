@@ -28,6 +28,10 @@ public:
   TerminalFrame screen;
   BufferSnapshot buffer;
   BufferDiagnostics diagnostics;
+  std::vector<PromptOpened> prompts;
+  AnnotationsUpdated annotations;
+  std::optional<NavigateEditor> navigation;
+  std::optional<EditorContext> last_context;
   ProposalListing proposals;
   LayoutSnapshot layout;
   std::vector<Row> history;

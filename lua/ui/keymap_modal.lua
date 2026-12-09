@@ -67,8 +67,9 @@ end
 local function move(old,new)
     if old~=new then editor.replace(old,old,"",new) end
 end
-local function normal(s)
-    s.mode="NORMAL";s.pending=nil;s.anchor=nil;s.command="";editor.select()
+local function normal(s,buffer_changed)
+    s.mode="NORMAL";s.pending=nil;s.anchor=nil;s.command=""
+    if not buffer_changed then editor.select() end
 end
 local function selected(s,t,p)
     local anchor=math.min(s.anchor or p,#t)
@@ -156,7 +157,7 @@ local function event(s,ev)
     if ev.kind~="text" and ev.kind~="key" then return end
     local info=api.info()
     if info.focus~="editor" or info.save_prompt then return end
-    if s.buffer~=info.buffer then normal(s);s.buffer=info.buffer end
+    if s.buffer~=info.buffer then normal(s,true);s.buffer=info.buffer end
     local k=ev.key
     if ev.kind=="key" then
         if s.hover or s.completions then
@@ -212,7 +213,7 @@ return {
         return handled
     end,
     draw=function(s,d,r)
-        if s.buffer~=api.info().buffer then normal(s);s.buffer=api.info().buffer end
+        if s.buffer~=api.info().buffer then normal(s,true);s.buffer=api.info().buffer end
         local label=s.message or (s.mode=="COMMAND" and ":"..s.command or s.mode)
         s.width=math.min(r.w,d.measure_text(label)+12)
         d.rect(r.x,r.y,s.width,r.h,s.mode=="INSERT" and 0x345548ff or 0x354654ff,4)

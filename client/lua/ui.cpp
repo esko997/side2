@@ -75,6 +75,8 @@ enum Op {
   Hover,
   DefinitionOp,
   Complete,
+  GetPrompt,
+  AnswerPrompt,
   AstMove,
   BufferText,
   Replace,
@@ -298,6 +300,39 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "detail");
         lua_rawseti(l, -2, ++index);
       }
+      return 1;
+    }
+    case GetPrompt: {
+      if (ws.prompts.empty())
+        return 0;
+      auto &p = ws.prompts.front();
+      lua_newtable(l);
+      lua_pushnumber(l, p.prompt_id);
+      lua_setfield(l, -2, "id");
+      lua_pushnumber(l, p.prompt_epoch);
+      lua_setfield(l, -2, "epoch");
+      push(l, p.question);
+      lua_setfield(l, -2, "question");
+      lua_newtable(l);
+      int i = 0;
+      for (auto &o : p.options) {
+        push(l, o);
+        lua_rawseti(l, -2, ++i);
+      }
+      lua_setfield(l, -2, "options");
+      return 1;
+    }
+    case AnswerPrompt: {
+      auto id = uint64_t(luaL_checkinteger(l, 1)),
+           epoch = uint64_t(luaL_checkinteger(l, 2));
+      int choice = luaL_checkinteger(l, 3);
+      static uint64_t serial = 0;
+      auto req = std::to_string(getpid()) + "-" +
+                 std::to_string(SDL_GetPerformanceCounter()) + "-" +
+                 std::to_string(++serial);
+      auto r = std::get<PromptResult>(
+          ws.request(PromptAnswer{id, epoch, req, choice}));
+      push(l, r.status);
       return 1;
     }
     case AstMove: {
@@ -666,6 +701,7 @@ int binding(lua_State *l) {
         lua_pushnumber(l, value);
         lua_setfield(l, -2, name);
       };
+      field("annotations", ws.annotations.items.size());
       field("diagnostics", ws.diagnostics.items.size());
       field("revision", ws.buffer.buffer_rev.value);
       field("cursor", ws.buffer.cursor_byte_offset);
@@ -771,6 +807,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"layout_get", GetLayout},
          {"layout_set", SetLayout},
          {"focus", Focus},
+         {"prompt", GetPrompt},
+         {"answer", AnswerPrompt},
          {"search", SearchOp},
          {"info", Info}});
   lua_setglobal(L, "side2");

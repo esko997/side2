@@ -149,6 +149,11 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
   editor_box = box;
   scene.push(box);
   const auto &b = ws.buffer;
+  if (last_drawn_buffer != b.buffer_id && !navigated) {
+    selection_start = selection_end = 0;
+  }
+  last_drawn_buffer = b.buffer_id;
+  navigated = false;
   auto s = std::string_view(b.text);
   size_t cursor = std::min<size_t>(b.cursor_byte_offset, s.size());
   int caret_line = std::count(s.begin(), s.begin() + cursor, '\n');
@@ -250,6 +255,16 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
     }
     f.text(&scene, box.x - editor_left, y, line_text, ink, false, false, 0,
            colors.empty() ? nullptr : &colors);
+    for (const auto &a : ws.annotations.items)
+      if (a.line == unsigned(editor_top + row + 1)) {
+        float width =
+            std::min(box.w * .48f, f.text(nullptr, 0, 0, a.text, 0) + 12);
+        scene.rect({box.x + box.w - width, y, width, float(f.line)}, 0x344a50ff,
+                   3);
+        scene.push({box.x + box.w - width, y, width, float(f.line)});
+        f.text(&scene, box.x + box.w - width + 5, y, a.text, 0xb3dedcff);
+        scene.pop();
+      }
     unsigned line_number = editor_top + row + 1;
     for (auto &diag : ws.diagnostics.items)
       if (diag.line <= line_number && diag.end_line >= line_number) {

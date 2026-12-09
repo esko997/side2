@@ -117,7 +117,18 @@ void Workspace::frame(TerminalFrame f) {
       screen.changed[row.y] = std::move(row);
 }
 void Workspace::apply(Message &m) {
-  if (auto d = std::get_if<BufferDiagnostics>(&m)) {
+  if (auto p = std::get_if<PromptOpened>(&m))
+    prompts.push_back(*p);
+  else if (auto p = std::get_if<PromptResult>(&m))
+    std::erase_if(prompts, [&](auto &v) {
+      return p->prompt_id == v.prompt_id && p->prompt_epoch == v.prompt_epoch;
+    });
+  else if (auto a = std::get_if<AnnotationsUpdated>(&m)) {
+    if (a->buffer_id == buffer.buffer_id)
+      annotations = std::move(*a);
+  } else if (auto n = std::get_if<NavigateEditor>(&m))
+    navigation = *n;
+  else if (auto d = std::get_if<BufferDiagnostics>(&m)) {
     if (d->buffer_id == buffer.buffer_id)
       diagnostics = std::move(*d);
   } else if (auto p = std::get_if<ProposalsUpdated>(&m)) {
@@ -186,6 +197,8 @@ void Workspace::terminal(SessionId id) {
 void Workspace::open(BufferId id, const std::string &path) {
   buffer = std::get<BufferSnapshot>(id.value ? request(BufferGet{id})
                                              : request(BufferOpen{path}));
+  annotations =
+      std::get<AnnotationsUpdated>(request(AnnotationsRead{buffer.buffer_id}));
   diagnostics =
       std::get<BufferDiagnostics>(request(DiagnosticsRead{buffer.buffer_id}));
   proposals =

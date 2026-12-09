@@ -13,3 +13,8 @@ public:
                             const std::vector<TerminalSummary> &);
 };
 } // namespace side2
+
+namespace side2 {
+std::optional<std::string> capture_command(const char *const argv[],
+                                           unsigned line_limit);
+}

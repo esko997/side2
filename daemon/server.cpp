@@ -1,4 +1,5 @@
 #include "daemon/lsp.hpp"
+#include "daemon/mcp.hpp"
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
@@ -24,6 +25,7 @@ constexpr size_t queue_limit = 24 * 1024 * 1024;
 struct Client {
   Fd socket;
   uint64_t cookie{};
+  bool bridge{};
   bool ready{}, drop{}, closing{};
   Bytes incoming;
   std::deque<std::shared_ptr<const Bytes>> outgoing;
@@ -41,6 +43,7 @@ class Server {
   uint64_t next_session{1};
   std::map<int, Client> clients;
   std::unique_ptr<Lsp> lsp;
+  std::unique_ptr<Mcp> mcp;
   uint64_t next_client{};
   std::map<SessionId, std::unique_ptr<Terminal>> terminals;
   std::map<int, SessionId> masters;
@@ -72,9 +75,13 @@ class Server {
     if (auto *b = std::get_if<BufferUpdated>(&m);
         b && (b->end_byte > b->start_byte || !b->replacement_utf8.empty()))
       lsp->sync(b->buffer_id);
+    if (mcp)
+      mcp->event(m);
     std::shared_ptr<const Bytes> blob;
     for (auto &[fd, c] : clients)
-      if (c.ready && !c.drop && (!session || c.attached.contains(*session))) {
+      if (c.ready && !c.drop &&
+          c.bridge == std::holds_alternative<McpNotification>(m) &&
+          (!session || c.attached.contains(*session))) {
         if (!blob)
           blob = std::make_shared<const Bytes>(encode({{}, m}));
         enqueue(c, blob);
@@ -138,6 +145,7 @@ class Server {
         throw Problem(ErrorCode::Version, "unsupported protocol version");
       if (c.ready)
         throw Problem(ErrorCode::Invalid, "duplicate Hello");
+      c.bridge = h->client_name == "side2-mcp";
       c.ready = true;
       return Welcome{id, protocol_version, list(), store.list(),
                      store.layout()};
@@ -146,7 +154,21 @@ class Server {
       throw Problem(ErrorCode::Version, "send Hello first");
     return std::visit(
         [&]<class T>(T &m) -> Message {
-          if constexpr (std::is_same_v<T, WorkspaceSearch>)
+          if constexpr (std::is_same_v<T, DaemonReload>) {
+            mcp->reload();
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, EditorContext>) {
+            if (m.buffer_id.value)
+              store.get(m.buffer_id);
+            mcp->set_context(m);
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, PromptAnswer>)
+            return mcp->answer(m);
+          else if constexpr (std::is_same_v<T, PromptsRead>)
+            return mcp->prompts();
+          else if constexpr (std::is_same_v<T, AnnotationsRead>)
+            return mcp->annotations(m.buffer_id);
+          else if constexpr (std::is_same_v<T, WorkspaceSearch>)
             return search.run(m, store, list());
           else if constexpr (std::is_same_v<T, TerminalCreate>) {
             if (terminals.size() >= 128)
@@ -274,6 +296,7 @@ class Server {
             return b;
           } else if constexpr (std::is_same_v<T, BufferClose>) {
             watcher.forget(store.get(m.buffer_id).path);
+            mcp->closed(m.buffer_id);
             lsp->close(m.buffer_id);
             store.close_buffer(m.buffer_id);
             return Ack{};
@@ -321,12 +344,19 @@ class Server {
               enqueue(it->second, std::make_shared<const Bytes>(
                                       encode({id, std::move(response)})));
           };
+          if (c.ready && c.bridge) {
+            auto req = std::get_if<McpRequest>(&packet.message);
+            if (!req)
+              throw Problem(ErrorCode::Invalid, "expected MCP request");
+            mcp->rpc(c.cookie, req->json, respond);
+            continue;
+          }
           if (c.ready && lsp->request(packet.message, respond))
             continue;
           packet.message = handle(c, packet.message);
         } catch (const Problem &e) {
           packet.message = ErrorResponse{e.code, e.what()};
-        } catch (const std::system_error &e) {
+        } catch (const std::exception &e) {
           packet.message = ErrorResponse{ErrorCode::Io, e.what()};
         }
         enqueue(c, std::make_shared<const Bytes>(encode(packet)));
@@ -432,7 +462,8 @@ class Server {
 
 public:
   Server(std::string socket_path, std::string state,
-         std::map<std::string, std::string> commands)
+         std::map<std::string, std::string> commands, bool allow,
+         std::string script)
       : store(std::move(state)), path(std::move(socket_path)) {
     sys_check(getrandom(&id.value, sizeof id.value, 0) == sizeof id.value,
               "daemon id");
@@ -467,6 +498,14 @@ public:
     sys_check(loop.fd >= 0 && signals.fd >= 0, "event loop");
     lsp = std::make_unique<Lsp>(store, loop.fd, std::move(commands),
                                 [this](auto &d) { emit(d); });
+    mcp = std::make_unique<Mcp>(
+        id,
+        [this](Message message) {
+          Client local;
+          local.ready = true;
+          return handle(local, message);
+        },
+        [this](Message message) { emit(message); }, allow, std::move(script));
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
@@ -515,6 +554,9 @@ public:
         }
       }
       lsp->tick();
+      for (auto &[fd, c] : clients)
+        if (c.drop && c.bridge)
+          mcp->disconnected(c.cookie);
       std::erase_if(clients,
                     [](const auto &entry) { return entry.second.drop; });
     }
@@ -527,6 +569,14 @@ int main(int argc, char **argv) {
     auto path = side2::default_socket(), state = side2::default_state();
     std::map<std::string, std::string> commands{
         {"cpp", "clangd -j=2 --log=error"}, {"lua", "lua-language-server"}};
+    bool allow = false;
+    std::string script = "lua/daemon/init.lua";
+    if (auto env = getenv("SIDE2_DAEMON_LUA"))
+      script = env;
+    else if (!std::filesystem::exists(script))
+      script = (std::filesystem::read_symlink("/proc/self/exe").parent_path() /
+                script)
+                   .string();
     auto configure = [&](std::string value) {
       auto eq = value.find('=');
       if (eq == value.npos)
@@ -540,10 +590,16 @@ int main(int argc, char **argv) {
     }
     for (int i = 1; i < argc; i++) {
       std::string opt = argv[i];
+      if (opt == "--allow-mcp-terminal-read") {
+        allow = true;
+        continue;
+      }
       if (i + 1 >= argc)
         throw std::runtime_error("expected path");
       if (opt == "--socket")
         path = argv[++i];
+      else if (opt == "--daemon-lua")
+        script = argv[++i];
       else if (opt == "--lsp-cmd")
         configure(argv[++i]);
       else if (opt == "--state-dir")
@@ -552,7 +608,8 @@ int main(int argc, char **argv) {
         throw std::runtime_error("unknown option " + opt);
     }
     side2::Server server(std::filesystem::absolute(path),
-                         std::filesystem::absolute(state), std::move(commands));
+                         std::filesystem::absolute(state), std::move(commands),
+                         allow, script);
     server.run();
     return 0;
   } catch (const std::exception &e) {

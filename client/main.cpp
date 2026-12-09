@@ -103,6 +103,7 @@ int run(const Options &o) {
       SDL_PushEvent(&e);
     }
   });
+  ws.prompts = std::get<PromptListing>(ws.request(PromptsRead{})).prompts;
   Panes panes{ws};
   Windows windows(ws);
   if (!o.check)
@@ -210,7 +211,11 @@ int run(const Options &o) {
       case SDL_EVENT_KEY_DOWN: {
         auto k = e.key;
         if ((k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_SHIFT) &&
-            k.scancode == SDL_SCANCODE_C) {
+            k.scancode == SDL_SCANCODE_M) {
+          if (!k.repeat)
+            ws.request(DaemonReload{});
+        } else if ((k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_SHIFT) &&
+                   k.scancode == SDL_SCANCODE_C) {
           if (!k.repeat)
             ui.notify("on_crt");
           windows.invalidate();
@@ -258,6 +263,27 @@ int run(const Options &o) {
     if (windows.all.empty())
       break;
     ui.panes = &windows.all.begin()->second.panes;
+    if (ws.navigation) {
+      auto n = *ws.navigation;
+      ws.navigation.reset();
+      try {
+        ws.open(n.buffer_id);
+        ws.focus = "editor";
+        auto active = windows.all.find(windows.active);
+        if (active == windows.all.end())
+          active = windows.all.begin();
+        auto &p = active->second.panes;
+        p.navigated = true;
+        p.selection_buffer = n.buffer_id;
+        p.selection_start = n.cursor;
+        p.selection_end = n.end;
+        p.follow = true;
+        SDL_RaiseWindow(active->second.handle.get());
+      } catch (const Problem &err) {
+        ws.notice = err.what();
+      }
+      windows.invalidate();
+    }
     if (layout_changed || count != windows.all.size()) {
       count = windows.all.size();
       ui.notify("on_windows");
@@ -293,6 +319,20 @@ int run(const Options &o) {
         ui.panes = &win.panes;
         win.panes.drives_size = windows.active == id;
         ui.draw(scene, *font, vw, vh);
+        if (windows.active == id) {
+          auto &p = win.panes;
+          bool selected = p.selection_buffer == ws.buffer.buffer_id;
+          EditorContext context{id,
+                                ws.focus,
+                                ws.buffer.buffer_id,
+                                ws.screen.session_id,
+                                selected ? p.selection_start : 0,
+                                selected ? p.selection_end : 0};
+          if (ws.last_context != context) {
+            ws.request(context);
+            ws.last_context = context;
+          }
+        }
         auto scaled = [scale](Rect &r) {
           r.x *= scale;
           r.y *= scale;

@@ -44,17 +44,8 @@ uint32_t column(std::string_view line, size_t byte) {
       ++col;
   return col;
 }
-// Use a pipe with a wall-clock and byte budget, including a child that produces
-// no output.
 std::optional<std::string> ripgrep(const std::string &root,
                                    const std::string &q, unsigned limit) {
-  int fds[2];
-  sys_check(pipe2(fds, O_CLOEXEC) == 0, "search pipe");
-  Fd in(fds[0]), out(fds[1]);
-  posix_spawn_file_actions_t act;
-  posix_spawn_file_actions_init(&act);
-  posix_spawn_file_actions_adddup2(&act, out.fd, 1);
-  posix_spawn_file_actions_addopen(&act, 2, "/dev/null", O_WRONLY, 0);
   std::string count = std::to_string(limit);
   const char *args[] = {"rg",
                         "--no-config",
@@ -80,14 +71,28 @@ std::optional<std::string> ripgrep(const std::string &root,
                         q.c_str(),
                         root.c_str(),
                         nullptr};
+  return capture_command(args, limit);
+}
+} // namespace
+// Use a pipe with a wall-clock and byte budget, including a child that produces
+// no output.
+std::optional<std::string> capture_command(const char *const args[],
+                                           unsigned limit) {
+  int fds[2];
+  sys_check(pipe2(fds, O_CLOEXEC) == 0, "search pipe");
+  Fd in(fds[0]), out(fds[1]);
+  posix_spawn_file_actions_t act;
+  posix_spawn_file_actions_init(&act);
+  posix_spawn_file_actions_adddup2(&act, out.fd, 1);
+  posix_spawn_file_actions_addopen(&act, 2, "/dev/null", O_WRONLY, 0);
   pid_t pid;
-  int rc = posix_spawnp(&pid, "rg", &act, nullptr, const_cast<char **>(args),
+  int rc = posix_spawnp(&pid, args[0], &act, nullptr, const_cast<char **>(args),
                         environ);
   posix_spawn_file_actions_destroy(&act);
   if (rc == ENOENT)
     return {};
   if (rc)
-    throw Problem(ErrorCode::Io, "cannot start ripgrep");
+    throw Problem(ErrorCode::Io, "cannot start subprocess");
   out = Fd{};
   std::string data;
   char block[8192];
@@ -117,7 +122,7 @@ std::optional<std::string> ripgrep(const std::string &root,
   }
   return data;
 }
-} // namespace
+
 void Search::index(const std::string &dir) {
   if (root == dir && Clock::now() - indexed < 2s)
     return;

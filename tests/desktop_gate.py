@@ -14,7 +14,7 @@ def run_gate(name, desktop, daemon, root):
     with tempfile.TemporaryDirectory(dir=".", prefix=".side2-gpu-") as tmp:
         tmp = Path(tmp).resolve()
         sock = tmp / "run/s"
-        env = dict(os.environ, SIDE2_ROOT=str(root), SIDE2_GATE_DIR=str(tmp))
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", SIDE2_ROOT=str(root), SIDE2_GATE_DIR=str(tmp))
         if name=="lsp_ui": env["SIDE2_LSP_MAP"]="cpp="+str(root/"tests/mock_lsp.py")
         proc = subprocess.Popen([daemon, "--socket", sock, "--state-dir", tmp/"state"], env=env,cwd=tmp)
         try:
@@ -29,7 +29,34 @@ def run_gate(name, desktop, daemon, root):
                 print(result.stdout, result.stderr, flush=True)
                 result.check_returncode()
                 return result
-            if name=="terminal_overlays":
+            if name=="mcp_ui":
+                from mcp_test_client import Bridge
+                ctl=Path(daemon).with_name("side2ctl");bridge=Bridge(ctl,sock)
+                try:
+                    bridge.initialize();path=tmp/"note.txt";path.write_text("one\ntwo\n")
+                    bid=int(subprocess.check_output([ctl,"--socket",sock,"buf-open",path]))
+                    assert not bridge.tool("side2_annotate",buffer_id=bid,line=1,text="Review this line")["isError"]
+                    for stage in ("answer","click","cancel"):
+                        seq=bridge.ask()
+                        assert "choice verified" in run(stage,5).stdout
+                        response=bridge.reply(seq)["structuredContent"]
+                        assert response["status"]==("cancelled" if stage=="cancel" else "answered")
+                        if stage!="cancel": assert response["option_index"]==1
+                    from concurrent.futures import ThreadPoolExecutor
+                    dest=tmp/"destination.txt";dest.write_text("zero\nαβeta\n")
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        desktop_run=executor.submit(run,"navigate",8)
+                        for _ in range(400):
+                            if (tmp/"nav-ready").exists(): break
+                            time.sleep(.005)
+                        assert (tmp/"nav-ready").exists()
+                        assert not bridge.tool("side2_navigate",path=str(dest),line=2,col=1,end_byte=9)["isError"]
+                        (tmp/"nav-sent").touch()
+                        assert "navigation verified" in desktop_run.result().stdout
+                    selected=bridge.tool("side2_read_buffer")["structuredContent"]
+                    assert selected["path"]==str(dest) and selected["text"]=="αβ",selected
+                finally: bridge.close()
+            elif name=="terminal_overlays":
                 (tmp/"note.lua").write_text("one\nβ\né界xy tail\n")
                 fixture="i=0; while [ $i -lt 100 ]; do echo old; i=$((i+1)); done; printf '\\033]133;A\\007first\\033]133;D;0\\007\\n\\033]133;A\\007note.lua:3:5\\033]133;D;2\\007\\n'; touch ready; read ans"
                 subprocess.run([Path(daemon).with_name("side2ctl"),"--socket",sock,"term-new","/bin/sh","-c",fixture],check=True)

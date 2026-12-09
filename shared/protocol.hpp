@@ -476,6 +476,77 @@ struct LspCompletions {
   std::vector<Completion> items;
   FIELDS(items)
 };
+struct DaemonReload {
+  FIELDS()
+};
+struct McpRequest {
+  std::string json;
+  FIELDS(json)
+};
+struct McpResponse {
+  std::string json;
+  FIELDS(json)
+};
+struct McpNotification {
+  std::string json;
+  FIELDS(json)
+};
+struct EditorContext {
+  uint32_t window_id{};
+  std::string focus;
+  BufferId buffer_id;
+  SessionId session_id;
+  uint64_t selection_start{}, selection_end{};
+  bool operator==(const EditorContext &) const = default;
+  FIELDS(window_id, focus, buffer_id, session_id, selection_start,
+         selection_end)
+};
+struct NavigateEditor {
+  BufferId buffer_id;
+  uint64_t cursor{}, end{};
+  FIELDS(buffer_id, cursor, end)
+};
+struct Annotation {
+  uint32_t line{};
+  std::string text;
+  FIELDS(line, text)
+};
+struct AnnotationsUpdated {
+  BufferId buffer_id;
+  std::vector<Annotation> items;
+  FIELDS(buffer_id, items)
+};
+struct AnnotationsRead {
+  BufferId buffer_id;
+  FIELDS(buffer_id)
+};
+struct PromptOpened {
+  DaemonId daemon_id;
+  SessionId session_id;
+  uint64_t prompt_id{}, prompt_epoch{};
+  std::string question;
+  std::vector<std::string> options;
+  FIELDS(daemon_id, session_id, prompt_id, prompt_epoch, question, options)
+};
+struct PromptsRead {
+  FIELDS()
+};
+struct PromptListing {
+  std::vector<PromptOpened> prompts;
+  FIELDS(prompts)
+};
+struct PromptAnswer {
+  uint64_t prompt_id{}, prompt_epoch{};
+  std::string request_id;
+  int32_t option_index{};
+  FIELDS(prompt_id, prompt_epoch, request_id, option_index)
+};
+struct PromptResult {
+  uint64_t prompt_id{}, prompt_epoch{};
+  std::string status;
+  int32_t option_index{};
+  FIELDS(prompt_id, prompt_epoch, status, option_index)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -492,7 +563,10 @@ using Message = std::variant<
     BufferProposeDiff, ProposalCreated, BufferListProposals, ProposalListing,
     BufferResolveHunk, ProposalsUpdated, DiskReload, BufferDiagnostics,
     DiagnosticsRead, LspHover, LspHoverResult, LspDefinition, LspLocations,
-    LspComplete, LspCompletions>;
+    LspComplete, LspCompletions, DaemonReload, McpRequest, McpResponse,
+    McpNotification, EditorContext, NavigateEditor, AnnotationsUpdated,
+    AnnotationsRead, PromptOpened, PromptsRead, PromptListing, PromptAnswer,
+    PromptResult>;
 struct Packet {
   RequestId request_id;
   Message message;

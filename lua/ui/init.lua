@@ -113,6 +113,7 @@ return {
         end
         side2.ui.mount("lsp",{x=pad,y=header+pad,w=math.max(1,split-pad*2),h=body})
         side2.ui.mount("picker",{x=0,y=0,w=w,h=h})
+        side2.ui.mount("question",{x=0,y=0,w=w,h=h})
         if s.crt then d.pop_shader() end
     end,
 }

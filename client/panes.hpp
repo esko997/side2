@@ -15,6 +15,10 @@ struct Panes {
   std::string filename;
   BufferId selection_buffer{};
   size_t selection_start{}, selection_end{};
+  // A navigation request can land between two draws of the modal keymap.
+  // Only retain a previous buffer's selection when navigating to it explicitly.
+  BufferId last_drawn_buffer{};
+  bool navigated{};
   void editor(Scene &, Font &, Rect);
   void terminal(Scene &, Font &, Rect);
   void text(std::string_view);

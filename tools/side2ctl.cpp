@@ -2,6 +2,7 @@
 #include <iostream>
 
 using namespace side2;
+int mcp_bridge(int fd);
 int main(int argc, char **argv) {
   try {
     int i = 1;
@@ -24,7 +25,10 @@ int main(int argc, char **argv) {
         return p.message;
       }
     };
-    auto w = std::get<Welcome>(call(Hello{protocol_version, "side2ctl"}));
+    auto w = std::get<Welcome>(
+        call(Hello{protocol_version, cmd == "mcp" ? "side2-mcp" : "side2ctl"}));
+    if (cmd == "mcp")
+      return mcp_bridge(sock.fd);
     if (cmd == "status")
       std::cout << "daemon " << w.daemon_id.value << "  terminals "
                 << w.terminals.size() << "  buffers " << w.buffers.size()
@@ -50,7 +54,7 @@ int main(int argc, char **argv) {
                 << '\n';
     } else
       throw std::runtime_error(
-          "commands: status | term-list | term-new [program args...] | "
+          "commands: mcp | status | term-list | term-new [program args...] | "
           "buf-list | buf-open [path]");
     return 0;
   } catch (const std::exception &e) {
