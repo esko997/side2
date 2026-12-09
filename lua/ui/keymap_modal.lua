@@ -77,10 +77,29 @@ local function selected(s,t,p)
 end
 local function action(s,k)
     local t,p=editor.snapshot()
+    if s.pending==" " and k=="h" then s.pending=" h";return end
     if s.pending then
         k=s.pending..k;s.pending=nil
-    elseif k=="g" or (s.mode=="NORMAL" and (k=="d" or k=="y" or k=="c" or k=="[" or k=="]")) then
+    elseif k=="g" or (s.mode=="NORMAL" and (k==" " or k=="d" or k=="y" or k=="c" or k=="[" or k=="]")) then
         s.pending=k;return
+    end
+    if k=="]h" or k=="[h" or k==" ha" or k==" hr" then
+        local hunks=editor.proposals()
+        if #hunks==0 then return end
+        table.sort(hunks,function(a,b) return a.start<b.start end)
+        local chosen
+        if k=="]h" then
+            for _,h in ipairs(hunks) do if h.start>p then chosen=h;break end end
+            chosen=chosen or hunks[1]
+        elseif k=="[h" then
+            for _,h in ipairs(hunks) do if h.start<p then chosen=h end end
+            chosen=chosen or hunks[#hunks]
+        else
+            for _,h in ipairs(hunks) do if h.start<=p and p<=h.finish then chosen=h;break end end
+            if chosen then editor.resolve_hunk(chosen.id,chosen.index,k==" ha") end
+            return
+        end
+        move(p,chosen.start);return
     end
     if k=="]f" or k=="[f" then editor.ast_move(k=="]f" and "next_def" or "prev_def");return end
     local dest=motion(t,p,k)

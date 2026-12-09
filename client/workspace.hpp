@@ -27,6 +27,7 @@ public:
   Welcome welcome;
   TerminalFrame screen;
   BufferSnapshot buffer;
+  ProposalListing proposals;
   LayoutSnapshot layout;
   std::vector<Row> history;
   uint32_t scroll{};

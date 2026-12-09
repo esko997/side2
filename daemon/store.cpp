@@ -152,6 +152,115 @@ HistoryDelta inverse(const BufferSnapshot &old, const BufferEdit &e,
           old.text.substr(e.start_byte, e.end_byte - e.start_byte)};
 }
 } // namespace
+std::string Store::disk_text(const std::string &p) { return read_text(p); }
+void Store::shift(const BufferEdit &e) {
+  auto it = pending.find(e.buffer_id);
+  if (it == pending.end())
+    return;
+  for (auto &proposal : it->second) {
+    std::erase_if(proposal.hunks, [&](DiffHunk &h) {
+      if (h.start_byte == e.start_byte &&
+          (h.start_byte == h.end_byte || e.start_byte == e.end_byte))
+        return true;
+      if (h.end_byte <= e.start_byte)
+        return false;
+      if (h.start_byte < e.end_byte)
+        return true;
+      h.start_byte = h.start_byte - (e.end_byte - e.start_byte) +
+                     e.replacement_utf8.size();
+      h.end_byte =
+          h.end_byte - (e.end_byte - e.start_byte) + e.replacement_utf8.size();
+      return false;
+    });
+  }
+  std::erase_if(it->second, [](const auto &p) { return p.hunks.empty(); });
+}
+ProposalCreated Store::propose(BufferProposeDiff req) {
+  const auto &b = get(req.buffer_id);
+  if (b.buffer_rev != req.base_rev)
+    throw Problem(ErrorCode::RevisionConflict,
+                  "proposal requires current buffer revision");
+  if (req.hunks.empty() || req.hunks.size() > 256 || req.label.size() > 256 ||
+      !valid_utf8(req.label))
+    throw Problem(ErrorCode::Invalid, "invalid proposal");
+  auto &list = pending[req.buffer_id];
+  size_t bytes = 0;
+  for (auto &p : list)
+    for (auto &h : p.hunks)
+      bytes += h.replacement_utf8.size();
+  uint64_t previous = 0, start = 0;
+  uint32_t index = 0;
+  for (auto &h : req.hunks) {
+    if (h.start_byte > h.end_byte ||
+        (index && (h.start_byte < previous || h.start_byte == start)) ||
+        !boundary(b.text, h.start_byte) || !boundary(b.text, h.end_byte) ||
+        !valid_utf8(h.replacement_utf8))
+      throw Problem(ErrorCode::Invalid, "invalid or overlapping hunk");
+    start = h.start_byte;
+    previous = h.end_byte;
+    h.index = index++;
+    bytes += h.replacement_utf8.size();
+  }
+  if (list.size() >= 32 || bytes > text_limit)
+    throw Problem(ErrorCode::Limit, "proposal budget exceeded");
+  list.push_back({next_proposal++, std::move(req.label), std::move(req.hunks)});
+  return list.back();
+}
+ProposalListing Store::listing(BufferId id) const {
+  get(id);
+  auto i = pending.find(id);
+  return {id, i == pending.end() ? std::vector<ProposalCreated>{} : i->second};
+}
+void Store::clear_disk_proposals(BufferId id) {
+  std::erase_if(pending[id], [](auto &p) { return p.label == "disk-change"; });
+}
+std::optional<BufferUpdated> Store::resolve(const BufferResolveHunk &r) {
+  auto &b = get(r.buffer_id);
+  auto &list = pending[r.buffer_id];
+  for (auto &p : list)
+    if (p.proposal_id == r.proposal_id)
+      for (auto &h : p.hunks)
+        if (h.index == r.hunk_index) {
+          std::optional<BufferUpdated> update;
+          if (r.accept) {
+            BufferEdit e{
+                b.buffer_id,        b.buffer_rev,
+                h.start_byte,       h.end_byte,
+                h.replacement_utf8, h.start_byte + h.replacement_utf8.size()};
+            edit(e);
+            update = BufferUpdated{b.buffer_id,
+                                   b.buffer_rev,
+                                   b.dirty,
+                                   b.cursor_byte_offset,
+                                   e.start_byte,
+                                   e.end_byte,
+                                   std::move(e.replacement_utf8)};
+          }
+          // The edit normally removed this hunk through shift. A no-op still
+          // resolves.
+          for (auto &other : list)
+            if (other.proposal_id == r.proposal_id)
+              std::erase_if(other.hunks,
+                            [&](auto &v) { return v.index == r.hunk_index; });
+          std::erase_if(list, [](auto &p) { return p.hunks.empty(); });
+          return update;
+        }
+  throw Problem(ErrorCode::Missing, "hunk already resolved or invalidated");
+}
+void Store::reload_disk(const DiskReload &r, bool persist) {
+  auto &b = get(r.buffer_id);
+  auto pos = std::min<size_t>(r.text.size(), b.cursor_byte_offset);
+  while (!boundary(r.text, pos))
+    --pos;
+  BufferEdit e{r.buffer_id, b.buffer_rev, 0, b.text.size(), r.text, pos};
+  auto next = edited(b, e);
+  next.dirty = false;
+  if (persist)
+    append(r);
+  apply_edit(e, std::move(next));
+  auto &h = histories.at(r.buffer_id);
+  h.saved = h.content;
+}
 void Store::apply_edit(const BufferEdit &e, BufferSnapshot next) {
   auto &old = buffers.at(e.buffer_id);
   if (old.text != next.text) {
@@ -159,6 +268,7 @@ void Store::apply_edit(const BufferEdit &e, BufferSnapshot next) {
     h.remember(inverse(old, e, h.content, false));
     h.redo.clear();
     h.content = next.buffer_rev;
+    shift(e);
     h.splice(e);
     trees.at(e.buffer_id).edit(old, e, next);
   }
@@ -184,6 +294,7 @@ const BufferSnapshot &Store::step(BufferId id, BufferRev rev, bool redo,
   h.content = d.content;
   stack.pop_back();
   h.remember(std::move(back));
+  shift(edit);
   h.splice(edit);
   trees.at(id).edit(old, edit, next);
   return buffers.at(id) = std::move(next);
@@ -272,6 +383,8 @@ void Store::recover(int journal_fd) {
       h.saved = meta->saved;
     } else if (auto *delta = std::get_if<HistoryDelta>(&msg)) {
       histories.at(delta->buffer_id).remember(std::move(*delta));
+    } else if (auto *r = std::get_if<DiskReload>(&msg)) {
+      reload_disk(*r, false);
     } else if (auto *c = std::get_if<BufferClose>(&msg)) {
       buffers.erase(c->buffer_id);
       histories.erase(c->buffer_id);
@@ -371,6 +484,7 @@ void Store::close_buffer(BufferId id) {
   get(id);
   append(BufferClose{id});
   buffers.erase(id);
+  pending.erase(id);
   histories.erase(id);
   trees.erase(id);
 }

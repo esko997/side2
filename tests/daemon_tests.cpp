@@ -306,6 +306,49 @@ void buffers(Fixture &f) {
   c.call<Ack>(BufferClose{id});
   check(c.call<BufferListing>(BufferList{}).buffers.empty(), "close buffer");
 }
+void proposals_and_disk(Fixture &f) {
+  Client c(f.socket);
+  auto path = f.root + "/review.txt";
+  std::ofstream(path) << "abc\ndef\nghi\n";
+  auto b = c.call<BufferSnapshot>(BufferOpen{path});
+  auto id = b.buffer_id;
+  auto list = [&]() {
+    return c.call<ProposalListing>(BufferListProposals{id}).proposals;
+  };
+  auto get = [&]() { return c.call<BufferSnapshot>(BufferGet{id}); };
+  auto p = c.call<ProposalCreated>(BufferProposeDiff{
+      id, b.buffer_rev, "agent", {{0, 3, "long"}, {8, 11, "last"}}});
+  c.call<Ack>(BufferResolveHunk{id, p.proposal_id, 0, true});
+  check(list()[0].hunks[0].start_byte == 9, "shift remaining hunk");
+  c.call<Ack>(BufferResolveHunk{id, p.proposal_id, 1, false});
+  check(get().text == "long\ndef\nghi\n" && list().empty(),
+        "partial acceptance");
+  for (uint64_t pos : {0, 7})
+    check(std::get<ErrorResponse>(
+              c.request(BufferProposeDiff{
+                  id, b.buffer_rev, "stale", {{pos, pos, "!"}}}))
+                  .code == ErrorCode::RevisionConflict,
+          "strict stale rule");
+  b = c.call<BufferSnapshot>(BufferUndo{id, get().buffer_rev});
+  check(!b.dirty && b.text.starts_with("abc"), "undo accepted hunk");
+  std::ofstream(path + ".tmp") << "disk\ndef\nghi\n";
+  fs::rename(path + ".tmp", path);
+  for (int i = 0; i < 100 && !(b = get()).text.starts_with("disk"); ++i)
+    std::this_thread::sleep_for(5ms);
+  check(!b.dirty && b.text.starts_with("disk"), "clean rename reload");
+  c.call<BufferEditResult>(BufferEdit{id, b.buffer_rev, 0, 4, "local", 0});
+  std::ofstream(path) << "external\ndef\nother\n";
+  std::vector<ProposalCreated> ps;
+  for (int i = 0; i < 100 && (ps = list()).empty(); ++i)
+    std::this_thread::sleep_for(5ms);
+  check(get().text == "local\ndef\nghi\n" && ps.size() == 1 &&
+            ps[0].label == "disk-change" && ps[0].hunks.size() == 2,
+        "dirty disk reconciliation");
+  c.call<Ack>(BufferResolveHunk{id, ps[0].proposal_id, 0, false});
+  c.call<Ack>(BufferResolveHunk{id, ps[0].proposal_id, 1, true});
+  check(get().text == "local\ndef\nother\n",
+        "kept local edit and accepted disk hunk");
+}
 void search(Fixture &f) {
   Client c(f.socket);
   fs::create_directories(f.root + "/src");
@@ -653,7 +696,9 @@ int main(int argc, char **argv) {
         "usage: side2_daemon_tests suite daemon-path [desktop-path ui-script]");
     Fixture f(fs::absolute(argv[2]));
     std::string suite = argv[1];
-    if (suite == "search")
+    if (suite == "proposals_and_disk")
+      proposals_and_disk(f);
+    else if (suite == "search")
       search(f);
     else if (suite == "codec")
       codec(f);

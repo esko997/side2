@@ -69,6 +69,9 @@ enum Op {
   Jump,
   RegularFile,
   SearchOp,
+  Propose,
+  Proposals,
+  Resolve,
   AstMove,
   BufferText,
   Replace,
@@ -204,6 +207,48 @@ int binding(lua_State *l) {
         number("session", r.session_id.value);
         lua_rawseti(l, -2, ++i);
       }
+      return 1;
+    }
+    case Proposals: {
+      lua_newtable(l);
+      int i = 0;
+      for (auto &p : ws.proposals.proposals)
+        for (auto &h : p.hunks) {
+          lua_newtable(l);
+          auto field = [&](const char *s, uint64_t value) {
+            lua_pushnumber(l, value);
+            lua_setfield(l, -2, s);
+          };
+          field("id", p.proposal_id);
+          field("index", h.index);
+          field("start", h.start_byte);
+          field("finish", h.end_byte);
+          push(l, p.label);
+          lua_setfield(l, -2, "label");
+          lua_rawseti(l, -2, ++i);
+        }
+      return 1;
+    }
+    case Resolve:
+      ws.request(BufferResolveHunk{
+          ws.buffer.buffer_id, uint64_t(luaL_checkinteger(l, 1)),
+          uint32_t(luaL_checkinteger(l, 2)), bool(lua_toboolean(l, 3))});
+      return 0;
+    case Propose: {
+      BufferProposeDiff req{
+          ws.buffer.buffer_id, ws.buffer.buffer_rev, str(l, 1), {}};
+      luaL_checktype(l, 2, LUA_TTABLE);
+      for (int i = 1; i <= int(lua_objlen(l, 2)); ++i) {
+        lua_rawgeti(l, 2, i);
+        lua_rawgeti(l, -1, 1);
+        lua_rawgeti(l, -2, 2);
+        lua_rawgeti(l, -3, 3);
+        req.hunks.push_back({uint64_t(luaL_checkinteger(l, -3)),
+                             uint64_t(luaL_checkinteger(l, -2)), str(l, -1)});
+        lua_pop(l, 4);
+      }
+      auto p = std::get<ProposalCreated>(ws.request(req));
+      lua_pushnumber(l, p.proposal_id);
       return 1;
     }
     case AstMove: {
@@ -627,6 +672,9 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
   table(L, this, "editor",
         {{"jump", Jump},
          {"is_file", RegularFile},
+         {"proposals", Proposals},
+         {"resolve_hunk", Resolve},
+         {"propose", Propose},
          {"ast_move", AstMove},
          {"snapshot", BufferText},
          {"replace", Replace},

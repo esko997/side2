@@ -389,6 +389,50 @@ struct WorkspaceSearchResult {
   std::vector<SearchItem> items;
   FIELDS(items)
 };
+struct DiffHunk {
+  uint64_t start_byte{}, end_byte{};
+  std::string replacement_utf8;
+  uint32_t index{};
+  FIELDS(start_byte, end_byte, replacement_utf8, index)
+};
+struct BufferProposeDiff {
+  BufferId buffer_id;
+  BufferRev base_rev;
+  std::string label;
+  std::vector<DiffHunk> hunks;
+  FIELDS(buffer_id, base_rev, label, hunks)
+};
+struct ProposalCreated {
+  uint64_t proposal_id{};
+  std::string label;
+  std::vector<DiffHunk> hunks;
+  FIELDS(proposal_id, label, hunks)
+};
+struct BufferListProposals {
+  BufferId buffer_id;
+  FIELDS(buffer_id)
+};
+struct ProposalListing {
+  BufferId buffer_id;
+  std::vector<ProposalCreated> proposals;
+  FIELDS(buffer_id, proposals)
+};
+struct BufferResolveHunk {
+  BufferId buffer_id;
+  uint64_t proposal_id{};
+  uint32_t hunk_index{};
+  bool accept{};
+  FIELDS(buffer_id, proposal_id, hunk_index, accept)
+};
+struct ProposalsUpdated {
+  ProposalListing listing;
+  FIELDS(listing)
+};
+struct DiskReload {
+  BufferId buffer_id;
+  std::string text;
+  FIELDS(buffer_id, text)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -401,7 +445,9 @@ using Message = std::variant<
     LayoutSnapshot, LayoutSet, LayoutUpdated, Ack, ErrorResponse,
     TerminalBlocksRead, TerminalBlocks, BufferUndo, BufferRedo, BufferPosition,
     BufferOffset, HistoryCheckpoint, HistoryDelta, BufferHighlightsRead,
-    BufferHighlights, BufferAstMove, WorkspaceSearch, WorkspaceSearchResult>;
+    BufferHighlights, BufferAstMove, WorkspaceSearch, WorkspaceSearchResult,
+    BufferProposeDiff, ProposalCreated, BufferListProposals, ProposalListing,
+    BufferResolveHunk, ProposalsUpdated, DiskReload>;
 struct Packet {
   RequestId request_id;
   Message message;

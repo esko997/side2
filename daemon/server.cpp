@@ -1,6 +1,7 @@
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
+#include "daemon/watcher.hpp"
 #include <array>
 #include <cstring>
 #include <deque>
@@ -29,6 +30,7 @@ struct Client {
 class Server {
   Store store;
   Search search;
+  Watcher watcher;
   std::string path;
   Fd socket_lock, listener, loop, signals;
   bool bound{}, running{true};
@@ -91,6 +93,36 @@ class Server {
       emit(*frame, t.summary.session_id);
     for (auto &s : t.take_signals())
       emit(s, t.summary.session_id);
+  }
+  void publish_proposals(BufferId id) {
+    emit(ProposalsUpdated{store.listing(id)});
+  }
+  void reconcile() {
+    for (auto &path : watcher.changes())
+      for (auto &s : store.list())
+        if (s.path == path) {
+          try {
+            auto disk = Store::disk_text(path);
+            if (!watcher.changed(path, disk))
+              continue;
+            const auto &b = store.get(s.buffer_id);
+            auto old_size = b.text.size();
+            store.clear_disk_proposals(b.buffer_id);
+            if (b.text != disk) {
+              if (b.dirty)
+                store.propose({b.buffer_id, b.buffer_rev, "disk-change",
+                               line_diff(b.text, disk)});
+              else {
+                store.reload_disk({b.buffer_id, disk});
+                emit(BufferUpdated{b.buffer_id, b.buffer_rev, false,
+                                   b.cursor_byte_offset, 0, old_size, b.text});
+              }
+            }
+            publish_proposals(b.buffer_id);
+          } catch (const std::exception &e) {
+            std::cerr << "disk reconciliation: " << e.what() << '\n';
+          }
+        }
   }
   Message handle(Client &c, Message &message) {
     if (auto *h = std::get_if<Hello>(&message)) {
@@ -159,19 +191,37 @@ class Server {
               terminals.erase(m.session_id);
             }
             return Ack{};
-          } else if constexpr (std::is_same_v<T, BufferOpen>)
-            return store.open_buffer(m.path);
-          else if constexpr (std::is_same_v<T, BufferGet>)
+          } else if constexpr (std::is_same_v<T, BufferOpen>) {
+            auto &b = store.open_buffer(m.path);
+            if (!b.path.empty() && !watcher.tracks(b.path))
+              watcher.track(b.path,
+                            b.dirty ? Store::disk_text(b.path) : b.text);
+            return b;
+          } else if constexpr (std::is_same_v<T, BufferProposeDiff>) {
+            auto p = store.propose(m);
+            publish_proposals(m.buffer_id);
+            return p;
+          } else if constexpr (std::is_same_v<T, BufferListProposals>)
+            return store.listing(m.buffer_id);
+          else if constexpr (std::is_same_v<T, BufferResolveHunk>) {
+            if (auto u = store.resolve(m))
+              emit(*u);
+            publish_proposals(m.buffer_id);
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, BufferGet>)
             return store.get(m.buffer_id);
           else if constexpr (std::is_same_v<T, BufferList>)
             return BufferListing{store.list()};
           else if constexpr (std::is_same_v<T, BufferEdit>) {
+            bool had = store.has_proposals(m.buffer_id);
             auto result = store.edit(m);
             if (result.ok)
               emit(BufferUpdated{m.buffer_id, result.buffer_rev,
                                  store.get(m.buffer_id).dirty,
                                  m.new_cursor_byte_offset, m.start_byte,
                                  m.end_byte, m.replacement_utf8});
+            if (had && result.ok)
+              publish_proposals(m.buffer_id);
             return result;
           } else if constexpr (std::is_same_v<T, BufferHighlightsRead>) {
             return store.syntax(m.buffer_id)
@@ -184,14 +234,23 @@ class Server {
             return store.position(m);
           } else if constexpr (std::is_same_v<T, BufferUndo> ||
                                std::is_same_v<T, BufferRedo>) {
+            bool had = store.has_proposals(m.buffer_id);
             auto size = store.get(m.buffer_id).text.size();
             const auto &b = store.step(m.buffer_id, m.base_rev,
                                        std::is_same_v<T, BufferRedo>);
             emit(BufferUpdated{b.buffer_id, b.buffer_rev, b.dirty,
                                b.cursor_byte_offset, 0, size, b.text});
+            if (had)
+              publish_proposals(m.buffer_id);
             return b;
           } else if constexpr (std::is_same_v<T, BufferSave>) {
+            auto old = store.get(m.buffer_id).path;
             auto &b = store.save(m);
+            if (old != b.path)
+              watcher.forget(old);
+            watcher.track(b.path, b.text);
+            store.clear_disk_proposals(b.buffer_id);
+            publish_proposals(b.buffer_id);
             emit(BufferUpdated{b.buffer_id,
                                b.buffer_rev,
                                false,
@@ -201,6 +260,7 @@ class Server {
                                {}});
             return b;
           } else if constexpr (std::is_same_v<T, BufferClose>) {
+            watcher.forget(store.get(m.buffer_id).path);
             store.close_buffer(m.buffer_id);
             return Ack{};
           } else if constexpr (std::is_same_v<T, LayoutGet>)
@@ -378,6 +438,15 @@ public:
     sys_check(loop.fd >= 0 && signals.fd >= 0, "event loop");
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
+    watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
+    for (auto &b : store.list())
+      if (!b.path.empty()) {
+        try {
+          watcher.track(b.path, Store::disk_text(b.path));
+        } catch (const std::exception &e) {
+          std::cerr << e.what() << '\n';
+        }
+      }
   }
   ~Server() {
     if (bound)
@@ -395,6 +464,8 @@ public:
         auto flags = events[i].events;
         if (fd == listener.fd)
           accept_client();
+        else if (fd == watcher.fd.fd)
+          reconcile();
         else if (fd == signals.fd)
           handle_signal();
         else if (masters.contains(fd))

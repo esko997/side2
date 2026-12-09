@@ -180,9 +180,38 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
     highlight_count = visible + 1;
   }
   auto span = highlights.spans.begin();
-  for (int row = 0; row <= visible; ++row) {
+  int extra_rows = 0;
+  for (int row = 0; row + extra_rows <= visible; ++row) {
     auto end = line_end(s, offset);
-    float y = box.y + row * f.line;
+    float y = box.y + (row + extra_rows) * f.line;
+    auto virtual_line = [&](std::string_view text, Tint bg, Tint fg) {
+      if (y < box.y + box.h) {
+        scene.rect({box.x, y, box.w, float(f.line)}, bg);
+        f.text(&scene, box.x - editor_left, y, text, fg);
+      }
+      y += f.line;
+      ++extra_rows;
+    };
+    for (const auto &proposal : ws.proposals.proposals)
+      for (const auto &h : proposal.hunks) {
+        if (h.start_byte >= offset && h.start_byte <= end) {
+          virtual_line("[proposal: " + proposal.label +
+                           "]  Space ha: accept   Space hr: reject",
+                       0x303e48ff, 0xcad8dfff);
+          std::string_view replacement = h.replacement_utf8;
+          while (!replacement.empty() && y < box.y + box.h) {
+            auto nl = replacement.find('\n');
+            virtual_line(expand(replacement.substr(0, nl)), 0x274038ff,
+                         0xa7dec5ff);
+            if (nl == replacement.npos)
+              break;
+            replacement.remove_prefix(nl + 1);
+          }
+        }
+        if (h.start_byte <= end && h.end_byte > offset &&
+            h.start_byte != h.end_byte)
+          scene.rect({box.x, y, box.w, float(f.line)}, 0x492f37ff);
+      }
     if (selection_buffer == b.buffer_id && selection_start <= end &&
         selection_end > offset && selection_end > selection_start) {
       auto width_to = [&](size_t p) {

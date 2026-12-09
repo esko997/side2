@@ -117,7 +117,10 @@ void Workspace::frame(TerminalFrame f) {
       screen.changed[row.y] = std::move(row);
 }
 void Workspace::apply(Message &m) {
-  if (auto f = std::get_if<TerminalFrame>(&m)) {
+  if (auto p = std::get_if<ProposalsUpdated>(&m)) {
+    if (p->listing.buffer_id == buffer.buffer_id)
+      proposals = std::move(p->listing);
+  } else if (auto f = std::get_if<TerminalFrame>(&m)) {
     if (f->session_id == screen.session_id)
       frame(std::move(*f));
     else
@@ -180,6 +183,8 @@ void Workspace::terminal(SessionId id) {
 void Workspace::open(BufferId id, const std::string &path) {
   buffer = std::get<BufferSnapshot>(id.value ? request(BufferGet{id})
                                              : request(BufferOpen{path}));
+  proposals =
+      std::get<ProposalListing>(request(BufferListProposals{buffer.buffer_id}));
   refresh_buffer = false;
 }
 void Workspace::edit(size_t start, size_t end, std::string text,

@@ -23,6 +23,10 @@ class Store {
   void apply_edit(const BufferEdit &, BufferSnapshot);
   uint64_t next_id{1};
   LayoutSnapshot layout_;
+  std::map<BufferId, std::vector<ProposalCreated>> pending;
+  uint64_t next_proposal{1};
+  void shift(const BufferEdit &);
+
   void append(const Message &);
   void recover(int journal_fd);
   void compact();
@@ -32,6 +36,16 @@ public:
     get(id);
     return trees.at(id);
   }
+  static std::string disk_text(const std::string &);
+  ProposalCreated propose(BufferProposeDiff);
+  bool has_proposals(BufferId id) const {
+    auto i = pending.find(id);
+    return i != pending.end() && !i->second.empty();
+  }
+  ProposalListing listing(BufferId) const;
+  std::optional<BufferUpdated> resolve(const BufferResolveHunk &);
+  void clear_disk_proposals(BufferId);
+  void reload_disk(const DiskReload &, bool persist = true);
   explicit Store(std::string directory);
   const BufferSnapshot &open_buffer(const std::string &path);
   const BufferSnapshot &get(BufferId) const;
