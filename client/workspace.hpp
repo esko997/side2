@@ -27,6 +27,7 @@ public:
   Welcome welcome;
   TerminalFrame screen;
   BufferSnapshot buffer;
+  BufferDiagnostics diagnostics;
   ProposalListing proposals;
   LayoutSnapshot layout;
   std::vector<Row> history;

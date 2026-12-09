@@ -1,3 +1,4 @@
+#include "daemon/lsp.hpp"
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <sys/epoll.h>
 #include <sys/random.h>
 #include <sys/signalfd.h>
@@ -21,6 +23,7 @@ namespace {
 constexpr size_t queue_limit = 24 * 1024 * 1024;
 struct Client {
   Fd socket;
+  uint64_t cookie{};
   bool ready{}, drop{}, closing{};
   Bytes incoming;
   std::deque<std::shared_ptr<const Bytes>> outgoing;
@@ -37,6 +40,8 @@ class Server {
   DaemonId id;
   uint64_t next_session{1};
   std::map<int, Client> clients;
+  std::unique_ptr<Lsp> lsp;
+  uint64_t next_client{};
   std::map<SessionId, std::unique_ptr<Terminal>> terminals;
   std::map<int, SessionId> masters;
   std::map<SessionId, TerminalExited> pending_exit;
@@ -64,6 +69,9 @@ class Server {
       arm(c);
   }
   void emit(const Message &m, std::optional<SessionId> session = {}) {
+    if (auto *b = std::get_if<BufferUpdated>(&m);
+        b && (b->end_byte > b->start_byte || !b->replacement_utf8.empty()))
+      lsp->sync(b->buffer_id);
     std::shared_ptr<const Bytes> blob;
     for (auto &[fd, c] : clients)
       if (c.ready && !c.drop && (!session || c.attached.contains(*session))) {
@@ -196,7 +204,11 @@ class Server {
             if (!b.path.empty() && !watcher.tracks(b.path))
               watcher.track(b.path,
                             b.dirty ? Store::disk_text(b.path) : b.text);
+            lsp->sync(b.buffer_id);
             return b;
+          } else if constexpr (std::is_same_v<T, DiagnosticsRead>) {
+            store.get(m.buffer_id);
+            return lsp->diagnostics(m.buffer_id);
           } else if constexpr (std::is_same_v<T, BufferProposeDiff>) {
             auto p = store.propose(m);
             publish_proposals(m.buffer_id);
@@ -246,6 +258,7 @@ class Server {
           } else if constexpr (std::is_same_v<T, BufferSave>) {
             auto old = store.get(m.buffer_id).path;
             auto &b = store.save(m);
+            lsp->sync(b.buffer_id, true);
             if (old != b.path)
               watcher.forget(old);
             watcher.track(b.path, b.text);
@@ -261,6 +274,7 @@ class Server {
             return b;
           } else if constexpr (std::is_same_v<T, BufferClose>) {
             watcher.forget(store.get(m.buffer_id).path);
+            lsp->close(m.buffer_id);
             store.close_buffer(m.buffer_id);
             return Ack{};
           } else if constexpr (std::is_same_v<T, LayoutGet>)
@@ -300,6 +314,15 @@ class Server {
         try {
           if (!packet.request_id.value)
             throw Problem(ErrorCode::Invalid, "request ID zero reserved");
+          auto respond = [this, fd = c.socket.fd, cookie = c.cookie,
+                          id = packet.request_id](Message response) {
+            auto it = clients.find(fd);
+            if (it != clients.end() && it->second.cookie == cookie)
+              enqueue(it->second, std::make_shared<const Bytes>(
+                                      encode({id, std::move(response)})));
+          };
+          if (c.ready && lsp->request(packet.message, respond))
+            continue;
           packet.message = handle(c, packet.message);
         } catch (const Problem &e) {
           packet.message = ErrorResponse{e.code, e.what()};
@@ -350,7 +373,7 @@ class Server {
       return;
     int fd = s.fd;
     watch(fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
-    clients.emplace(fd, Client{std::move(s)});
+    clients.emplace(fd, Client{std::move(s), ++next_client});
   }
   void finish(Terminal &t) {
     auto sid = t.summary.session_id;
@@ -393,7 +416,8 @@ class Server {
     }
     int status;
     pid_t pid;
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+      lsp->reaped(pid);
       for (auto &[sid, t] : terminals)
         if (t->pid == pid) {
           t->pid = -1;
@@ -403,10 +427,12 @@ class Server {
           finish(*t);
           break;
         }
+    }
   }
 
 public:
-  Server(std::string socket_path, std::string state)
+  Server(std::string socket_path, std::string state,
+         std::map<std::string, std::string> commands)
       : store(std::move(state)), path(std::move(socket_path)) {
     sys_check(getrandom(&id.value, sizeof id.value, 0) == sizeof id.value,
               "daemon id");
@@ -434,8 +460,13 @@ public:
       sigaddset(&mask, sig);
     sys_check(sigprocmask(SIG_BLOCK, &mask, nullptr) == 0, "mask signals");
     signals = Fd(signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK));
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGPIPE);
+    sigprocmask(SIG_BLOCK, &mask, nullptr);
     loop = Fd(epoll_create1(EPOLL_CLOEXEC));
     sys_check(loop.fd >= 0 && signals.fd >= 0, "event loop");
+    lsp = std::make_unique<Lsp>(store, loop.fd, std::move(commands),
+                                [this](auto &d) { emit(d); });
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
@@ -443,6 +474,7 @@ public:
       if (!b.path.empty()) {
         try {
           watcher.track(b.path, Store::disk_text(b.path));
+          lsp->sync(b.buffer_id);
         } catch (const std::exception &e) {
           std::cerr << e.what() << '\n';
         }
@@ -455,7 +487,7 @@ public:
   void run() {
     std::array<epoll_event, 64> events;
     while (running) {
-      int n = epoll_wait(loop.fd, events.data(), events.size(), -1);
+      int n = epoll_wait(loop.fd, events.data(), events.size(), lsp->timeout());
       if (n < 0 && errno == EINTR)
         continue;
       sys_check(n >= 0, "epoll_wait");
@@ -468,6 +500,8 @@ public:
           reconcile();
         else if (fd == signals.fd)
           handle_signal();
+        else if (lsp->event(fd, flags))
+          continue;
         else if (masters.contains(fd))
           handle_pty(fd, flags);
         else if (auto it = clients.find(fd); it != clients.end()) {
@@ -480,6 +514,7 @@ public:
             c.drop = true;
         }
       }
+      lsp->tick();
       std::erase_if(clients,
                     [](const auto &entry) { return entry.second.drop; });
     }
@@ -490,19 +525,34 @@ public:
 int main(int argc, char **argv) {
   try {
     auto path = side2::default_socket(), state = side2::default_state();
+    std::map<std::string, std::string> commands{
+        {"cpp", "clangd -j=2 --log=error"}, {"lua", "lua-language-server"}};
+    auto configure = [&](std::string value) {
+      auto eq = value.find('=');
+      if (eq == value.npos)
+        throw std::runtime_error("expected language=command");
+      commands[value.substr(0, eq)] = value.substr(eq + 1);
+    };
+    if (auto env = getenv("SIDE2_LSP_MAP")) {
+      std::istringstream in(env);
+      for (std::string entry; std::getline(in, entry, ';');)
+        configure(entry);
+    }
     for (int i = 1; i < argc; i++) {
       std::string opt = argv[i];
       if (i + 1 >= argc)
         throw std::runtime_error("expected path");
       if (opt == "--socket")
         path = argv[++i];
+      else if (opt == "--lsp-cmd")
+        configure(argv[++i]);
       else if (opt == "--state-dir")
         state = argv[++i];
       else
         throw std::runtime_error("unknown option " + opt);
     }
     side2::Server server(std::filesystem::absolute(path),
-                         std::filesystem::absolute(state));
+                         std::filesystem::absolute(state), std::move(commands));
     server.run();
     return 0;
   } catch (const std::exception &e) {

@@ -72,6 +72,9 @@ enum Op {
   Propose,
   Proposals,
   Resolve,
+  Hover,
+  DefinitionOp,
+  Complete,
   AstMove,
   BufferText,
   Replace,
@@ -249,6 +252,52 @@ int binding(lua_State *l) {
       }
       auto p = std::get<ProposalCreated>(ws.request(req));
       lua_pushnumber(l, p.proposal_id);
+      return 1;
+    }
+    case Hover:
+    case DefinitionOp:
+    case Complete: {
+      const auto &b = ws.buffer;
+      uint32_t line = 1, col = 1;
+      for (auto byte :
+           std::string_view(b.text).substr(0, b.cursor_byte_offset)) {
+        if (byte == '\n') {
+          ++line;
+          col = 1;
+        } else if ((uint8_t(byte) & 192) != 128)
+          ++col;
+      }
+      if (op == Hover) {
+        push(l, std::get<LspHoverResult>(
+                    ws.request(LspHover{b.buffer_id, line, col}))
+                    .markdown);
+        return 1;
+      }
+      if (op == DefinitionOp) {
+        auto locs = std::get<LspLocations>(
+            ws.request(LspDefinition{b.buffer_id, line, col}));
+        if (locs.locations.empty())
+          return 0;
+        auto &v = locs.locations.front();
+        push(l, v.path);
+        lua_pushinteger(l, v.line);
+        lua_pushinteger(l, v.col);
+        return 3;
+      }
+      auto result = std::get<LspCompletions>(
+          ws.request(LspComplete{b.buffer_id, line, col}));
+      lua_newtable(l);
+      int index = 0;
+      for (auto &v : result.items) {
+        lua_newtable(l);
+        push(l, v.label);
+        lua_setfield(l, -2, "label");
+        push(l, v.insert_text);
+        lua_setfield(l, -2, "text");
+        push(l, v.detail);
+        lua_setfield(l, -2, "detail");
+        lua_rawseti(l, -2, ++index);
+      }
       return 1;
     }
     case AstMove: {
@@ -617,6 +666,7 @@ int binding(lua_State *l) {
         lua_pushnumber(l, value);
         lua_setfield(l, -2, name);
       };
+      field("diagnostics", ws.diagnostics.items.size());
       field("revision", ws.buffer.buffer_rev.value);
       field("cursor", ws.buffer.cursor_byte_offset);
       field("reloads", u.reloads);
@@ -675,6 +725,9 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"proposals", Proposals},
          {"resolve_hunk", Resolve},
          {"propose", Propose},
+         {"hover", Hover},
+         {"definition", DefinitionOp},
+         {"complete", Complete},
          {"ast_move", AstMove},
          {"snapshot", BufferText},
          {"replace", Replace},

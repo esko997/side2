@@ -9,3 +9,7 @@ Clean local and tracking main were both at `bd220fa`. Created the feature branch
 ## M2 · 3508d0e · passed
 
 `.tools/phase3b/build-cycle M2` completed its headless CTest run in 0.58 s. The lease returned to free. `.tools/phase3b/gate M2` passed 17/17 on Wayland (3.05 s) and X11 (3.32 s). The daemon fixture verified ignore rules, fuzzy file matches, Unicode grep columns and AST symbols. The GPU fixture sent Ctrl+P and Ctrl+Shift+F through the default UI and checked the open path and byte offset. Workspace scans are bounded, and the file index refreshes after two seconds.
+
+## M3 · 70390f7 · passed
+
+`.tools/phase3b/build-cycle M3` completed remote CTest in 0.58 s. Switchyard confirmed release. `.tools/phase3b/gate M3` passed 19/19 locally on Wayland (3.24 s) and X11 (3.33 s). New proposals require the current revision, including when a stale submission touches a disjoint range. The daemon test covered both stale cases, independent accept/reject, undo and offset adjustment, atomic external replacement of a clean file, and two separated disk reconciliation hunks against unsaved text. The desktop test exercised hunk navigation, rejection and acceptance on both displays. Pending proposals live for the daemon lifetime.

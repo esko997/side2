@@ -27,6 +27,7 @@ local function invoke(p, name, ...)
     if not ok then p.error=tostring(result); return end
     return result
 end
+function ui.state(name) local p=current and current.panes[name];return p and p.state end
 function ui.hit(id,x,y,w,h)
     local cx,cy,cw,ch=d.clip()
     local key=(scope or "").."/"..tostring(id)

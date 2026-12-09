@@ -117,7 +117,10 @@ void Workspace::frame(TerminalFrame f) {
       screen.changed[row.y] = std::move(row);
 }
 void Workspace::apply(Message &m) {
-  if (auto p = std::get_if<ProposalsUpdated>(&m)) {
+  if (auto d = std::get_if<BufferDiagnostics>(&m)) {
+    if (d->buffer_id == buffer.buffer_id)
+      diagnostics = std::move(*d);
+  } else if (auto p = std::get_if<ProposalsUpdated>(&m)) {
     if (p->listing.buffer_id == buffer.buffer_id)
       proposals = std::move(p->listing);
   } else if (auto f = std::get_if<TerminalFrame>(&m)) {
@@ -183,6 +186,8 @@ void Workspace::terminal(SessionId id) {
 void Workspace::open(BufferId id, const std::string &path) {
   buffer = std::get<BufferSnapshot>(id.value ? request(BufferGet{id})
                                              : request(BufferOpen{path}));
+  diagnostics =
+      std::get<BufferDiagnostics>(request(DiagnosticsRead{buffer.buffer_id}));
   proposals =
       std::get<ProposalListing>(request(BufferListProposals{buffer.buffer_id}));
   refresh_buffer = false;

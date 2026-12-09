@@ -83,6 +83,8 @@ local function action(s,k)
     elseif k=="g" or (s.mode=="NORMAL" and (k==" " or k=="d" or k=="y" or k=="c" or k=="[" or k=="]")) then
         s.pending=k;return
     end
+    if k=="K" then s.hover=editor.hover();return end
+    if k=="gd" then local path,line,col=editor.definition();if path then editor.jump(path,line,col) end;return end
     if k=="]h" or k=="[h" or k==" ha" or k==" hr" then
         local hunks=editor.proposals()
         if #hunks==0 then return end
@@ -157,6 +159,17 @@ local function event(s,ev)
     if s.buffer~=info.buffer then normal(s);s.buffer=info.buffer end
     local k=ev.key
     if ev.kind=="key" then
+        if s.hover or s.completions then
+            if s.completions and k=="Return" then
+                local v=s.completions[s.choice];local _,p=editor.snapshot()
+                if v then editor.replace(p,p,v.text,p+#v.text) end
+            elseif s.completions and (k=="Down" or k=="Up") then
+                s.choice=math.max(1,math.min(#s.completions,s.choice+(k=="Down" and 1 or -1)));return true
+            end
+            s.hover=nil;s.completions=nil
+            if k=="Escape" or k=="Return" then return true end
+        end
+        if ev.ctrl and k=="Space" then s.completions=editor.complete();s.choice=1;return true end
         if k=="Escape" then
             if s.mode=="INSERT" then
                 local t,p=editor.snapshot()

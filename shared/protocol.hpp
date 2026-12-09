@@ -433,6 +433,49 @@ struct DiskReload {
   std::string text;
   FIELDS(buffer_id, text)
 };
+struct Diagnostic {
+  uint32_t line{}, col{}, end_line{}, end_col{}, severity{};
+  std::string message;
+  FIELDS(line, col, end_line, end_col, severity, message)
+};
+struct BufferDiagnostics {
+  BufferId buffer_id;
+  std::vector<Diagnostic> items;
+  FIELDS(buffer_id, items)
+};
+struct DiagnosticsRead {
+  BufferId buffer_id;
+  FIELDS(buffer_id)
+};
+template <int Op> struct LspPosition {
+  BufferId buffer_id;
+  uint32_t line{}, col{};
+  FIELDS(buffer_id, line, col)
+};
+using LspHover = LspPosition<0>;
+using LspDefinition = LspPosition<1>;
+using LspComplete = LspPosition<2>;
+struct LspHoverResult {
+  std::string markdown;
+  FIELDS(markdown)
+};
+struct Location {
+  std::string path;
+  uint32_t line{}, col{};
+  FIELDS(path, line, col)
+};
+struct LspLocations {
+  std::vector<Location> locations;
+  FIELDS(locations)
+};
+struct Completion {
+  std::string label, detail, insert_text;
+  FIELDS(label, detail, insert_text)
+};
+struct LspCompletions {
+  std::vector<Completion> items;
+  FIELDS(items)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -447,7 +490,9 @@ using Message = std::variant<
     BufferOffset, HistoryCheckpoint, HistoryDelta, BufferHighlightsRead,
     BufferHighlights, BufferAstMove, WorkspaceSearch, WorkspaceSearchResult,
     BufferProposeDiff, ProposalCreated, BufferListProposals, ProposalListing,
-    BufferResolveHunk, ProposalsUpdated, DiskReload>;
+    BufferResolveHunk, ProposalsUpdated, DiskReload, BufferDiagnostics,
+    DiagnosticsRead, LspHover, LspHoverResult, LspDefinition, LspLocations,
+    LspComplete, LspCompletions>;
 struct Packet {
   RequestId request_id;
   Message message;

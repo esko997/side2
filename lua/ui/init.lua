@@ -107,6 +107,11 @@ return {
                     info.dirty and "Modified  " or "", path)
         local keymap = side2.ui.mount("keymap",{x=pad,y=h-footer+2,w=math.max(64,math.floor(w/4)),h=footer-4},SIDE2_UI_DIR.."/keymap_modal.lua")
         label(pad+(keymap.width or 80)+pad, h-footer+math.floor(pad/2), info.notice ~= "" and info.notice or status, muted)
+        if info.diagnostics>0 then
+            local badge=tostring(info.diagnostics).." diagnostics";local bw=d.measure_text(badge)+14
+            d.rect(w-bw-pad,h-footer+2,bw,footer-4,0x503b3fff,5);label(w-bw-pad+7,h-footer+2,badge,ink)
+        end
+        side2.ui.mount("lsp",{x=pad,y=header+pad,w=math.max(1,split-pad*2),h=body})
         side2.ui.mount("picker",{x=0,y=0,w=w,h=h})
         if s.crt then d.pop_shader() end
     end,

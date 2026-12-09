@@ -250,6 +250,22 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
     }
     f.text(&scene, box.x - editor_left, y, line_text, ink, false, false, 0,
            colors.empty() ? nullptr : &colors);
+    unsigned line_number = editor_top + row + 1;
+    for (auto &diag : ws.diagnostics.items)
+      if (diag.line <= line_number && diag.end_line >= line_number) {
+        auto xpos = [&](uint32_t col) {
+          size_t p = offset;
+          for (uint32_t i = 1; i < col && p < end; ++i)
+            p = next(s, p);
+          return f.text(nullptr, 0, 0, expand(s.substr(offset, p - offset)), 0);
+        };
+        float left = diag.line == line_number ? xpos(diag.col) : 0,
+              right = diag.end_line == line_number ? xpos(diag.end_col)
+                                                   : xpos(UINT32_MAX);
+        scene.rect({box.x - editor_left + left, y + f.line - 2,
+                    std::max(2.f, right - left), 1.5f},
+                   diag.severity == 1 ? 0xe89b9bff : 0xe4c084ff);
+      }
     if (ws.focus == "editor" && caret_line == row + editor_top)
       scene.rect({box.x + cx - editor_left, y, 2, float(f.line)}, 0x89d6baff);
     if (end == s.size())

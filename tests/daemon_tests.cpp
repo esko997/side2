@@ -306,6 +306,37 @@ void buffers(Fixture &f) {
   c.call<Ack>(BufferClose{id});
   check(c.call<BufferListing>(BufferList{}).buffers.empty(), "close buffer");
 }
+void lsp(Fixture &f) {
+  Client c(f.socket), other(f.socket);
+  auto path = f.root + "/delayed.cpp";
+  std::ofstream(path) << "🌱bad\nαβhere";
+  auto b = c.call<BufferSnapshot>(BufferOpen{path});
+  auto id = b.buffer_id;
+  auto diag = c.push<BufferDiagnostics>(
+      [&](auto &d) { return d.buffer_id == id && !d.items.empty(); });
+  check(diag.items.front().col == 2 &&
+            diag.items.front().message == "mock diagnostic",
+        "diagnostic UTF-16 conversion");
+  send_packet(c.fd.fd, {{++c.seq}, LspHover{id, 1, 2}});
+  for (int i = 0; i < 100 && !fs::exists(f.root + "/delayed.waiting"); ++i)
+    std::this_thread::sleep_for(5ms);
+  check(fs::exists(f.root + "/delayed.waiting"), "hover in flight");
+  auto start = std::chrono::steady_clock::now();
+  other.call<BufferListing>(BufferList{});
+  check(std::chrono::steady_clock::now() - start < 500ms, "LSP stalled daemon");
+  std::ofstream(f.root + "/delayed.release");
+  Packet response;
+  do {
+    response = receive_packet(c.fd.fd);
+  } while (!response.request_id.value);
+  check(std::get<LspHoverResult>(response.message).markdown == "mock hover",
+        "hover");
+  auto loc = c.call<LspLocations>(LspDefinition{id, 1, 1}).locations.at(0);
+  check(loc.path == path && loc.line == 2 && loc.col == 3, "definition");
+  check(c.call<LspCompletions>(LspComplete{id, 1, 1}).items.at(0).insert_text ==
+            "Result",
+        "completion");
+}
 void proposals_and_disk(Fixture &f) {
   Client c(f.socket);
   auto path = f.root + "/review.txt";
@@ -696,7 +727,9 @@ int main(int argc, char **argv) {
         "usage: side2_daemon_tests suite daemon-path [desktop-path ui-script]");
     Fixture f(fs::absolute(argv[2]));
     std::string suite = argv[1];
-    if (suite == "proposals_and_disk")
+    if (suite == "lsp")
+      lsp(f);
+    else if (suite == "proposals_and_disk")
       proposals_and_disk(f);
     else if (suite == "search")
       search(f);
