@@ -274,6 +274,26 @@ struct ErrorResponse {
   std::string message;
   FIELDS(code, message)
 };
+struct TerminalBlocksRead {
+  SessionId session_id;
+  uint32_t max_blocks{64};
+  FIELDS(session_id, max_blocks)
+};
+struct CommandBlockInfo {
+  Generation start_gen, end_gen;
+  bool has_exit_code{};
+  int32_t exit_code{};
+  bool complete{};
+  int32_t command_row_hint{-1}; // Active screen row, -1 when outside the grid.
+  FIELDS(start_gen, end_gen, has_exit_code, exit_code, complete,
+         command_row_hint)
+};
+struct TerminalBlocks {
+  SessionId session_id;
+  std::vector<CommandBlockInfo> blocks;
+  std::string cwd;
+  FIELDS(session_id, blocks, cwd)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -283,7 +303,8 @@ using Message = std::variant<
     TerminalClose, TerminalFrame, TerminalSignal, TerminalExited, BufferOpen,
     BufferList, BufferListing, BufferGet, BufferSnapshot, BufferEdit,
     BufferEditResult, BufferSave, BufferClose, BufferUpdated, LayoutGet,
-    LayoutSnapshot, LayoutSet, LayoutUpdated, Ack, ErrorResponse>;
+    LayoutSnapshot, LayoutSet, LayoutUpdated, Ack, ErrorResponse,
+    TerminalBlocksRead, TerminalBlocks>;
 struct Packet {
   RequestId request_id;
   Message message;

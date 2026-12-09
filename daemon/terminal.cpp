@@ -181,7 +181,19 @@ void Terminal::add_signal(SignalKind kind, std::optional<int32_t> status,
   // and the shell omitted D, keep the old partial block and start another.
   if (commands.empty() || commands.back().complete ||
       (kind == SignalKind::PromptStart && commands.back().output_start)) {
-    commands.push_back({.start = gen});
+    auto &block = commands.emplace_back();
+    block.start = gen;
+    uint16_t y{};
+    GhosttyTrackedGridRef ref{};
+    if (ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &y) ==
+            GHOSTTY_SUCCESS &&
+        ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                             &block.screen) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_grid_ref_track(
+            vt,
+            {.tag = GHOSTTY_POINT_TAG_ACTIVE, .value = {.coordinate = {0, y}}},
+            &ref) == GHOSTTY_SUCCESS)
+      block.anchor.reset(ref);
     if (commands.size() > 256)
       commands.pop_front();
   }
@@ -194,6 +206,31 @@ void Terminal::add_signal(SignalKind kind, std::optional<int32_t> status,
     commands.back().end = gen;
     commands.back().status = status;
   }
+}
+TerminalBlocks Terminal::blocks(uint32_t limit) const {
+  TerminalBlocks out{summary.session_id};
+  GhosttyTerminalScreen active{};
+  ok(ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &active));
+  if (pid > 0) {
+    char path[4096];
+    auto n = readlink(("/proc/" + std::to_string(pid) + "/cwd").c_str(), path,
+                      sizeof(path));
+    if (n > 0 && size_t(n) < sizeof(path))
+      out.cwd.assign(path, n);
+  }
+  size_t begin = commands.size() - std::min<size_t>(limit, commands.size());
+  for (size_t i = begin; i < commands.size(); ++i) {
+    auto &b = commands[i];
+    GhosttyPointCoordinate point{};
+    int32_t y = -1;
+    if (b.screen == active && b.anchor &&
+        ghostty_tracked_grid_ref_point(b.anchor.get(), GHOSTTY_POINT_TAG_ACTIVE,
+                                       &point) == GHOSTTY_SUCCESS)
+      y = point.y;
+    out.blocks.push_back({b.start, b.end, b.status.has_value(),
+                          b.status.value_or(0), b.complete, y});
+  }
+  return out;
 }
 Row Terminal::read_row(uint32_t y, GhosttyPointTag tag) const {
   Row row{y, {}};

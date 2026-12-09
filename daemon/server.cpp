@@ -115,7 +115,9 @@ class Server {
             terminals.emplace(sid, std::move(obj));
             c.attached.insert(sid);
             return TerminalCreated{sid, t.attach({})};
-          } else if constexpr (std::is_same_v<T, TerminalList>)
+          } else if constexpr (std::is_same_v<T, TerminalBlocksRead>)
+            return term(m.session_id).blocks(m.max_blocks);
+          else if constexpr (std::is_same_v<T, TerminalList>)
             return TerminalListing{list()};
           else if constexpr (std::is_same_v<T, TerminalAttach>) {
             auto frame = term(m.session_id).attach(m.last_seen_generation);

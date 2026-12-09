@@ -15,7 +15,7 @@ def run_gate(name, desktop, daemon, root):
         tmp = Path(tmp).resolve()
         sock = tmp / "run/s"
         env = dict(os.environ, SIDE2_ROOT=str(root), SIDE2_GATE_DIR=str(tmp))
-        proc = subprocess.Popen([daemon, "--socket", sock, "--state-dir", tmp/"state"], env=env)
+        proc = subprocess.Popen([daemon, "--socket", sock, "--state-dir", tmp/"state"], env=env,cwd=tmp)
         try:
             for _ in range(200):
                 if sock.exists():
@@ -28,7 +28,15 @@ def run_gate(name, desktop, daemon, root):
                 print(result.stdout, result.stderr, flush=True)
                 result.check_returncode()
                 return result
-            if name == "multi_window":
+            if name=="terminal_overlays":
+                (tmp/"note.lua").write_text("one\nβ\né界xy tail\n")
+                fixture="i=0; while [ $i -lt 100 ]; do echo old; i=$((i+1)); done; printf '\\033]133;A\\007first\\033]133;D;0\\007\\n\\033]133;A\\007note.lua:3:5\\033]133;D;2\\007\\n'; touch ready; read ans"
+                subprocess.run([Path(daemon).with_name("side2ctl"),"--socket",sock,"term-new","/bin/sh","-c",fixture],check=True)
+                for _ in range(100):
+                    if (tmp/"ready").exists(): break
+                    time.sleep(.01)
+                assert "byte 14 verified" in run("verify",5).stdout
+            elif name == "multi_window":
                 first = run("open", 3)
                 assert first.stdout.count("presented=3\n") == 2 and first.stderr.count("Vulkan:") == 1
                 run("close", 7)

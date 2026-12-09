@@ -2,6 +2,7 @@
 #include "shared/io.hpp"
 #include <deque>
 #include <ghostty/vt.h>
+#include <memory>
 
 namespace side2 {
 class Terminal {
@@ -17,6 +18,10 @@ class Terminal {
     std::optional<Generation> input_start, output_start;
     std::optional<int32_t> status;
     bool complete{};
+    GhosttyTerminalScreen screen{};
+    std::unique_ptr<GhosttyTrackedGridRefImpl,
+                    decltype(&ghostty_tracked_grid_ref_free)>
+        anchor{nullptr, ghostty_tracked_grid_ref_free};
   };
   std::deque<CommandBlock> commands;
   std::string input;
@@ -37,6 +42,7 @@ public:
   std::optional<TerminalFrame> capture();
   TerminalFrame attach(Generation seen) const;
   std::vector<TerminalSignal> take_signals();
+  TerminalBlocks blocks(uint32_t limit) const;
   ScrollbackRows history(const TerminalScrollbackRead &) const;
   void resize(const TerminalResize &);
   void queue(std::string_view bytes);

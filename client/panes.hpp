@@ -3,6 +3,7 @@
 #include "client/workspace.hpp"
 #include <SDL3/SDL.h>
 namespace side2::ui {
+std::string cell_text(const Cell &);
 struct Panes {
   Workspace &ws;
   Rect editor_box, terminal_box;

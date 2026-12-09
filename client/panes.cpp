@@ -144,6 +144,7 @@ uint32_t physical_key(SDL_Scancode s) {
   }
 }
 } // namespace
+std::string cell_text(const Cell &c) { return utf8(c); }
 void Panes::editor(Scene &scene, Font &f, Rect box) {
   editor_box = box;
   scene.push(box);

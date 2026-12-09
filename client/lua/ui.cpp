@@ -62,8 +62,38 @@ enum Op {
   Animate,
   ShaderDepth,
   Summary,
-  WinConfigure
+  WinConfigure,
+  VisibleLines,
+  Scrollback,
+  Blocks,
+  Jump,
+  RegularFile
 };
+void push_row(lua_State *l, const Row &row, uint32_t y) {
+  lua_newtable(l);
+  lua_pushnumber(l, y);
+  lua_setfield(l, -2, "y");
+  std::string text;
+  lua_newtable(l);
+  unsigned end_col = 0;
+  for (unsigned col = 0; col < row.cells.size(); ++col) {
+    auto &c = row.cells[col];
+    if (c.wide >= 2)
+      continue;
+    auto bytes = c.grapheme.empty() ? " " : cell_text(c);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      lua_pushinteger(l, col);
+      lua_rawseti(l, -2, text.size() + i + 1);
+    }
+    text += bytes;
+    end_col = col + (c.wide == 1 ? 2 : 1);
+  }
+  lua_pushinteger(l, end_col);
+  lua_rawseti(l, -2, text.size() + 1);
+  lua_setfield(l, -2, "columns");
+  push(l, text);
+  lua_setfield(l, -2, "text");
+}
 int binding(lua_State *l) {
   // Unwind native exceptions before lua_error transfers control back to pcall.
   try {
@@ -71,6 +101,98 @@ int binding(lua_State *l) {
     auto &ws = u.panes->ws;
     auto op = Op(lua_tointeger(l, lua_upvalueindex(2)));
     switch (op) {
+    case VisibleLines: {
+      SessionId id{uint64_t(luaL_checkinteger(l, 1))};
+      lua_newtable(l);
+      if (id != ws.screen.session_id)
+        return 1;
+      uint32_t y = 0;
+      for (auto *rows : {&ws.history, &ws.screen.changed})
+        for (auto &row : *rows) {
+          if (y >= ws.screen.rows)
+            break;
+          push_row(l, row, y);
+          lua_rawseti(l, -2, ++y);
+        }
+      return 1;
+    }
+    case Scrollback: {
+      auto id = SessionId{uint64_t(luaL_checkinteger(l, 1))};
+      auto result = std::get<ScrollbackRows>(ws.request(TerminalScrollbackRead{
+          id,
+          uint32_t(
+              std::clamp<lua_Integer>(luaL_checkinteger(l, 2), 0, UINT32_MAX)),
+          uint32_t(std::clamp<lua_Integer>(luaL_checkinteger(l, 3), 0, 512))}));
+      lua_newtable(l);
+      int i = 0;
+      for (auto &row : result.rows) {
+        push_row(l, row, row.y);
+        lua_rawseti(l, -2, ++i);
+      }
+      lua_pushnumber(l, result.total);
+      return 2;
+    }
+    case Blocks: {
+      auto result = std::get<TerminalBlocks>(ws.request(
+          TerminalBlocksRead{{uint64_t(luaL_checkinteger(l, 1))},
+                             uint32_t(std::clamp<lua_Integer>(
+                                 luaL_optinteger(l, 2, 64), 0, 256))}));
+      lua_newtable(l);
+      int i = 0;
+      for (auto &b : result.blocks) {
+        lua_newtable(l);
+        lua_pushnumber(l, b.start_gen.value);
+        lua_setfield(l, -2, "start_gen");
+        lua_pushnumber(l, b.end_gen.value);
+        lua_setfield(l, -2, "end_gen");
+        lua_pushboolean(l, b.complete);
+        lua_setfield(l, -2, "complete");
+        lua_pushboolean(l, b.has_exit_code);
+        lua_setfield(l, -2, "has_exit_code");
+        if (b.has_exit_code) {
+          lua_pushinteger(l, b.exit_code);
+          lua_setfield(l, -2, "exit_code");
+        }
+        lua_pushinteger(l, b.command_row_hint);
+        lua_setfield(l, -2, "command_row_hint");
+        lua_rawseti(l, -2, ++i);
+      }
+      push(l, result.cwd);
+      return 2;
+    }
+    case RegularFile: {
+      auto path = str(l, 1);
+      std::error_code ec;
+      lua_pushboolean(l, path.find('\0') == path.npos &&
+                             std::filesystem::is_regular_file(path, ec));
+      return 1;
+    }
+    case Jump: {
+      auto path = str(l, 1);
+      auto line = std::max<lua_Integer>(1, luaL_checkinteger(l, 2)),
+           col = std::max<lua_Integer>(1, luaL_optinteger(l, 3, 1));
+      ws.open({}, path);
+      auto &b = ws.buffer;
+      size_t pos = 0;
+      while (line-- > 1) {
+        auto n = b.text.find('\n', pos);
+        if (n == b.text.npos) {
+          pos = b.text.size();
+          break;
+        }
+        pos = n + 1;
+      }
+      while (col-- > 1 && pos < b.text.size() && b.text[pos] != '\n') {
+        ++pos;
+        while (pos < b.text.size() && (uint8_t(b.text[pos]) & 192) == 128)
+          ++pos;
+      }
+      ws.edit(pos, pos, {}, pos);
+      u.panes->follow = true;
+      ws.focus = "editor";
+      lua_pushnumber(l, ws.buffer.buffer_id.value);
+      return 1;
+    }
     case WinOpen: {
       WindowOptions o;
       if (lua_istable(l, 1)) {
@@ -365,6 +487,8 @@ int binding(lua_State *l) {
       field("revision", ws.buffer.buffer_rev.value);
       field("cursor", ws.buffer.cursor_byte_offset);
       field("reloads", u.reloads);
+      field("generation", ws.screen.generation.value);
+      field("scroll", ws.scroll);
       field("session", ws.screen.session_id.value);
       field("buffer", ws.buffer.buffer_id.value);
       field("cell", u.font ? u.font->cell : 8);
@@ -406,6 +530,11 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
     throw std::runtime_error("Lua allocation failed");
   luaL_openlibs(L);
   lua_newtable(L);
+  table(L, this, "terminal",
+        {{"visible_lines", VisibleLines},
+         {"scrollback", Scrollback},
+         {"blocks", Blocks}});
+  table(L, this, "editor", {{"jump", Jump}, {"is_file", RegularFile}});
   table(L, this, "window",
         {{"open", WinOpen},
          {"close", WinClose},

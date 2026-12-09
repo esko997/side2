@@ -92,8 +92,13 @@ return {
         local selected = api.info().session
         if selected~=s.term then s.term=selected;persist(s) end
         local body = math.max(1, h-header-footer-pad*2)
+        s.buf=api.info().buffer
         d.editor(s.buf, pad, header+pad, math.max(1,split-pad*2), body)
-        d.terminal(s.term, split+pad, header+pad+timeline_h, math.max(1,w-split-pad*2), math.max(1,body-timeline_h))
+        local terminal={x=split+pad,y=header+pad+timeline_h,w=math.max(1,w-split-pad*2),h=math.max(1,body-timeline_h)}
+        d.terminal(s.term,terminal.x,terminal.y,terminal.w,terminal.h)
+        side2.ui.mount("terminal_links",terminal,SIDE2_UI_DIR.."/overlays/terminal_links.lua")
+        local active_buffer=api.info().buffer
+        if active_buffer~=s.buf then s.buf=active_buffer;persist(s) end
 
         d.rect(0, h-footer, w, footer, 0x232d34ff)
         local status = ("Connected   /   %s   /   rev %d   byte %d   /   UI %d   /   %s%s")
