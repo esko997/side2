@@ -217,6 +217,13 @@ void terminal(Fixture &f, const std::string &self) {
   }
   see(c, "KEYS:0d1b5b4103");
   c.call<Ack>(TerminalResize{id, 40, 6, 8, 16});
+  auto resized = c.push<TerminalFrame>(
+      [&](auto &f) { return f.cols == 40 && f.rows == 6; });
+  check(resized.is_full_snapshot && resized.changed.size() == 6,
+        "resize pushed full snapshot");
+  for (uint32_t y = 0; y < 6; ++y)
+    check(resized.changed[y].y == y && resized.changed[y].cells.size() == 40,
+          "resize populated every row");
   snap = c.call<TerminalFrame>(TerminalAttach{id, {}});
   check(snap.cols == 40 && snap.changed.size() == 6, "resize");
   c.call<Ack>(TerminalClose{id, SIGTERM});
@@ -266,17 +273,31 @@ void buffers(Fixture &f) {
   {
     std::ofstream tail(f.root + "/state/buffers.journal",
                        std::ios::binary | std::ios::app);
-    tail.write("\0\0", 2);
+    tail.write("\0\0\0\0\0\0", 6);
+  }
+  f.start();
+  {
+    Client c(f.socket);
+    check(c.welcome.daemon_id != original, "new incarnation");
+    auto b = c.call<BufferSnapshot>(BufferGet{id});
+    check(b.text == "α!" && b.dirty && b.cursor_byte_offset == 2 &&
+              b.buffer_rev == rev,
+          "crash recovery after zero-extended torn tail");
+    check(c.welcome.layout.blob == "two panes" && c.welcome.buffers.size() == 1,
+          "workspace recovery");
+  }
+  f.stop(SIGKILL);
+  {
+    std::ofstream tail(f.root + "/state/buffers.journal",
+                       std::ios::binary | std::ios::app);
+    tail.write("\x00\x00\x00\x01", 4);
   }
   f.start();
   Client c(f.socket);
-  check(c.welcome.daemon_id != original, "new incarnation");
   auto b = c.call<BufferSnapshot>(BufferGet{id});
   check(b.text == "α!" && b.dirty && b.cursor_byte_offset == 2 &&
             b.buffer_rev == rev,
-        "crash recovery");
-  check(c.welcome.layout.blob == "two panes" && c.welcome.buffers.size() == 1,
-        "workspace recovery");
+        "crash recovery after 4-byte torn header");
   c.call<Ack>(BufferClose{id});
   check(c.call<BufferListing>(BufferList{}).buffers.empty(), "close buffer");
 }

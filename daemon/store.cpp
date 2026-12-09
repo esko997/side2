@@ -126,7 +126,27 @@ void Store::recover(int journal_fd) {
     uint8_t prefix[4];
     if (!in.read((char *)prefix, 4))
       break;
-    Bytes body(payload_size(prefix));
+    uint32_t size = 0;
+    try {
+      size = payload_size(prefix);
+    } catch (const Problem &) {
+      bool all_zero = (prefix[0] | prefix[1] | prefix[2] | prefix[3]) == 0;
+      int ch = in.peek();
+      if (ch == EOF)
+        break;
+      if (all_zero) {
+        while ((ch = in.get()) != EOF) {
+          if (ch != 0) {
+            all_zero = false;
+            break;
+          }
+        }
+        if (all_zero)
+          break;
+      }
+      throw;
+    }
+    Bytes body(size);
     if (!in.read((char *)body.data(), body.size()))
       break;
     auto msg = decode(body).message;

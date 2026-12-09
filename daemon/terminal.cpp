@@ -277,13 +277,22 @@ std::optional<TerminalFrame> Terminal::capture() {
   screen.is_full_snapshot = true;
   screen.changed = std::move(prior);
   screen.changed.resize(summary.rows);
-  ok(ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                              &iter));
-  uint16_t y;
-  while (ghostty_render_state_row_iterator_next_dirty(iter, &y)) {
-    auto row = read_row(y, GHOSTTY_POINT_TAG_VIEWPORT);
-    screen.changed.at(y) = row;
-    delta.changed.push_back(std::move(row));
+  if (full) {
+    delta.changed.reserve(summary.rows);
+    for (uint16_t y = 0; y < summary.rows; ++y) {
+      auto row = read_row(y, GHOSTTY_POINT_TAG_VIEWPORT);
+      screen.changed.at(y) = row;
+      delta.changed.push_back(std::move(row));
+    }
+  } else {
+    ok(ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                                &iter));
+    uint16_t y;
+    while (ghostty_render_state_row_iterator_next_dirty(iter, &y)) {
+      auto row = read_row(y, GHOSTTY_POINT_TAG_VIEWPORT);
+      screen.changed.at(y) = row;
+      delta.changed.push_back(std::move(row));
+    }
   }
   ok(ghostty_render_state_clean(render));
   ring.push_back(delta);
