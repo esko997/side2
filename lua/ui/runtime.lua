@@ -125,7 +125,7 @@ function ui.hit(id, x, y, w, h)
     }
 end
 
-function ui.mount(name, r, path)
+function ui.mount(name, r, path, ...)
     path = path or SIDE2_UI_DIR .. "/panes/" .. name .. ".lua"
     local p = current.panes[name]
     if not p then
@@ -148,7 +148,7 @@ function ui.mount(name, r, path)
     local parent = scope
     scope = name
     local before = d.shader_scope()
-    invoke(p, "draw", d, r)
+    invoke(p, "draw", d, r, ...)
     while d.shader_scope() > before do d.pop_shader() end
     scope = parent
     d.restore_clip(depth)

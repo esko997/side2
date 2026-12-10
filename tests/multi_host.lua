@@ -18,6 +18,17 @@ end
 
 app.init = function(s)
     orig_init(s)
+    local hosts = side2.ui.load("hosts.lua")
+    local spec = {id = 'test"host', ssh = "host", auto_connect = false}
+    hosts.edit(spec.id, spec)
+    local saved = assert(loadstring(side2.system.config_read("hosts.lua")))()
+    assert(saved[1].id == spec.id and saved[1].auto_connect == false)
+    side2.hosts.remove(spec.id)
+    app.on_reload(s)
+    assert(host_entry(spec.id), "reload restores configured host")
+    hosts.edit(spec.id)
+    assert(#assert(loadstring(side2.system.config_read("hosts.lua")))() == 0)
+    side2.hosts.add({id="bad", cmd={"sh","-c","printf 'ssh: fake failure' >&2; exit 42"}})
     s._stage = "connecting"
     s._ticks = 0
     side2.hosts.add({
@@ -34,7 +45,9 @@ app.draw = function(s, w, h, id)
     local rh = host_entry("remote")
     assert(rh, "remote host registered")
     if s._stage == "connecting" then
-        if rh.status == "connected" then
+        if rh.status == "connected" and host_entry("bad").error ~= "" then
+            assert(host_entry("bad").error == "ssh: fake failure")
+            side2.hosts.remove("bad")
             assert(side2.hosts.select("remote"), "selected remote host")
             local st = side2.spaces.state()
             local found = false

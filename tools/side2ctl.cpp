@@ -12,6 +12,7 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <poll.h>
+#include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -162,11 +163,36 @@ int install_mcp_config(const std::string &harness, bool dry_run,
       std::ifstream in(config_path);
       raw.assign((std::istreambuf_iterator<char>(in)), {});
     }
-    if (raw.find("[mcp_servers.side2]") == std::string::npos) {
-      if (!raw.empty() && raw.back() != '\n')
-        raw.push_back('\n');
-      raw += "\n[mcp_servers.side2]\ncommand = \"" + bin +
-             "\"\nargs = [\"mcp\"]\n";
+    const std::string header = "[mcp_servers.side2]";
+    const std::string transport = "command = " + nlohmann::json(bin).dump() +
+                                  "\nargs = [\"mcp\"]\n";
+    const std::string runtime = "env_vars = [\"XDG_RUNTIME_DIR\"]\n";
+    std::istringstream lines(raw);
+    std::string line;
+    bool found = false;
+    size_t offset = 0;
+    while (std::getline(lines, line)) {
+      offset += line.size() + 1;
+      // Ignore indentation and trailing TOML comments on a table header.
+      const auto comment = line.find('#');
+      if (comment != line.npos)
+        line.erase(comment);
+      const auto first = line.find_first_not_of(" \t\r");
+      const auto last = line.find_last_not_of(" \t\r");
+      if (first != line.npos && line.compare(first, last - first + 1, header) == 0) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      if (!raw.empty() && raw.back() != '\n') raw.push_back('\n');
+      raw += "\n" + header + "\n" + transport + runtime;
+    } else if (raw.compare(std::min(offset, raw.size()), transport.size(), transport) == 0) {
+      // Upgrade an existing generated stanza while preserving custom env lists.
+      auto next = raw.find("\n[", offset);
+      auto section = raw.substr(offset, next - offset);
+      if (section.find("env_vars") == std::string::npos)
+        raw.insert(offset + transport.size(), runtime);
     }
     if (dry_run) {
       std::cout << "# dry-run target: " << config_path << "\n" << raw;
@@ -182,6 +208,8 @@ int install_mcp_config(const std::string &harness, bool dry_run,
       if (!out)
         throw std::runtime_error("failed writing " + tmp);
     }
+    if (std::filesystem::exists(p))
+      std::filesystem::permissions(tmp, std::filesystem::status(p).permissions());
     std::filesystem::rename(tmp, config_path);
     std::cout << "installed SIDE2 MCP server for codex -> " << config_path
               << "\n";
@@ -283,11 +311,22 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
     auto &arr = root["hooks"][event_name];
     if (!arr.is_array())
       arr = nlohmann::json::array();
-    // Idempotency: check if a side2ctl report-agent hook for this event already exists
-    for (const auto &entry : arr) {
-      if (entry.dump().find("side2ctl") != std::string::npos &&
-          entry.dump().find("report-agent") != std::string::npos)
+    for (auto &entry : arr) {
+      if (harness == "claude" && entry.is_object() && entry.contains("hooks") &&
+          entry["hooks"].is_array()) {
+        for (auto &hook : entry["hooks"]) {
+          if (!hook.is_object()) continue;
+          auto command = hook.value("command", std::string{});
+          if (command == cmd_str) return;
+          if (std::string_view(event_name) == "Notification" &&
+              command == make_cmd("blocked")) {
+            hook["command"] = cmd_str;
+            return;
+          }
+        }
+      } else if (entry.is_object() && entry.value("command", std::string{}) == cmd_str) {
         return;
+      }
     }
     if (harness == "claude") {
       arr.push_back(nlohmann::json{
@@ -304,7 +343,7 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
   if (harness == "claude") {
     ensure_hook("UserPromptSubmit", make_cmd("working"));
     ensure_hook("PreToolUse", make_cmd("working"));
-    ensure_hook("Notification", make_cmd("blocked"));
+    ensure_hook("Notification", make_cmd("claude-notification"));
     ensure_hook("Stop", make_cmd("idle"));
   } else {
     ensure_hook("on_turn_start", make_cmd("working"));
@@ -685,7 +724,17 @@ int main(int argc, char **argv) {
       while (i < argc) {
         std::string a = argv[i++];
         if (a == "--state" && i < argc) {
-          auto st = parse_agent_state(argv[i++]);
+          std::string state = argv[i++];
+          if (state == "claude-notification") {
+            auto payload = nlohmann::json::parse(std::cin, nullptr, false);
+            if (!payload.is_object()) return 0;
+            auto type = payload.find("notification_type");
+            if (type == payload.end()) return 0;
+            if (*type == "idle_prompt") state = "idle";
+            else if (*type == "permission_prompt" || *type == "elicitation_dialog") state = "blocked";
+            else return 0;
+          }
+          auto st = parse_agent_state(state);
           if (!st)
             throw std::runtime_error("invalid --state value");
           req.state = *st;

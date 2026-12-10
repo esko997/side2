@@ -747,8 +747,10 @@ int binding(lua_State *l) {
       auto push_host_entry = [&](int idx, const std::string &id,
                                  const std::string &label,
                                  const char *status_str, bool active,
-                                 Workspace *wptr) {
+                                 Workspace *wptr, const std::string &error) {
         lua_newtable(l);
+        push(l, error);
+        lua_setfield(l, -2, "error");
         push(l, id);
         lua_setfield(l, -2, "id");
         push(l, label);
@@ -789,7 +791,7 @@ int binding(lua_State *l) {
         lua_rawseti(l, -2, idx);
       };
       if (!u.hosts) {
-        push_host_entry(1, "local", "Local", "connected", true, &ws);
+        push_host_entry(1, "local", "Local", "connected", true, &ws, "");
         return 1;
       }
       int idx = 0;
@@ -799,7 +801,7 @@ int binding(lua_State *l) {
                          : h.status == HostStatus::Reconnecting ? "reconnecting"
                                                                 : "disconnected";
         push_host_entry(++idx, h.id, h.label, st, h.active,
-                        u.hosts->workspace_for(h.id));
+                        u.hosts->workspace_for(h.id), h.error);
       }
       return 1;
     }
@@ -1113,6 +1115,8 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "alive");
         lua_pushinteger(l, t.exit_status);
         lua_setfield(l, -2, "exit_status");
+        lua_pushnumber(l, t.generation.value);
+        lua_setfield(l, -2, "generation");
         lua_pushboolean(l, ws.unread.contains(t.session_id));
         lua_setfield(l, -2, "unread");
         lua_pushboolean(l, ws.attention.contains(t.session_id));
@@ -1682,6 +1686,8 @@ int binding(lua_State *l) {
         lua_pushnumber(l, value);
         lua_setfield(l, -2, name);
       };
+      push(l, u.hosts ? u.hosts->active_id() : "local");
+      lua_setfield(l, -2, "host");
       field("annotations", ws.annotations.items.size());
       field("diagnostics", ws.diagnostics.items.size());
       field("revision", ws.buffer.buffer_rev.value);

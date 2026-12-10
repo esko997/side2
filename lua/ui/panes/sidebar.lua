@@ -70,7 +70,7 @@ return {
                 if m.mode == "add_host" then
                     local ssh = (m.cwd_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
                     if side2.hosts and ssh ~= "" then
-                        side2.hosts.add({id = name, label = name, ssh = ssh, auto_connect = true})
+                        ui.load("hosts.lua").edit(name, {id = name, label = name, ssh = ssh, auto_connect = true})
                     end
                 elseif m.mode == "new" then
                     local cwd = (m.cwd_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -144,6 +144,7 @@ return {
         s.list_rect = list_r
 
         -- Combined multi-host Spaces & live status across ALL connected hosts!
+        s.host_error = nil
         local host_list = (side2.hosts and side2.hosts.all_spaces and side2.hosts.all_spaces()) or {
             {id = "local", label = "Local", status = "connected", active = true, workspace = ws_state, statuses = {}},
         }
@@ -175,6 +176,9 @@ return {
                 local hlabel = host.label or host.id
                 if host.status ~= "connected" then hlabel = hlabel .. " (" .. tostring(host.status) .. ")" end
                 d.text(list_r.x + 26, y + 5, T.truncate(hlabel, list_r.w - 38), host.active and th.ink or th.muted)
+                if hhit.hovered and host.error and host.error ~= "" then
+                    s.host_error = host.error
+                end
                 if hhit.clicked and side2.hosts then
                     if host.status ~= "connected" and side2.hosts.reconnect then
                         side2.hosts.reconnect(host.id)
@@ -186,7 +190,7 @@ return {
                     T.open_menu(mx, my, {
                         {label = "Reconnect " .. (host.label or host.id), action = function() side2.hosts.reconnect(host.id) end},
                         {sep = true},
-                        {label = "Remove Host", danger = true, action = function() side2.hosts.remove(host.id) end},
+                        {label = "Remove Host", danger = true, action = function() ui.load("hosts.lua").edit(host.id) end},
                     })
                 end
                 y = y + host_h + 2
@@ -355,7 +359,7 @@ return {
             if m.mode == "add_host" then
                 local ssh = (m.cwd_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
                 if side2.hosts and ssh ~= "" then
-                    side2.hosts.add({id = name, label = name, ssh = ssh, auto_connect = true})
+                    ui.load("hosts.lua").edit(name, {id = name, label = name, ssh = ssh, auto_connect = true})
                 end
             elseif m.mode == "new" then
                 local cwd = (m.cwd_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")

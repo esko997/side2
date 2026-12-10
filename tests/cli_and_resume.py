@@ -1,4 +1,5 @@
 """Verify side2ctl CLI parity, stdio connect bridge, and SIGKILL harness resume persistence."""
+import json
 import os
 from pathlib import Path
 import signal
@@ -77,6 +78,39 @@ def main(daemon_path):
                     break
                 time.sleep(0.02)
             assert found_ready, "side2ctl read did not see CLI_READY"
+
+            codex_config = tmp / "config.toml"
+            run_ctl(ctl, sock, "mcp-install", "codex", "--config-path", codex_config)
+            forwarded = 'env_vars = ["XDG_RUNTIME_DIR"]\n'
+            generated = codex_config.read_text()
+            assert generated.count(forwarded) == 1
+            legacy = generated.replace(forwarded, "").replace("[mcp_servers.side2]", "[mcp_servers.side2] # local")
+            other = '\n[mcp_servers.other]\nenv_vars = ["OTHER"]\n'
+            codex_config.write_text(legacy + other)
+            for _ in range(2):
+                run_ctl(ctl, sock, "mcp-install", "codex", "--config-path", codex_config)
+                assert codex_config.read_text() == legacy + forwarded + other
+
+            config = tmp / "settings.json"
+            run_ctl(ctl, sock, "hook-install", "claude", "--config-path", config)
+            settings = json.loads(config.read_text())
+            hooks = settings["hooks"]["Notification"][0]["hooks"]
+            command = hooks[0]["command"]
+            hooks[0]["command"] = command.replace("--state claude-notification", "--state blocked")
+            hooks.append({"type": "command", "command": "echo user"})
+            config.write_text(json.dumps(settings))
+            run_ctl(ctl, sock, "hook-install", "claude", "--config-path", config)
+            installed = json.loads(config.read_text())["hooks"]["Notification"][0]["hooks"]
+            assert [h["command"] for h in installed] == [command, "echo user"]
+            hook_env = dict(env, SIDE2_SOCKET=str(sock), SIDE2_SESSION_ID=str(sid),
+                            PATH=str(ctl.parent) + os.pathsep + env["PATH"])
+            notifications = [("permission_prompt", "blocked"), ("idle_prompt", "idle"),
+                             ("auth_success", "idle"), ("elicitation_dialog", "blocked"),
+                             ("other", "blocked")]
+            for kind, expected_state in notifications:
+                subprocess.run(["sh", "-c", command], input=json.dumps({"notification_type": kind}),
+                               text=True, env=hook_env, check=True, timeout=3)
+                assert run_ctl(ctl, sock, "wait", sid, "--timeout", 0).split()[0] == expected_state
 
             run_ctl(ctl, sock, "send", sid, "hello_side2\n")
             found_got = False

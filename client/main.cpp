@@ -173,6 +173,8 @@ struct AutoReloader {
     add_dir(ui_dir.parent_path().parent_path() / "shaders" / "effects");
     if (const char *home = getenv("HOME")) {
       fs::path cfg = fs::path(home) / ".config" / "side2";
+      if (const char *xdg = getenv("XDG_CONFIG_HOME"); xdg && *xdg)
+        add_dir(fs::path(xdg) / "side2");
       add_dir(cfg);
       add_dir(cfg / "panes");
     }

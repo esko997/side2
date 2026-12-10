@@ -9,7 +9,7 @@
 
 namespace side2::ui {
 namespace {
-std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec) {
+std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec, Fd &errors) {
   std::vector<std::string> argv;
   if (!spec.cmd.empty()) {
     argv = spec.cmd;
@@ -26,10 +26,15 @@ std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec) {
         "ServerAliveInterval=10",
         "-o",
         "ServerAliveCountMax=3",
+        "--",
         spec.ssh,
         "sh -lc 'if command -v side2d >/dev/null 2>&1; then exec side2d "
         "connect; else exec side2ctl connect; fi'"};
   }
+  int pipe_fds[2];
+  sys_check(pipe2(pipe_fds, O_NONBLOCK | O_CLOEXEC) == 0, "ssh stderr pipe");
+  errors = Fd(pipe_fds[0]);
+  Fd error_writer(pipe_fds[1]);
   int sv[2]{-1, -1};
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
     throw std::runtime_error("socketpair failed");
@@ -44,21 +49,32 @@ std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec) {
     dup2(sv[1], STDIN_FILENO);
     dup2(sv[1], STDOUT_FILENO);
     close(sv[1]);
-    int devnull = open("/dev/null", O_WRONLY);
-    if (devnull >= 0) {
-      dup2(devnull, STDERR_FILENO);
-      close(devnull);
-    }
+    dup2(error_writer.fd, STDERR_FILENO);
     std::vector<char *> cargv;
     cargv.reserve(argv.size() + 1);
     for (auto &a : argv)
       cargv.push_back(a.data());
     cargv.push_back(nullptr);
     execvp(cargv[0], cargv.data());
+    perror(cargv[0]);
     _exit(127);
   }
   close(sv[1]);
   return {Fd(sv[0]), pid};
+}
+// Nonblocking on both ends so a verbose ssh process can never stall a handshake.
+std::string read_errors(const Fd &fd) {
+  char buf[4096];
+  ssize_t n;
+  do {
+    n = read(fd.fd, buf, sizeof buf);
+  } while (n < 0 && errno == EINTR);
+  if (n <= 0)
+    return {};
+  std::string text(buf, size_t(n));
+  text.erase(text.find_last_not_of(" \r\n\t") + 1);
+  std::replace(text.begin(), text.end(), '\n', ' ');
+  return text;
 }
 } // namespace
 
@@ -112,10 +128,11 @@ void HostManager::start_connect(Remote &r) {
     std::unique_ptr<Workspace> created;
     std::string err;
     try {
-      auto [fd, pid] = spawn_bridge(spec);
+      auto [fd, pid] = spawn_bridge(spec, r.stderr_fd);
       created = std::make_unique<Workspace>(std::move(fd), wake, pid);
     } catch (const std::exception &e) {
-      err = e.what();
+      err = read_errors(r.stderr_fd);
+      if (err.empty()) err = e.what();
     }
     {
       std::lock_guard lock(r.pending_mu);
@@ -134,6 +151,11 @@ void HostManager::add(HostSpec spec) {
   if (spec.label.empty())
     spec.label = spec.id;
   if (auto *existing = find(spec.id)) {
+    if (existing->spec.ssh != spec.ssh || existing->spec.cmd != spec.cmd) {
+      remove(spec.id);
+      add(std::move(spec));
+      return;
+    }
     existing->spec = std::move(spec);
     if (existing->spec.auto_connect && existing->status == HostStatus::Disconnected)
       start_connect(*existing);
@@ -265,6 +287,7 @@ int HostManager::tick() {
     // 2. Drain connected remote workspaces without ever crashing local UI
     if (r.status == HostStatus::Connected && r.ws) {
       try {
+        read_errors(r.stderr_fd);
         r.ws->drain();
       } catch (const std::exception &e) {
         r.error = e.what();

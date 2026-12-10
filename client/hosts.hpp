@@ -29,6 +29,7 @@ struct HostInfo {
 class HostManager {
   struct Remote {
     HostSpec spec;
+    Fd stderr_fd;
     HostStatus status{HostStatus::Disconnected};
     std::string error;
     std::unique_ptr<Workspace> ws;

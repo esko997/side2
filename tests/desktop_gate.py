@@ -64,6 +64,13 @@ def run_gate(name, desktop, daemon, root):
                 for _ in range(100):
                     if (tmp/"ready").exists(): break
                     time.sleep(.01)
+                for i in (2, 3):
+                    (tmp / f"pane{i}.lua").touch()
+                    subprocess.run([Path(daemon).with_name("side2ctl"), "--socket", sock, "term-new",
+                                    "/bin/sh", "-c", f"echo pane{i}.lua:1; touch ready{i}; read answer"], check=True)
+                    for _ in range(100):
+                        if (tmp / f"ready{i}").exists(): break
+                        time.sleep(.01)
                 assert "byte 14 verified" in run("verify",5).stdout
             elif name == "multi_window":
                 first = run("open", 3)
@@ -111,7 +118,9 @@ def run_gate(name, desktop, daemon, root):
                         res = subprocess.run(
                             [desktop, "--socket", sock, "--ui", root / "tests/multi_host.lua", "--smoke-frames", "240"],
                             timeout=20, capture_output=True, text=True,
-                            env=dict(env, SIDE2_REMOTE_SOCK=str(remote_sock), SIDE2_CTL=str(ctl)),
+                            env={**{k: v for k, v in env.items() if k != "SIDE2_NO_USER_CONFIG"},
+                                 "HOME": str(tmp), "XDG_CONFIG_HOME": str(tmp / "config"),
+                                 "SIDE2_REMOTE_SOCK": str(remote_sock), "SIDE2_CTL": str(ctl)},
                             cwd=root,
                         )
                         print(res.stdout, res.stderr, flush=True)

@@ -503,7 +503,7 @@ local function draw_recoverable_card(s, tab, leaf_idx, node, r)
     end
 end
 
-local function draw_split_tree(s, tab, node_idx, r, alive_set, mounted_editors)
+local function draw_split_tree(s, tab, node_idx, r, summaries, mounted_editors)
     local th = T.theme
     local node = tab.nodes and tab.nodes[node_idx]
     if not node then return end
@@ -523,8 +523,8 @@ local function draw_split_tree(s, tab, node_idx, r, alive_set, mounted_editors)
             div_r = {x = r.x, y = r.y + h1, w = r.w, h = 4}
             r2 = {x = r.x, y = r.y + h1 + 4, w = r.w, h = math.max(24, r.h - h1 - 4)}
         end
-        draw_split_tree(s, tab, node.first, r1, alive_set, mounted_editors)
-        draw_split_tree(s, tab, node.second, r2, alive_set, mounted_editors)
+        draw_split_tree(s, tab, node.first, r1, summaries, mounted_editors)
+        draw_split_tree(s, tab, node.second, r2, summaries, mounted_editors)
 
         -- Draggable splitter divider
         local hit_r = node.vertical
@@ -565,7 +565,7 @@ local function draw_split_tree(s, tab, node_idx, r, alive_set, mounted_editors)
         mounted_editors[#mounted_editors + 1] = inner
     else
         local sid = node.session_id or 0
-        local alive = sid > 0 and alive_set[sid]
+        local alive = summaries[sid] and summaries[sid].alive
         local recoverable = (not alive) and node.keep and (node.keep.external_session_id ~= "" or node.keep.enabled)
         if recoverable then
             draw_recoverable_card(s, tab, node_idx, node, r)
@@ -577,7 +577,7 @@ local function draw_split_tree(s, tab, node_idx, r, alive_set, mounted_editors)
             end
             local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
             d.terminal(sid, inner.x, inner.y, inner.w, inner.h)
-            ui.mount("terminal_links_" .. node_idx, inner, SIDE2_UI_DIR .. "/overlays/terminal_links.lua")
+            ui.mount("terminal_links_" .. node_idx, inner, SIDE2_UI_DIR .. "/overlays/terminal_links.lua", sid, summaries[sid], info)
         end
     end
 end
@@ -621,25 +621,7 @@ return {
         if side2.commands and side2.commands.load_user_keybinds then
             side2.commands.load_user_keybinds()
         end
-        if side2.hosts and not os.getenv("SIDE2_NO_USER_CONFIG") then
-            local home = os.getenv("HOME")
-            if home and home ~= "" then
-                local hp = home .. "/.config/side2/hosts.lua"
-                local f = io.open(hp, "r")
-                if f then
-                    f:close()
-                    local chunk = loadfile(hp)
-                    if chunk then
-                        local ok, list = pcall(chunk)
-                        if ok and type(list) == "table" then
-                            for _, h in ipairs(list) do
-                                if type(h) == "table" and h.id then side2.hosts.add(h) end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+        ui.load("hosts.lua").reload(s)
     end,
 
     on_new_window = function(s)
@@ -649,6 +631,7 @@ return {
     on_windows = persist_windows,
     on_crt = function(s) s.crt = not s.crt end,
     on_reload = function(s)
+        ui.load("hosts.lua").reload(s)
         T = ui.load("toolkit.lua")
         templates = ui.load("templates.lua")
         nav = ui.load("navigation.lua")
@@ -810,9 +793,9 @@ return {
             end
         end
         nav.track(s)
-        local alive_set = {}
+        local summaries = {}
         for _, sum in ipairs(api.summaries() or {}) do
-            if sum.alive then alive_set[sum.id] = true end
+            summaries[sum.id] = sum
         end
 
         local mounted_editors = {}
@@ -822,7 +805,7 @@ return {
                 and not active_tab.nodes[active_tab.active_leaf].is_split then
                 root_idx = active_tab.active_leaf
             end
-            draw_split_tree(s, active_tab, root_idx, content_r, alive_set, mounted_editors)
+            draw_split_tree(s, active_tab, root_idx, content_r, summaries, mounted_editors)
         else
             -- Empty Space state
             local bw, bh = 160, lh + 16
@@ -860,7 +843,8 @@ return {
         local host_label = (side2.hosts and side2.hosts.active_label and side2.hosts.active_label()) or "Local"
         local sp_label = active_sp and active_sp.name or "Workspace"
         local path = info.path ~= "" and T.short_path(info.path) or "Scratch"
-        local notice = side2._user_config_error or info.notice
+        local sidebar = s.sidebar_open and ui.state("sidebar")
+        local notice = (sidebar and sidebar.host_error) or side2._user_config_error or info.notice
         local status = ("%s · %s   /   %s   /   %s%s   /   UI %d")
             :format(host_label, sp_label, info.focus, info.dirty and "● " or "", path, info.reloads)
         d.text(16 + (keymap.width or 70), fy + math.floor((footer_h - lh) / 2),
