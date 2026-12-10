@@ -13,3 +13,5 @@ spikes/phase0-hooks/sandbox/
 *.swp
 .DS_Store
 compile_commands.json
+__pycache__/
+*.pyc
