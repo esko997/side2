@@ -6,15 +6,29 @@ set -euo pipefail
 # Debian 13, Ubuntu 25+, and SteamOS without host SDL3/LuaJIT/shaderc packages.
 #
 # Usage:
-#   tools/build-appimage.sh [--container]   # default: runs podman container
+#   tools/build-appimage.sh                 # builds/reuses cached Containerfile image + incremental build dir
+#   tools/build-appimage.sh --clean         # wipes build-appimage/ before building
+#   tools/build-appimage.sh --rebuild-image # forces podman rebuild of the cached Fedora 41 builder image
 #   tools/build-appimage.sh --in-container  # internal entry point inside container
 
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
-IMAGE="${SIDE2_APPIMAGE_IMAGE:-registry.fedoraproject.org/fedora:41}"
+IMAGE="${SIDE2_APPIMAGE_IMAGE:-localhost/side2-appimage-builder:fc41}"
 RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
 RUNTIME_SHA256="617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"
 
-if [[ "${1:-}" != "--in-container" ]]; then
+CLEAN_BUILD=0
+REBUILD_IMAGE=0
+IN_CONTAINER=0
+for arg in "$@"; do
+  case "$arg" in
+    --in-container) IN_CONTAINER=1 ;;
+    --clean) CLEAN_BUILD=1 ;;
+    --rebuild-image) REBUILD_IMAGE=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if [[ "$IN_CONTAINER" -eq 0 ]]; then
   mkdir -p "$ROOT/.tools/downloads" "$ROOT/dist"
   if [[ ! -f "$ROOT/.tools/downloads/runtime-x86_64" ]]; then
     curl -qfLsS --retry 2 "$RUNTIME_URL" -o "$ROOT/.tools/downloads/runtime-x86_64.part"
@@ -23,21 +37,27 @@ if [[ "${1:-}" != "--in-container" ]]; then
   echo "$RUNTIME_SHA256  $ROOT/.tools/downloads/runtime-x86_64" | sha256sum --check --status \
     || { echo "runtime-x86_64 checksum mismatch (upstream continuous runtime may have updated)" >&2; exit 1; }
 
+  if [[ "$REBUILD_IMAGE" -eq 1 ]] || ! podman image exists "$IMAGE"; then
+    echo "=== Building cached AppImage builder image ($IMAGE) ==="
+    podman build -t "$IMAGE" -f "$ROOT/packaging/appimage/Containerfile" "$ROOT/packaging/appimage"
+  fi
+
+  INNER_ARGS=(--in-container)
+  [[ "$CLEAN_BUILD" -eq 1 ]] && INNER_ARGS+=(--clean)
+
   exec podman run --rm \
     --memory=8g --memory-swap=8g --cpus=4 \
     -v "$ROOT:/work:Z" \
     -w /work \
     -e "SIDE2_GIT_SHA=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)" \
     "$IMAGE" \
-    /bin/bash /work/tools/build-appimage.sh --in-container
+    /bin/bash /work/tools/build-appimage.sh "${INNER_ARGS[@]}"
 fi
 
-echo "=== Installing Fedora 41 build dependencies ==="
-dnf -y -q install \
-  clang lld gcc gcc-c++ pkgconf-pkg-config binutils \
-  SDL3-devel freetype-devel harfbuzz-devel fontconfig-devel luajit-devel \
-  libshaderc-devel glslc \
-  squashfs-tools curl unzip xz python3 git file
+if ! command -v clang >/dev/null 2>&1; then
+  echo "ERROR: builder image is missing clang; rerun with --rebuild-image" >&2
+  exit 1
+fi
 
 TOOLS="$ROOT/.tools"
 mkdir -p "$TOOLS"/{downloads,bin,tmp,zig-cache,cache}
@@ -68,6 +88,9 @@ fi
 
 BUILD="$ROOT/build-appimage"
 APPDIR="$BUILD/AppDir"
+if [[ "$CLEAN_BUILD" -eq 1 ]]; then
+  rm -rf "$BUILD"
+fi
 rm -rf "$APPDIR"
 
 export ZIG_GLOBAL_CACHE_DIR="$TOOLS/zig-cache"

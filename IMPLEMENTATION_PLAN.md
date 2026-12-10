@@ -124,4 +124,9 @@ Bring the ToS-safe agent inbox and mobile terminal workflow online:
 
 ## 8. Immediate Next Action
 
-Phases 0, 1, 2, and 3 are complete and merged on `main` (`https://github.com/esko997/side2`, 24/24 CTest green on Wayland & X11). Simon is reviewing and building hands-on features next (plus evaluating portable/static binary distribution for the Bazzite laptop) before moving to **Phase 4** (`side2-hook` + phone WebSocket API + Kotlin/Compose `side2-android`).
+Phases 0, 1, 2, and 3 are complete and merged on `main` (`https://github.com/esko997/side2`, 24/24 CTest green on Wayland & X11), and a portable Fedora 41 AppImage (`tools/build-appimage.sh` + cached `packaging/appimage/Containerfile`) is live-verified across Wayland and X11.
+
+Next active track before Phase 4 (Android companion): **`DOGFOOD_PLAN.md`** — turning SIDE2 into a daily-driver `herdr`-inspired multi-host IDE:
+- **Stage 1:** Multi-instance native views, first-class durable Spaces/Tabs/Split-Trees/Labels in `side2d`, Lua command/keymap registry, full pointer/drag/cursor/clipboard/timer primitives, auto-reload on save, and clipboard/selection/font-zoom table stakes.
+- **Stage 2:** Collapsible Spaces sidebar + top Tab bar + draggable splitters + Lua widget toolkit + new-tab templates (`shell`/`claude`/`codex`/`agy`/`editor`) + Command Palette (`Ctrl+Shift+P`) + Space File Tree + Mission-Control overview grid.
+- **Stage 3:** Multi-host SSH stdio bridge (`side2ctl connect`) with sleep/wake auto-reconnect, `side2ctl` CLI parity, and ToS-clean harness session-ID registration & crash auto-resume (`claude`/`codex`/`agy`).
