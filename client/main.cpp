@@ -362,6 +362,10 @@ int run(const Options &o) {
       windows.invalidate();
       return;
     }
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+      win.space_chord = {};
+      return;
+    }
     if (e.type == SDL_EVENT_WINDOW_RESIZED)
       layout_changed = true;
     if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
@@ -399,6 +403,10 @@ int run(const Options &o) {
         auto mods = SDL_GetModState();
         ui.event("up", x, y, 0, "", mods, e.button.button, e.button.clicks);
         panes.pointer_up();
+        // Immediate-mode Lua widgets mutate state during draw() when handling
+        // `clicked`/`rclicked`; schedule one follow-up frame so the post-click
+        // state renders immediately without waiting for mouse motion or output.
+        win.post_click_redraw = true;
         break;
       }
       case SDL_EVENT_MOUSE_BUTTON_DOWN: {
@@ -429,9 +437,70 @@ int run(const Options &o) {
       }
       case SDL_EVENT_KEY_DOWN: {
         auto k = e.key;
+        auto is_mod_scancode = [](SDL_Scancode sc) {
+          return sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL ||
+                 sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ||
+                 sc == SDL_SCANCODE_LALT || sc == SDL_SCANCODE_RALT ||
+                 sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI ||
+                 sc == SDL_SCANCODE_CAPSLOCK;
+        };
+        constexpr uint64_t kSpaceHoldThresholdNs = 150ull * 1000000ull;
+        auto &sc = win.space_chord;
+        sc.swallow_nested_text = false;
+        auto replay_nested = [&]() {
+          panes.text(" ");
+          if (sc.state == DesktopWindow::SpaceChord::State::Nested) {
+            auto nk = sc.nested_key;
+            auto nt = std::move(sc.nested_text);
+            sc = {};
+            if (!ui.event("key", 0, 0, 0, SDL_GetScancodeName(nk.scancode),
+                          nk.mod))
+              panes.key(nk);
+            if (!nt.empty() && !ui.event("text", 0, 0, 0, nt.c_str()))
+              panes.text(nt);
+          } else {
+            sc = {};
+          }
+        };
         bool ctrl = (k.mod & SDL_KMOD_CTRL) != 0;
         bool shift = (k.mod & SDL_KMOD_SHIFT) != 0;
         bool alt = (k.mod & SDL_KMOD_ALT) != 0;
+        bool gui = (k.mod & SDL_KMOD_GUI) != 0;
+        if (k.scancode == SDL_SCANCODE_SPACE && !ctrl && !alt && !gui && !shift) {
+          if (sc.state == DesktopWindow::SpaceChord::State::Idle) {
+            if (!k.repeat &&
+                ui.event("space_hold_allowed", 0, 0, 0, "Space", k.mod)) {
+              sc.state = DesktopWindow::SpaceChord::State::Holding;
+              sc.down_ns = SDL_GetTicksNS();
+              sc.swallow_space_text = true;
+              break;
+            }
+          } else {
+            // Ignore auto-repeat while Space is held as a chord leader.
+            break;
+          }
+        } else if (sc.state == DesktopWindow::SpaceChord::State::Holding &&
+                   !is_mod_scancode(k.scancode)) {
+          if (!k.repeat &&
+              ui.event("space_chord_probe", 0, 0, 0,
+                       SDL_GetScancodeName(k.scancode), k.mod)) {
+            if (SDL_GetTicksNS() - sc.down_ns >= kSpaceHoldThresholdNs) {
+              ui.event("space_chord", 0, 0, 0, SDL_GetScancodeName(k.scancode),
+                       k.mod);
+              sc.state = DesktopWindow::SpaceChord::State::Consumed;
+              sc.swallow_nested_text = true;
+            } else {
+              sc.state = DesktopWindow::SpaceChord::State::Nested;
+              sc.nested_key = k;
+              sc.nested_text.clear();
+            }
+            break;
+          }
+          replay_nested();
+        } else if (sc.state == DesktopWindow::SpaceChord::State::Nested &&
+                   !is_mod_scancode(k.scancode)) {
+          replay_nested();
+        }
         // Emergency failsafe reload if Lua has a syntax/runtime error.
         if (!ui.error.empty() && ctrl && shift &&
             k.scancode == SDL_SCANCODE_R) {
@@ -493,10 +562,59 @@ int run(const Options &o) {
         }
         break;
       }
-      case SDL_EVENT_TEXT_INPUT:
-        if (e.text.text && !ui.event("text", 0, 0, 0, e.text.text))
-          panes.text(e.text.text);
+      case SDL_EVENT_KEY_UP: {
+        auto k = e.key;
+        auto &sc = win.space_chord;
+        if (k.scancode == SDL_SCANCODE_SPACE) {
+          if (sc.state == DesktopWindow::SpaceChord::State::Holding) {
+            sc = {};
+            panes.text(" ");
+          } else if (sc.state == DesktopWindow::SpaceChord::State::Nested) {
+            auto nk = sc.nested_key;
+            auto nt = std::move(sc.nested_text);
+            sc = {};
+            panes.text(" ");
+            if (!ui.event("key", 0, 0, 0, SDL_GetScancodeName(nk.scancode),
+                          nk.mod))
+              panes.key(nk);
+            if (!nt.empty() && !ui.event("text", 0, 0, 0, nt.c_str()))
+              panes.text(nt);
+          } else {
+            sc = {};
+          }
+          break;
+        }
+        if (sc.state == DesktopWindow::SpaceChord::State::Nested &&
+            k.scancode == sc.nested_key.scancode) {
+          auto nk = sc.nested_key;
+          sc.state = DesktopWindow::SpaceChord::State::Consumed;
+          sc.nested_text.clear();
+          ui.event("space_chord", 0, 0, 0, SDL_GetScancodeName(nk.scancode),
+                   nk.mod);
+          break;
+        }
+        return;
+      }
+      case SDL_EVENT_TEXT_INPUT: {
+        auto &sc = win.space_chord;
+        if (e.text.text) {
+          if (sc.swallow_space_text && std::string_view(e.text.text) == " ") {
+            sc.swallow_space_text = false;
+            break;
+          }
+          if (sc.swallow_nested_text) {
+            sc.swallow_nested_text = false;
+            break;
+          }
+          if (sc.state == DesktopWindow::SpaceChord::State::Nested) {
+            sc.nested_text += e.text.text;
+            break;
+          }
+          if (!ui.event("text", 0, 0, 0, e.text.text))
+            panes.text(e.text.text);
+        }
         break;
+      }
       default:
         return;
       }
@@ -634,6 +752,10 @@ int run(const Options &o) {
         }
         win.dirty =
             !presented && !(SDL_GetWindowFlags(target) & SDL_WINDOW_MINIMIZED);
+        if (presented && win.post_click_redraw) {
+          win.post_click_redraw = false;
+          win.dirty = true;
+        }
         if (scene.diagnostic != win.shader_error) {
           auto &aws = win.panes.ws();
           if (aws.notice == win.shader_error || !scene.diagnostic.empty())
@@ -646,6 +768,28 @@ int run(const Options &o) {
         win.next_frame =
             scene.animate && presented ? SDL_GetTicksNS() + 16666667 : 0;
         retry |= win.dirty || win.closing;
+      }
+      if (win.space_chord.state ==
+          DesktopWindow::SpaceChord::State::Nested) {
+        constexpr uint64_t kSpaceHoldThresholdNs = 150ull * 1000000ull;
+        uint64_t now_ns = SDL_GetTicksNS();
+        if (now_ns - win.space_chord.down_ns >= kSpaceHoldThresholdNs) {
+          auto nk = win.space_chord.nested_key;
+          win.space_chord.state = DesktopWindow::SpaceChord::State::Consumed;
+          win.space_chord.nested_text.clear();
+          ui.panes = &win.panes;
+          ui.current = id;
+          ui.event("space_chord", 0, 0, 0, SDL_GetScancodeName(nk.scancode),
+                   nk.mod);
+          win.dirty = true;
+          retry = true;
+        } else {
+          int ms = std::max<int64_t>(
+              1, (int64_t(win.space_chord.down_ns + kSpaceHoldThresholdNs) -
+                  int64_t(now_ns) + 999999) /
+                     1000000);
+          delay = delay < 0 ? ms : std::min(ms, delay);
+        }
       }
       if (win.next_frame) {
         int ms = std::max<int64_t>(

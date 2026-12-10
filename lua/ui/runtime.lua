@@ -266,6 +266,34 @@ function side2_wrap(root)
                 if handled then return true end
             end
         end
+        local function any_modal_open()
+            for _, oname in ipairs({"settings", "palette", "picker", "inbox", "overview", "task_review"}) do
+                local os = current.panes[oname] and current.panes[oname].state
+                if os and (os.open or os.mode) then return true end
+            end
+            local sb = current.panes["sidebar"] and current.panes["sidebar"].state
+            if sb and sb.modal then return true end
+            return false
+        end
+        if ev.kind == "space_hold_allowed" then
+            return (not root.disable_key_dispatch) and (not any_modal_open())
+                and side2.keys ~= nil and side2.keys.allow_hold_space ~= nil
+                and side2.keys.allow_hold_space()
+        end
+        if ev.kind == "space_chord_probe" then
+            return (not root.disable_key_dispatch) and (not any_modal_open())
+                and side2.keys ~= nil and side2.keys.has_space_chord ~= nil
+                and side2.keys.has_space_chord(ev)
+        end
+        if ev.kind == "space_chord" then
+            if (not root.disable_key_dispatch) and (not any_modal_open())
+                and side2.keys ~= nil and side2.keys.dispatch_space_chord ~= nil
+                and side2.keys.dispatch_space_chord(ev, s) then
+                current.swallow_text = true
+                return true
+            end
+            return false
+        end
         -- Swallow companion SDL_EVENT_TEXT_INPUT for keys consumed by multi-step Emacs chords!
         if ev.kind == "text" and (current.swallow_text or (side2.keys and side2.keys.is_pending and side2.keys.is_pending())) then
             current.swallow_text = false
@@ -276,12 +304,7 @@ function side2_wrap(root)
             -- When a modal overlay (settings/palette/picker/inbox/etc.) is NOT open, let active
             -- multi-step chord prefixes (e.g. `Space f e`, `Space f Ctrl+c`, `Alt+Space ...`) fire first!
             if side2.keys and not root.disable_key_dispatch and side2.keys.should_intercept_prefix then
-                local modal_open = false
-                for _, oname in ipairs({"settings", "palette", "picker", "inbox", "overview", "task_review"}) do
-                    local os = current.panes[oname] and current.panes[oname].state
-                    if os and (os.open or os.mode) then modal_open = true; break end
-                end
-                if not modal_open and side2.keys.should_intercept_prefix(ev) then
+                if not any_modal_open() and side2.keys.should_intercept_prefix(ev) then
                     if side2.keys.dispatch(ev, s) then
                         if not ev.ctrl and not ev.super then  -- Alt chords may still emit text on some layouts
                             current.swallow_text = true

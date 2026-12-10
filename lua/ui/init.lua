@@ -85,7 +85,7 @@ local function register_pass_e_commands(s, C)
             title = "Focus Pane " .. d[2],
             category = "Panes",
             shortcut = d[3],
-            chords = {"Ctrl+Alt+" .. d[2]},
+            chords = {"Ctrl+Alt+" .. d[2], "Space f " .. d[2], "Alt+Space f " .. d[2]},
             run = function() return nav.focus_dir(s, d[1]) end,
         })
     end
@@ -405,7 +405,7 @@ local function register_shell_commands(s)
                 and {{"Ctrl+T", when = "editor"}, {"Space t n", when = "editor"}, "Alt+Space t n"} or nil,
             run = function()
                 local _, sp = active_space_and_tab()
-                if sp then templates.spawn_tab(tpl.id, sp) end
+                templates.spawn_tab(tpl.id, sp)
             end,
         })
     end
@@ -813,7 +813,7 @@ return {
                 {x = content_r.x + math.floor((content_r.w - bw) / 2),
                  y = content_r.y + math.floor((content_r.h - bh) / 2), w = bw, h = bh},
                 "+ New Dev Split", {bg = th.accent_dim, fg = th.accent})
-            if btn.clicked and active_sp then
+            if btn.clicked then
                 templates.spawn_tab("dev-split", active_sp)
             end
         end

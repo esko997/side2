@@ -9,6 +9,7 @@ local keys = {}
 
 local pending_steps = {}
 local pending_when = nil
+local pending_space_chord = false
 
 local function normalize_step(step)
     if not step or step == "" then return "" end
@@ -346,14 +347,15 @@ local function bare_space_allowed(focus)
     return focus == "editor" and (side2._editor_mode or "NORMAL") == "NORMAL"
 end
 
-local function query_sequences(prefix, focus)
+local function query_sequences(prefix, focus, allow_space_chord)
     local exact = nil
     local next_map = {}
     local has_more = false
     for _, sb in ipairs(seq_bindings) do
         if scope_matches(sb.when, focus) then
             -- Bare "space" leader never hijacks terminal or INSERT/COMMAND mode
-            if sb.steps[1] == "space" and not bare_space_allowed(focus) then
+            -- unless invoked explicitly via Hold-Space (Space+<key>) chord!
+            if sb.steps[1] == "space" and not bare_space_allowed(focus) and not allow_space_chord then
                 -- skip
             elseif #sb.steps >= #prefix then
                 local ok = true
@@ -391,12 +393,57 @@ end
 function keys.cancel_pending()
     pending_steps = {}
     pending_when = nil
+    pending_space_chord = false
+end
+
+function keys.allow_hold_space()
+    if #pending_steps > 0 then return false end
+    local focus = side2.state and side2.state.focus() or "editor"
+    if bare_space_allowed(focus) then return false end
+    local _, has_more = query_sequences({"space"}, focus, true)
+    return has_more
+end
+
+function keys.has_space_chord(ev)
+    if not ev then return false end
+    local fake = {kind = "key", key = ev.key, ctrl = ev.ctrl, shift = ev.shift, alt = ev.alt, super = ev.super}
+    local step = event_step(fake)
+    if not step or step == "space" then return false end
+    local focus = side2.state and side2.state.focus() or "editor"
+    local exact, has_more = query_sequences({"space", step}, focus, true)
+    return exact ~= nil or has_more
+end
+
+function keys.dispatch_space_chord(ev, root_state)
+    if not ev then return false end
+    local fake = {kind = "key", key = ev.key, ctrl = ev.ctrl, shift = ev.shift, alt = ev.alt, super = ev.super}
+    local step = event_step(fake)
+    if not step or step == "space" then return false end
+    local focus = side2.state and side2.state.focus() or "editor"
+    local trial = {"space", step}
+    local exact, has_more = query_sequences(trial, focus, true)
+    if exact and not has_more then
+        keys.cancel_pending()
+        local seq_str = table.concat(trial, " ")
+        local ok = type(exact.target) == "function"
+            and (exact.target(root_state, fake) ~= false)
+            or (type(exact.target) == "string" and commands.run(exact.target, root_state))
+        keys.last_dispatch = {chord = seq_str, command = tostring(exact.target), when = exact.when, handled = ok}
+        return true
+    elseif has_more then
+        pending_steps = trial
+        pending_when = focus
+        pending_space_chord = true
+        keys.last_dispatch = {chord = table.concat(trial, " ") .. " …", command = "(prefix)", when = focus, handled = true}
+        return true
+    end
+    return false
 end
 
 function keys.pending_info()
     if #pending_steps == 0 then return nil end
     local focus = pending_when or (side2.state and side2.state.focus() or "editor")
-    local _, _, next_map = query_sequences(pending_steps, focus)
+    local _, _, next_map = query_sequences(pending_steps, focus, pending_space_chord)
     local items = {}
     for _, v in pairs(next_map) do items[#items + 1] = v end
     table.sort(items, function(a, b) return a.key < b.key end)
@@ -431,7 +478,7 @@ function keys.dispatch(ev, root_state)
         local trial = {}
         for i = 1, #pending_steps do trial[i] = pending_steps[i] end
         trial[#trial + 1] = step
-        local exact, has_more = query_sequences(trial, pending_when or focus)
+        local exact, has_more = query_sequences(trial, pending_when or focus, pending_space_chord)
         if exact and not has_more then
             keys.cancel_pending()
             local seq_str = table.concat(trial, " ")

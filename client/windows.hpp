@@ -13,7 +13,15 @@ struct DesktopWindow {
       nullptr, SDL_DestroyWindow};
   WindowOptions options;
   Panes panes;
-  bool dirty = true, closing = false;
+  struct SpaceChord {
+    enum class State : uint8_t { Idle, Holding, Nested, Consumed } state{State::Idle};
+    uint64_t down_ns{};
+    bool swallow_space_text{};
+    bool swallow_nested_text{};
+    SDL_KeyboardEvent nested_key{};
+    std::string nested_text;
+  } space_chord;
+  bool dirty = true, closing = false, post_click_redraw = false;
   int frames{};
   uint64_t next_frame{};
   std::string shader_error;

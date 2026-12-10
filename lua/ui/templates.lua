@@ -152,8 +152,20 @@ function M.resume_argv(keep)
 end
 
 function M.spawn_tab(template_id, space)
+    local is_remote = api.info and ((api.info().host or "local") ~= "local")
+    if not space then
+        local host_lbl = (side2.hosts and side2.hosts.active_label and side2.hosts.active_label()) or "Workspace"
+        local sid = spaces.create(host_lbl, "", {}, "")
+        spaces.select(sid)
+        local ws = spaces.state()
+        for _, sp in ipairs(ws.spaces or {}) do
+            if sp.id == sid then space = sp; break end
+        end
+        if not space then return nil end
+    end
     local tpl = M.get(template_id)
-    local cwd = (space and space.cwd and space.cwd ~= "") and space.cwd or (side2.ui.cwd and side2.ui.cwd() or "")
+    local cwd = (space and space.cwd and space.cwd ~= "") and space.cwd
+        or ((not is_remote and side2.ui.cwd and side2.ui.cwd()) or "")
     local nodes = {}
     local labels = {template = tpl.id}
     if tpl.kind == "editor" then
