@@ -1,6 +1,9 @@
-local d, api = side2.draw, side2.state
+local d, api, ui = side2.draw, side2.state, side2.ui
+local spaces = side2.spaces
+local T = ui.load("toolkit.lua")
+local templates = ui.load("templates.lua")
+
 local default_split = 0.5
-local accent = 0x94dec3ff
 
 local function select_id(ids, preferred)
     for _, id in ipairs(ids) do
@@ -9,14 +12,298 @@ local function select_id(ids, preferred)
     return ids[1]
 end
 
-local function persist(s)
-    local rows = {("side2/1 %s %d %d %.4f"):format(api.focus(), s.term, s.buf, s.split)}
+local function persist_windows(s)
+    local rows = {("side2/1 %s %d %d %.4f"):format(api.focus(), s.term or 1, s.buf or 1, s.split or default_split)}
     local function escape(v) return (v:gsub("[^%w ]", function(c) return ("%%%02x"):format(c:byte()) end)) end
     for _, id in ipairs(side2.window.list()) do
         local w = side2.window.describe(id)
         rows[#rows + 1] = ("%d %d %s|%s"):format(w.width, w.height, escape(w.role), escape(w.title))
     end
     api.layout_set(table.concat(rows, "\n"))
+end
+
+local function active_space_and_tab()
+    local ws = spaces.state()
+    local sp, tab
+    for _, x in ipairs(ws.spaces or {}) do
+        if x.id == ws.active_space_id then sp = x; break end
+    end
+    if not sp and ws.spaces and #ws.spaces > 0 then sp = ws.spaces[1] end
+    if sp then
+        for _, t in ipairs(ws.tabs or {}) do
+            if t.id == sp.active_tab_id then tab = t; break end
+        end
+        if not tab then
+            for _, t in ipairs(ws.tabs or {}) do
+                if t.space_id == sp.id then tab = t; break end
+            end
+        end
+    end
+    return ws, sp, tab
+end
+
+local function ensure_default_space(s)
+    local ws = spaces.state()
+    if #(ws.spaces or {}) > 0 then return end
+    local cwd = ui.cwd and ui.cwd() or ""
+    local name = cwd:match("[^/]+$") or "Workspace"
+    local sid = spaces.create(name, cwd, {}, "")
+    spaces.select(sid)
+    local tid = spaces.tab_create(sid, {
+        title = "Dev Split",
+        pinned = false,
+        nodes = {
+            {is_split = true, vertical = true, ratio = s.split or default_split, first = 2, second = 3},
+            {is_split = false, kind = "editor", buffer_id = s.buf or 1},
+            {
+                is_split = false,
+                kind = "terminal",
+                session_id = s.term or 1,
+                keep = {enabled = true, template = "shell", cwd = cwd, argv = {}},
+            },
+        },
+        labels = {template = "dev-split"},
+        meta = "",
+    })
+    spaces.tab_select(sid, tid)
+end
+
+local function register_shell_commands(s)
+    local C = side2.commands
+    if not C then return end
+    C.register("view.sidebar_toggle", {
+        title = "Toggle Spaces Sidebar",
+        category = "View",
+        shortcut = "Ctrl+B",
+        run = function() s.sidebar_open = not s.sidebar_open end,
+    })
+    C.register("view.explorer_toggle", {
+        title = "Toggle Space File Explorer",
+        category = "View",
+        shortcut = "Ctrl+E",
+        run = function() s.explorer_open = not s.explorer_open end,
+    })
+    C.register("palette.open", {
+        title = "Command Palette",
+        category = "General",
+        shortcut = "Ctrl+Shift+P",
+        run = function()
+            local pal = ui.state("palette")
+            if pal then
+                local mod = ui.load("panes/palette.lua")
+                mod.toggle(pal, s)
+            end
+        end,
+    })
+    C.register("view.overview_toggle", {
+        title = "Toggle Mission Control Overview",
+        category = "View",
+        shortcut = "Alt+O",
+        run = function()
+            local ov = ui.state("overview")
+            if ov then
+                local mod = ui.load("panes/overview.lua")
+                mod.toggle(ov)
+            end
+        end,
+    })
+    side2.keys.bind("Ctrl+Shift+Space", "view.overview_toggle")
+    C.register("space.new", {
+        title = "New Space…",
+        category = "Spaces",
+        run = function()
+            s.sidebar_open = true
+            local sb = ui.state("sidebar")
+            if sb then
+                local mod = ui.load("panes/sidebar.lua")
+                mod.open_new_space(sb)
+            end
+        end,
+    })
+    for i = 1, 9 do
+        C.register("space.switch_" .. i, {
+            title = "Switch to Space " .. i,
+            category = "Spaces",
+            shortcut = "Alt+" .. i,
+            run = function()
+                local ws = spaces.state()
+                local sp = ws.spaces and ws.spaces[i]
+                if sp then spaces.select(sp.id) end
+            end,
+        })
+    end
+    for _, tpl in ipairs(templates.list()) do
+        C.register("tab.new_" .. tpl.id, {
+            title = "New Tab: " .. tpl.title,
+            category = "Tabs",
+            shortcut = tpl.id == "shell" and "Ctrl+T" or nil,
+            run = function()
+                local _, sp = active_space_and_tab()
+                if sp then templates.spawn_tab(tpl.id, sp) end
+            end,
+        })
+    end
+    C.register("pane.split_right", {
+        title = "Split Pane Right (Shell)",
+        category = "Panes",
+        shortcut = "Ctrl+\\",
+        run = function()
+            local _, sp, tab = active_space_and_tab()
+            if sp and tab then templates.split_leaf(tab, tab.active_leaf, true, "terminal", sp.cwd) end
+        end,
+    })
+    C.register("pane.split_down", {
+        title = "Split Pane Down (Shell)",
+        category = "Panes",
+        run = function()
+            local _, sp, tab = active_space_and_tab()
+            if sp and tab then templates.split_leaf(tab, tab.active_leaf, false, "terminal", sp.cwd) end
+        end,
+    })
+    C.register("pane.split_editor", {
+        title = "Split Pane Right (Editor)",
+        category = "Panes",
+        run = function()
+            local _, sp, tab = active_space_and_tab()
+            if sp and tab then templates.split_leaf(tab, tab.active_leaf, true, "editor", sp.cwd) end
+        end,
+    })
+    C.register("pane.zoom_toggle", {
+        title = "Toggle Zoom Active Pane",
+        category = "Panes",
+        shortcut = "Ctrl+Shift+Z",
+        run = function() s.zoomed = not s.zoomed end,
+    })
+    C.register("pane.close", {
+        title = "Close Active Pane / Tab",
+        category = "Panes",
+        shortcut = "Ctrl+Shift+W",
+        run = function()
+            local _, _, tab = active_space_and_tab()
+            if tab then templates.close_leaf(tab, tab.active_leaf) end
+        end,
+    })
+end
+
+local function draw_recoverable_card(s, tab, leaf_idx, node, r)
+    local th = T.theme
+    local _, lh = d.measure_text("M")
+    d.rect(r.x, r.y, r.w, r.h, th.terminal_bg)
+    local cw = math.min(420, math.max(180, r.w - 32))
+    local ch = lh * 5 + 56
+    local cx = r.x + math.floor((r.w - cw) / 2)
+    local cy = r.y + math.floor((r.h - ch) / 2)
+    d.shadow(cx, cy, cw, ch, 10, 10, th.shadow)
+    d.rect(cx, cy, cw, ch, th.panel_bg, 10)
+    d.border(cx, cy, cw, ch, th.recoverable, 10, 1, 0)
+
+    local keep = node.keep or {}
+    local harness = keep.harness or ""
+    local ext_id = keep.external_session_id or ""
+    local short_id = #ext_id > 12 and (ext_id:sub(1, 12) .. "…") or ext_id
+    local heading = (harness ~= "" and ext_id ~= "")
+        and ("Recoverable " .. harness .. " Session")
+        or "Recoverable Terminal"
+    d.text(cx + 16, cy + 14, T.truncate(heading, cw - 32), th.ink)
+    local detail = ext_id ~= "" and ("Session ID: " .. short_id)
+        or ("Dir: " .. T.short_path(keep.cwd))
+    d.text(cx + 16, cy + lh + 22, T.truncate(detail, cw - 32), th.muted)
+    local argv = templates.resume_argv(keep)
+    local cmd_preview = #argv > 0 and table.concat(argv, " ") or "$SHELL"
+    d.text(cx + 16, cy + lh * 2 + 28, T.truncate("$ " .. cmd_preview, cw - 32), th.accent)
+
+    local btn_label = (harness ~= "" and ext_id ~= "")
+        and ("Resume " .. harness .. " (" .. short_id .. ")")
+        or "Restart Session"
+    local btn = T.button("resume_" .. tab.id .. "_" .. leaf_idx,
+        {x = cx + 16, y = cy + ch - lh - 22, w = cw - 32, h = lh + 12},
+        btn_label, {bg = th.accent_dim, fg = th.accent})
+    if btn.clicked then
+        local new_sid = api.terminal_create(keep.cwd or "", argv)
+        local nodes = templates.copy_nodes(tab.nodes)
+        nodes[leaf_idx].session_id = new_sid
+        spaces.tab_update(tab.id, {
+            title = tab.title,
+            pinned = tab.pinned,
+            active_leaf = leaf_idx,
+            nodes = nodes,
+            labels = tab.labels,
+            meta = tab.meta,
+        })
+        api.focus("terminal")
+    end
+end
+
+local function draw_split_tree(s, tab, node_idx, r, alive_set, mounted_editors)
+    local th = T.theme
+    local node = tab.nodes and tab.nodes[node_idx]
+    if not node then return end
+
+    if node.is_split then
+        local ratio = math.max(0.15, math.min(0.85, node.ratio or 0.5))
+        local div_id = "split_" .. tab.id .. "_" .. node_idx
+        local r1, r2, div_r
+        if node.vertical then
+            local w1 = math.max(24, math.floor(r.w * ratio) - 2)
+            r1 = {x = r.x, y = r.y, w = w1, h = r.h}
+            div_r = {x = r.x + w1, y = r.y, w = 4, h = r.h}
+            r2 = {x = r.x + w1 + 4, y = r.y, w = math.max(24, r.w - w1 - 4), h = r.h}
+        else
+            local h1 = math.max(24, math.floor(r.h * ratio) - 2)
+            r1 = {x = r.x, y = r.y, w = r.w, h = h1}
+            div_r = {x = r.x, y = r.y + h1, w = r.w, h = 4}
+            r2 = {x = r.x, y = r.y + h1 + 4, w = r.w, h = math.max(24, r.h - h1 - 4)}
+        end
+        draw_split_tree(s, tab, node.first, r1, alive_set, mounted_editors)
+        draw_split_tree(s, tab, node.second, r2, alive_set, mounted_editors)
+
+        -- Draggable splitter divider
+        local hit_r = node.vertical
+            and {x = div_r.x - 2, y = div_r.y, w = 8, h = div_r.h}
+            or {x = div_r.x, y = div_r.y - 2, w = div_r.w, h = 8}
+        local hit = ui.hit(div_id, hit_r.x, hit_r.y, hit_r.w, hit_r.h)
+        local dragging = s.drag_split and s.drag_split.id == div_id
+        if (hit.hovered or dragging) and ui.set_cursor then
+            ui.set_cursor(node.vertical and "ew-resize" or "ns-resize")
+        end
+        d.rect(div_r.x + (node.vertical and 1 or 0), div_r.y + (node.vertical and 0 or 1),
+            node.vertical and 2 or div_r.w, node.vertical and div_r.h or 2,
+            (hit.hovered or dragging) and th.accent or th.divider)
+        if hit.pressed and not s.drag_split then
+            s.drag_split = {
+                id = div_id,
+                tab = tab,
+                node_idx = node_idx,
+                vertical = node.vertical,
+                rect = r,
+            }
+            ui.capture(div_id)
+        end
+        return
+    end
+
+    -- Leaf view
+    local pad = 6
+    if node.kind == "editor" then
+        local bid = (node.buffer_id and node.buffer_id > 0) and node.buffer_id or (s.buf or 1)
+        d.rect(r.x, r.y, r.w, r.h, th.editor_bg)
+        local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
+        d.editor(bid, inner.x, inner.y, inner.w, inner.h)
+        mounted_editors[#mounted_editors + 1] = inner
+    else
+        local sid = node.session_id or 0
+        local alive = sid > 0 and alive_set[sid]
+        local recoverable = (not alive) and node.keep and (node.keep.external_session_id ~= "" or node.keep.enabled)
+        if recoverable then
+            draw_recoverable_card(s, tab, node_idx, node, r)
+        else
+            if sid == 0 then sid = s.term or 1 end
+            d.rect(r.x, r.y, r.w, r.h, th.terminal_bg)
+            local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
+            d.terminal(sid, inner.x, inner.y, inner.w, inner.h)
+            ui.mount("terminal_links_" .. node_idx, inner, SIDE2_UI_DIR .. "/overlays/terminal_links.lua")
+        end
+    end
 end
 
 return {
@@ -28,93 +315,228 @@ return {
         s.term = api.terminal(select_id(api.sessions(), tonumber(term)))
         s.buf = api.buffer(select_id(api.buffers(), tonumber(buf)))
         api.focus(focus == "terminal" and "terminal" or "editor")
+        s.sidebar_open = true
+        s.explorer_open = false
+        s.zoomed = false
+        s.drag_split = nil
+        s._persist = function() persist_windows(s) end
+
         local primary = side2.window.list()[1]
         if primary then
             local function unescape(v) return (v:gsub("%%(%x%x)", function(c) return string.char(tonumber(c, 16)) end)) end
             for width, height, role, title in layout:gmatch("\n(%d+) (%d+) ([^|\n]*)|([^\n]*)") do
-                local opts = {width=tonumber(width),height=tonumber(height),role=unescape(role),title=unescape(title)}
+                local opts = {width = tonumber(width), height = tonumber(height), role = unescape(role), title = unescape(title)}
                 if primary then
                     side2.window.configure(primary, opts.width, opts.height, opts.role)
                     side2.window.set_title(primary, opts.title)
                     primary = nil
-                else side2.window.open(opts) end
+                else
+                    side2.window.open(opts)
+                end
             end
         end
-        if layout == "" then persist(s) end
+        if layout == "" then persist_windows(s) end
+        ensure_default_space(s)
+        register_shell_commands(s)
     end,
 
     on_new_window = function(s)
-        side2.window.open({title="SIDE2 · Workspace", role="workspace"})
-        persist(s)
+        side2.window.open({title = "SIDE2 · Workspace", role = "workspace"})
+        persist_windows(s)
     end,
-    on_windows = persist,
-    on_crt = function(s) s.crt=not s.crt end,
+    on_windows = persist_windows,
+    on_crt = function(s) s.crt = not s.crt end,
     on_reload = function(s)
+        T = ui.load("toolkit.lua")
+        templates = ui.load("templates.lua")
+        register_shell_commands(s)
         if s.default_split ~= default_split then
             s.split = math.max(0.1, math.min(0.9, default_split))
             s.default_split = default_split
-            persist(s)
+            persist_windows(s)
         end
     end,
-
     on_focus = function(s, name)
         if api.focus() ~= name then
             api.focus(name)
-            persist(s)
+            persist_windows(s)
         end
+    end,
+
+    on_event = function(s, ev)
+        if T.menu_event(ev) then return true end
+        local sb = ui.state("sidebar")
+        if sb and sb.modal then
+            local mod = ui.load("panes/sidebar.lua")
+            if mod.on_event(sb, ev) then return true end
+        end
+        if s.drag_split then
+            local ds = s.drag_split
+            if ev.kind == "move" then
+                local r = ds.rect
+                local raw = ds.vertical
+                    and ((ev.x - r.x) / math.max(1, r.w))
+                    or ((ev.y - r.y) / math.max(1, r.h))
+                local ratio = math.max(0.15, math.min(0.85, raw))
+                local nodes = templates.copy_nodes(ds.tab.nodes)
+                if nodes[ds.node_idx] then
+                    nodes[ds.node_idx].ratio = ratio
+                    ds.tab.nodes[ds.node_idx].ratio = ratio
+                    spaces.tab_update(ds.tab.id, {
+                        title = ds.tab.title,
+                        pinned = ds.tab.pinned,
+                        active_leaf = ds.tab.active_leaf,
+                        nodes = nodes,
+                        labels = ds.tab.labels,
+                        meta = ds.tab.meta,
+                    })
+                end
+                return true
+            elseif ev.kind == "up" then
+                s.drag_split = nil
+                ui.release_capture()
+                return true
+            end
+        end
+        return false
     end,
 
     draw = function(s, w, h)
+        local th = T.theme
         if s.crt then d.push_shader("shaders/effects/crt.frag") end
         local info = api.info()
-        local line = info.line
-        local pad = math.ceil(line * 0.65)
-        local header, footer = line + 2*pad, line + pad
-        local split = math.floor(w * s.split)
-        local paper, shell = 0x171c22ff, 0x11161bff
-        local muted, ink = 0x96a4afff, 0xe5ecf0ff
-        local path = info.path ~= "" and info.path or "Scratch"
-        local function label(x, y, value, color) d.text(x, y, value, color) end
+        local lh = info.line
+        local footer_h = lh + 12
+        local tabbar_h = lh + 16
+        local sidebar_w = s.sidebar_open and math.min(230, math.floor(w * 0.24)) or 0
+        local explorer_w = s.explorer_open and math.min(210, math.floor(w * 0.22)) or 0
 
-        d.rect(0, 0, split, h-footer, paper)
-        d.rect(split, 0, w-split, h-footer, shell)
-        d.rect(split-1, 0, 1, h-footer, 0x36424aff)
-        d.rect(0, header-1, w, 1, 0x303b43ff)
-        local active_x = info.focus == "editor" and 0 or split
-        d.rect(active_x+pad, header-2, line*2, 2, accent, 1)
-        d.push_clip(0,0,split,header)
-        label(pad, pad, path:match("[^/]+$") or path, ink)
-        d.pop_clip()
-        label(split+pad, pad, "Terminal  "..s.term, ink)
-        local timeline_h = line + 10
-        d.shadow(split+pad,header+2,w-split-pad*2,timeline_h,4,3,0x00000066)
-        side2.ui.mount("timeline",{x=split+pad,y=header,w=math.max(1,w-split-pad*2),h=timeline_h})
-        local selected = api.info().session
-        if selected~=s.term then s.term=selected;persist(s) end
-        local body = math.max(1, h-header-footer-pad*2)
-        local buffer=api.info().buffer
-        if buffer~=s.buf then s.buf=buffer;persist(s) end
-        d.editor(s.buf, pad, header+pad, math.max(1,split-pad*2), body)
-        local terminal={x=split+pad,y=header+pad+timeline_h,w=math.max(1,w-split-pad*2),h=math.max(1,body-timeline_h)}
-        d.terminal(s.term,terminal.x,terminal.y,terminal.w,terminal.h)
-        side2.ui.mount("terminal_links",terminal,SIDE2_UI_DIR.."/overlays/terminal_links.lua")
-        local active_buffer=api.info().buffer
-        if active_buffer~=s.buf then s.buf=active_buffer;persist(s) end
+        d.rect(0, 0, w, h, th.terminal_bg)
 
-        d.rect(0, h-footer, w, footer, 0x232d34ff)
-        local status = ("Connected   /   %s   /   rev %d   byte %d   /   UI %d   /   %s%s")
-            :format(info.focus, info.revision, info.cursor, info.reloads,
-                    info.dirty and "Modified  " or "", path)
-        local keymap = side2.ui.mount("keymap",{x=pad,y=h-footer+2,w=math.max(64,math.floor(w/4)),h=footer-4},SIDE2_UI_DIR.."/keymap_modal.lua")
-        label(pad+(keymap.width or 80)+pad, h-footer+math.floor(pad/2), info.notice ~= "" and info.notice or status, muted)
-        if info.diagnostics>0 then
-            local badge=tostring(info.diagnostics).." diagnostics";local bw=d.measure_text(badge)+14
-            d.rect(w-bw-pad,h-footer+2,bw,footer-4,0x503b3fff,5);label(w-bw-pad+7,h-footer+2,badge,ink)
+        local body_h = math.max(1, h - footer_h)
+        local main_x = sidebar_w + explorer_w
+        local main_w = math.max(1, w - main_x)
+
+        if s.sidebar_open and sidebar_w > 0 then
+            local sb = ui.mount("sidebar", {x = 0, y = 0, w = sidebar_w, h = body_h})
+            if sb then sb.explorer_open = s.explorer_open end
         end
-        side2.ui.mount("lsp",{x=pad,y=header+pad,w=math.max(1,split-pad*2),h=body})
-        side2.ui.mount("picker",{x=0,y=0,w=w,h=h})
-        side2.ui.mount("question",{x=0,y=0,w=w,h=h})
+        if s.explorer_open and explorer_w > 0 then
+            local ex = ui.mount("explorer", {x = sidebar_w, y = 0, w = explorer_w, h = body_h})
+            if ex then
+                ex.on_open_file = function()
+                    -- Ensure opened buffer is visible in an editor leaf of active tab
+                    local _, sp, tab = active_space_and_tab()
+                    local bid = api.info().buffer
+                    s.buf = bid
+                    if tab and tab.nodes then
+                        local has_ed = false
+                        local nodes = templates.copy_nodes(tab.nodes)
+                        for i, n in ipairs(nodes) do
+                            if not n.is_split and n.kind == "editor" then
+                                n.buffer_id = bid
+                                has_ed = true
+                                spaces.tab_update(tab.id, {
+                                    title = tab.title, pinned = tab.pinned, active_leaf = i,
+                                    nodes = nodes, labels = tab.labels, meta = tab.meta,
+                                })
+                                break
+                            end
+                        end
+                        if not has_ed and sp then
+                            templates.split_leaf(tab, tab.active_leaf, true, "editor", sp.cwd)
+                            local _, _, updated = active_space_and_tab()
+                            if updated then
+                                local un = templates.copy_nodes(updated.nodes)
+                                for i, n in ipairs(un) do
+                                    if not n.is_split and n.kind == "editor" then
+                                        n.buffer_id = bid
+                                        spaces.tab_update(updated.id, {
+                                            title = updated.title, pinned = updated.pinned, active_leaf = i,
+                                            nodes = un, labels = updated.labels, meta = updated.meta,
+                                        })
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Top Tab Bar
+        local tb = ui.mount("tabbar", {x = main_x, y = 0, w = main_w, h = tabbar_h})
+        if tb then tb.zoomed = s.zoomed end
+
+        -- Active Space / Tab SplitTree Body
+        local content_r = {x = main_x, y = tabbar_h, w = main_w, h = math.max(1, body_h - tabbar_h)}
+        local _, active_sp, active_tab = active_space_and_tab()
+        local alive_set = {}
+        for _, sum in ipairs(api.summaries() or {}) do
+            if sum.alive then alive_set[sum.id] = true end
+        end
+
+        local mounted_editors = {}
+        if active_tab and active_tab.nodes and #active_tab.nodes > 0 then
+            local root_idx = 1
+            if s.zoomed and active_tab.active_leaf and active_tab.nodes[active_tab.active_leaf]
+                and not active_tab.nodes[active_tab.active_leaf].is_split then
+                root_idx = active_tab.active_leaf
+            end
+            draw_split_tree(s, active_tab, root_idx, content_r, alive_set, mounted_editors)
+        else
+            -- Empty Space state
+            local bw, bh = 160, lh + 16
+            local btn = T.button("empty_new_tab",
+                {x = content_r.x + math.floor((content_r.w - bw) / 2),
+                 y = content_r.y + math.floor((content_r.h - bh) / 2), w = bw, h = bh},
+                "+ New Dev Split", {bg = th.accent_dim, fg = th.accent})
+            if btn.clicked and active_sp then
+                templates.spawn_tab("dev-split", active_sp)
+            end
+        end
+
+        -- Mount LSP popup over first visible editor pane
+        if #mounted_editors > 0 then
+            ui.mount("lsp", mounted_editors[1])
+        end
+
+        -- Footer Status Bar
+        local fy = h - footer_h
+        d.rect(0, fy, w, footer_h, th.footer_bg)
+        d.rect(0, fy, w, 1, th.divider)
+        local keymap = ui.mount("keymap", {x = 8, y = fy + 2, w = math.max(64, math.floor(w / 5)), h = footer_h - 4},
+            SIDE2_UI_DIR .. "/keymap_modal.lua")
+        local host_label = (side2.hosts and side2.hosts.active_label and side2.hosts.active_label()) or "Local"
+        local sp_label = active_sp and active_sp.name or "Workspace"
+        local path = info.path ~= "" and T.short_path(info.path) or "Scratch"
+        local notice = side2._user_config_error or info.notice
+        local status = ("%s · %s   /   %s   /   %s%s   /   UI %d")
+            :format(host_label, sp_label, info.focus, info.dirty and "● " or "", path, info.reloads)
+        d.text(16 + (keymap.width or 70), fy + math.floor((footer_h - lh) / 2),
+            T.truncate(notice ~= "" and notice or status, math.max(40, w - (keymap.width or 70) - 180)),
+            notice ~= "" and th.attention or th.muted)
+
+        if info.diagnostics > 0 then
+            local badge = tostring(info.diagnostics) .. " diag"
+            local bw = d.measure_text(badge) + 14
+            d.rect(w - bw - 10, fy + 2, bw, footer_h - 4, 0x503b3fff, 4)
+            d.text(w - bw - 3, fy + math.floor((footer_h - lh) / 2), badge, th.ink)
+        end
+
+        -- Full-window floating overlays (in z-order)
+        ui.mount("picker", {x = 0, y = 0, w = w, h = h})
+        ui.mount("palette", {x = 0, y = 0, w = w, h = h})
+        ui.mount("overview", {x = 0, y = 0, w = w, h = h})
+        ui.mount("question", {x = 0, y = 0, w = w, h = h})
+
+        local sb = ui.state("sidebar")
+        if sb and sb.modal then
+            ui.load("panes/sidebar.lua").draw_modal(sb, d, w, h)
+        end
+        T.draw_menu(w, h)
+
         if s.crt then d.pop_shader() end
     end,
 }
-
