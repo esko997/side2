@@ -795,6 +795,32 @@ const TerminalFrame &HeldTerminal::current_screen() const {
   return local_ ? local_->current_screen() : screen_;
 }
 
+HeldTerminal::PumpResult HeldTerminal::drain_pushes() {
+  PumpResult res;
+  if (local_)
+    return res;
+  while (!pushes_.empty()) {
+    ingest_push(std::move(pushes_.front()), res.signals, res.exited,
+                res.frame_updated, res.agent_updated);
+    pushes_.pop_front();
+  }
+  size_t offset = 0;
+  while (incoming_.size() - offset >= 4) {
+    uint32_t sz = payload_size({incoming_.data() + offset, 4});
+    if (incoming_.size() - offset - 4 < sz)
+      break;
+    auto pkt = decode({incoming_.data() + offset + 4, sz});
+    offset += 4 + sz;
+    if (pkt.request_id.value == 0) {
+      ingest_push(std::move(pkt.message), res.signals, res.exited,
+                  res.frame_updated, res.agent_updated);
+    }
+  }
+  if (offset)
+    incoming_.erase(incoming_.begin(), incoming_.begin() + offset);
+  return res;
+}
+
 HeldTerminal::PumpResult HeldTerminal::pump_read() {
   PumpResult res;
   if (local_) {
@@ -819,13 +845,6 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
     return res;
   }
 
-  // Drain deferred pushes from sync_rpc first
-  while (!pushes_.empty()) {
-    ingest_push(std::move(pushes_.front()), res.signals, res.exited,
-                res.frame_updated, res.agent_updated);
-    pushes_.pop_front();
-  }
-
   uint8_t buf[16384];
   for (;;) {
     auto n = recv(fd.fd, buf, sizeof buf, 0);
@@ -840,21 +859,9 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
     }
     incoming_.insert(incoming_.end(), buf, buf + n);
   }
-  size_t offset = 0;
-  while (incoming_.size() - offset >= 4) {
-    uint32_t sz = payload_size({incoming_.data() + offset, 4});
-    if (incoming_.size() - offset - 4 < sz)
-      break;
-    auto pkt = decode({incoming_.data() + offset + 4, sz});
-    offset += 4 + sz;
-    if (pkt.request_id.value == 0) {
-      ingest_push(std::move(pkt.message), res.signals, res.exited,
-                  res.frame_updated, res.agent_updated);
-    }
-  }
-  if (offset)
-    incoming_.erase(incoming_.begin(), incoming_.begin() + offset);
-  return res;
+  auto drained = drain_pushes();
+  drained.eof = res.eof;
+  return drained;
 }
 
 bool HeldTerminal::pump_write() {

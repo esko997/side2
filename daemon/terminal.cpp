@@ -512,8 +512,11 @@ void Terminal::key(const TerminalKeyEvent &k) {
     unshifted = uint32_t('a' + (k.key - GHOSTTY_KEY_A));
   }
   ghostty_key_event_set_unshifted_codepoint(event, unshifted);
-  ghostty_key_event_set_utf8(event, k.utf8.empty() ? nullptr : k.utf8.data(),
-                             k.utf8.size());
+  const bool suppress_text =
+      (k.mods & (GHOSTTY_MODS_CTRL | GHOSTTY_MODS_SUPER)) != 0;
+  ghostty_key_event_set_utf8(
+      event, (suppress_text || k.utf8.empty()) ? nullptr : k.utf8.data(),
+      suppress_text ? 0 : k.utf8.size());
   size_t count{};
   char small[128];
   auto result =

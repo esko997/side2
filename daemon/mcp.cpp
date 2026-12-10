@@ -1,4 +1,5 @@
 #include "daemon/mcp.hpp"
+#include "daemon/agent_status.hpp"
 #include "daemon/search.hpp"
 #include <filesystem>
 #include <iostream>
@@ -113,6 +114,21 @@ Json builtin_specs() {
            "side2_terminal_read",
            "Read recent terminal output when enabled by the daemon operator.",
            {{"session_id", num}, {"max_rows", num}}, {"session_id"}),
+       schema("side2_list_terminals",
+              "List SIDE2 terminal sessions, their space/tab metadata, and "
+              "live agent status.",
+              object()),
+       schema("side2_terminal_send",
+              "Send UTF-8 text or input bytes to a SIDE2 terminal session. Set "
+              "submit=true to append Enter (CR). Set safe=true to refuse "
+              "sending when the target agent is blocked, unknown, or exited "
+              "(unless force=true).",
+              {{"session_id", num},
+               {"text", str},
+               {"submit", flag},
+               {"safe", flag},
+               {"force", flag}},
+              {"session_id", "text"}),
        schema("side2_register_session",
               "Register an agent harness session/conversation ID on a SIDE2 "
               "terminal tab for crash/reboot resume.",
@@ -123,11 +139,12 @@ Json builtin_specs() {
               {"harness", "external_session_id"})});
 }
 } // namespace
-Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, std::string file)
+Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, std::string file,
+         Delay delay)
     : daemon(id), call(std::move(call)), emit(std::move(emit)),
-      allow_terminal(allow), lua(std::move(file), [this](auto op, auto &args) {
-        return access(op, args);
-      }) {
+      delay(std::move(delay)), allow_terminal(allow),
+      lua(std::move(file),
+          [this](auto op, auto &args) { return access(op, args); }) {
   uint32_t nonce;
   sys_check(getrandom(&nonce, sizeof nonce, 0) == sizeof nonce, "prompt epoch");
   epoch = nonce;
@@ -337,6 +354,122 @@ Json Mcp::tool(const std::string &name, const Json &a) {
             {"visible_lines", visible},
             {"scrollback", scroll},
             {"blocks", blocks}};
+  }
+  if (name == "side2_list_terminals") {
+    auto list = std::get<TerminalListing>(call(TerminalList{}));
+    auto agents = std::get<AgentStatusListing>(call(AgentStatusList{}));
+    auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
+    std::map<SessionId, AgentStatusUpdate> status_map;
+    for (const auto &ag : agents.items)
+      status_map[ag.session_id] = ag;
+    std::map<SpaceId, const SpaceState *> space_map;
+    for (const auto &sp : ws.spaces)
+      space_map[sp.space_id] = &sp;
+    struct TermLoc {
+      SpaceId space_id;
+      std::string space_name;
+      TabId tab_id;
+      std::string tab_title;
+      std::string cwd;
+      std::string template_name;
+    };
+    std::map<SessionId, TermLoc> loc_map;
+    for (const auto &tab : ws.tabs) {
+      auto sp_it = space_map.find(tab.space_id);
+      std::string sp_name = sp_it != space_map.end() ? sp_it->second->name : "";
+      std::string sp_cwd = sp_it != space_map.end() ? sp_it->second->cwd : "";
+      for (const auto &node : tab.nodes) {
+        if (!node.is_split && node.kind == PaneKind::Terminal &&
+            node.session_id.value) {
+          loc_map[node.session_id] = {
+              tab.space_id,
+              sp_name,
+              tab.tab_id,
+              tab.title,
+              node.keep.cwd.empty() ? sp_cwd : node.keep.cwd,
+              node.keep.template_name};
+        }
+      }
+    }
+    Json out = array();
+    for (const auto &t : list.terminals) {
+      Json item = {{"session_id", t.session_id.value},
+                   {"cols", t.cols},
+                   {"rows", t.rows},
+                   {"alive", t.alive},
+                   {"exit_status", t.exit_status}};
+      if (auto it = loc_map.find(t.session_id); it != loc_map.end()) {
+        item["space_id"] = it->second.space_id.value;
+        item["space_name"] = it->second.space_name;
+        item["tab_id"] = it->second.tab_id.value;
+        item["tab_title"] = it->second.tab_title;
+        item["cwd"] = it->second.cwd;
+        if (!it->second.template_name.empty())
+          item["template"] = it->second.template_name;
+      }
+      if (auto it = status_map.find(t.session_id); it != status_map.end()) {
+        item["agent_status"] = {
+            {"state", agent_state_name(it->second.state)},
+            {"harness", it->second.harness},
+            {"external_session_id", it->second.external_session_id},
+            {"source", it->second.source},
+            {"detail", it->second.detail}};
+      } else {
+        item["agent_status"] = {{"state", t.alive ? "unknown" : "exited"},
+                                {"harness", ""},
+                                {"external_session_id", ""},
+                                {"source", ""},
+                                {"detail", ""}};
+      }
+      out.push_back(std::move(item));
+    }
+    return {{"focused_session_id", context.session_id.value},
+            {"terminals", std::move(out)}};
+  }
+  if (name == "side2_terminal_send") {
+    SessionId sid{a.at("session_id").get<uint64_t>()};
+    if (!sid.value)
+      throw Problem(ErrorCode::Invalid, "missing session_id");
+    std::string text = a.at("text").get<std::string>();
+    if (!valid_utf8(text) || text.size() > 65536)
+      throw Problem(ErrorCode::Invalid, "invalid or oversized terminal text");
+    bool submit = a.value("submit", false);
+    bool safe = a.value("safe", false);
+    bool force = a.value("force", false);
+    if (safe && !force) {
+      auto agents = std::get<AgentStatusListing>(call(AgentStatusList{}));
+      AgentState st = AgentState::Unknown;
+      for (const auto &ag : agents.items) {
+        if (ag.session_id == sid) {
+          st = ag.state;
+          break;
+        }
+      }
+      if (st == AgentState::Blocked || st == AgentState::Unknown ||
+          st == AgentState::Exited) {
+        throw Problem(ErrorCode::Invalid,
+                      "refusing safe send to session " +
+                          std::to_string(sid.value) + " in state " +
+                          agent_state_name(st));
+      }
+    }
+    bool append_cr = submit && (text.empty() || text.back() != '\r');
+    if (append_cr && !text.empty() && delay) {
+      // Send body first, then flush Enter in a separate write ~60ms later so
+      // TUI frameworks (Claude Code / Ink / Agy) don't treat text+CR as a paste.
+      call(TerminalInputBytes{sid, text});
+      delay(sid, "\r", 60);
+      return {{"session_id", sid.value},
+              {"bytes_sent", text.size() + 1},
+              {"submitted", true}};
+    }
+    std::string payload = text;
+    if (append_cr)
+      payload.push_back('\r');
+    call(TerminalInputBytes{sid, payload});
+    return {{"session_id", sid.value},
+            {"bytes_sent", payload.size()},
+            {"submitted", submit}};
   }
   if (name == "side2_register_session") {
     SessionId sid{a.value("session_id", context.session_id.value)};

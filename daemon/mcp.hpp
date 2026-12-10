@@ -6,6 +6,7 @@ namespace side2 {
 class Mcp {
   using Call = std::function<Message(Message)>;
   using Emit = std::function<void(Message)>;
+  using Delay = std::function<void(SessionId, std::string, uint64_t)>;
   using Reply = std::function<void(Message)>;
   struct Pending {
     PromptOpened prompt;
@@ -20,6 +21,7 @@ class Mcp {
   DaemonId daemon;
   Call call;
   Emit emit;
+  Delay delay;
   bool allow_terminal;
   EditorContext context;
   DaemonLua lua;
@@ -33,7 +35,7 @@ class Mcp {
   void finish(uint64_t, std::string, int, const std::string &);
 
 public:
-  Mcp(DaemonId, Call, Emit, bool, std::string);
+  Mcp(DaemonId, Call, Emit, bool, std::string, Delay = {});
   void reload();
   void rpc(uint64_t owner, const std::string &, Reply);
   PromptResult answer(const PromptAnswer &);

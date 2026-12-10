@@ -83,6 +83,10 @@ public:
     std::optional<TerminalExited> exited;
   };
   PumpResult pump_read();
+  bool has_pending_pushes() const {
+    return !pushes_.empty() || !incoming_.empty();
+  }
+  PumpResult drain_pushes();
   bool pump_write();
   void mark_local_exited(int32_t exit_status);
 };

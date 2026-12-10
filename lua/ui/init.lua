@@ -118,6 +118,7 @@ local function register_shell_commands(s)
     C.register("editor.save", {
         title = "Save Active Buffer",
         category = "Edit",
+        when = "editor",
         chords = {"Space f s", "Alt+Space f s", "Ctrl+X Ctrl+S"},
         run = function()
             pcall(side2.editor.save, "")

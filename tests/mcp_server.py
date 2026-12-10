@@ -9,7 +9,7 @@ def run(daemon):
         piped=subprocess.run([ctl,"--socket",sock,"mcp"],input=json.dumps(packet)+"\n",text=True,capture_output=True,timeout=5,check=True)
         assert json.loads(piped.stdout)["id"]==7
         names={t["name"] for t in m.request("tools/list",{})["tools"]}
-        assert names=={"side2_read_buffer","side2_propose_edit","side2_workspace_context","side2_navigate","side2_ask_user","side2_annotate","side2_terminal_read","side2_register_session","list_buffers"},names
+        assert names=={"side2_read_buffer","side2_propose_edit","side2_workspace_context","side2_navigate","side2_ask_user","side2_annotate","side2_terminal_read","side2_list_terminals","side2_terminal_send","side2_register_session","list_buffers"},names
         path=root/"source.txt"
         path.write_text("zero\nαβfunction\n")
         bid=int(subprocess.check_output([ctl,"--socket",sock,"buf-open",path]))
@@ -59,6 +59,22 @@ def run(daemon):
         assert any("allowed output" in line for line in r["visible_lines"]) and len(r["scrollback"])<=3 and "blocks" in r
         reg=m.tool("side2_register_session",session_id=sid,harness="claude",external_session_id="mcp-ext-1",cwd=str(root))["structuredContent"]
         assert reg["session_id"]==sid and reg["harness"]=="claude" and reg["external_session_id"]=="mcp-ext-1",reg
+        listed=m.tool("side2_list_terminals")["structuredContent"]
+        hits=[t for t in listed["terminals"] if t["session_id"]==sid]
+        assert len(hits)==1 and hits[0]["alive"] and hits[0]["agent_status"]["harness"]=="claude",listed
+        blocked=m.tool("side2_terminal_send",session_id=sid,text="nope",safe=True)
+        assert blocked["isError"] and "refusing safe send" in blocked["structuredContent"]["message"],blocked
+        echo_sid=int(subprocess.check_output([ctl,"--socket",sock,"term-new","/bin/sh","-c","read line; printf 'ECHO:%s\\n' \"$line\"; sleep 5"]))
+        sent=m.tool("side2_terminal_send",session_id=echo_sid,text="hello_mcp_agent",submit=True)["structuredContent"]
+        assert sent["session_id"]==echo_sid and sent["submitted"] and sent["bytes_sent"]==len("hello_mcp_agent")+1,sent
+        for _ in range(50):
+            r=m.tool("side2_terminal_read",session_id=echo_sid,max_rows=5)["structuredContent"]
+            if any("ECHO:hello_mcp_agent" in line for line in r["visible_lines"]): break
+            import time;time.sleep(.02)
+        assert any("ECHO:hello_mcp_agent" in line for line in r["visible_lines"]),r
+        subprocess.run([ctl,"--socket",sock,"report-agent",str(sid),"--state","idle","--source","hook","--harness","claude"],check=True,stdout=subprocess.DEVNULL)
+        safe_ok=m.tool("side2_terminal_send",session_id=sid,text="ping",submit=True,safe=True)
+        assert not safe_ok["isError"] and safe_ok["structuredContent"]["submitted"],safe_ok
     print("MCP registry, resources, tools, prompt idempotency, cancellation and terminal policy verified")
 
 if __name__=="__main__": run(sys.argv[1])

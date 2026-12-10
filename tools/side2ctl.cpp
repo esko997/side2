@@ -12,6 +12,7 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace side2;
@@ -190,7 +191,7 @@ int install_mcp_config(const std::string &harness, bool dry_run,
     if (harness == "claude")
       config_path = h + "/.claude.json";
     else if (harness == "agy")
-      config_path = h + "/.gemini/antigravity/mcp_config.json";
+      config_path = h + "/.gemini/config/mcp_config.json";
     else
       throw std::runtime_error("unknown harness (expected claude|codex|agy): " +
                                harness);
@@ -223,6 +224,8 @@ int install_mcp_config(const std::string &harness, bool dry_run,
   std::filesystem::path p(config_path);
   if (p.has_parent_path())
     std::filesystem::create_directories(p.parent_path());
+  struct stat prev_st {};
+  bool has_prev_mode = stat(config_path.c_str(), &prev_st) == 0;
   std::string tmp = config_path + ".side2tmp";
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -230,6 +233,8 @@ int install_mcp_config(const std::string &harness, bool dry_run,
     if (!out)
       throw std::runtime_error("failed writing " + tmp);
   }
+  if (has_prev_mode)
+    chmod(tmp.c_str(), prev_st.st_mode & 0777);
   std::filesystem::rename(tmp, config_path);
   std::cout << "installed SIDE2 MCP server for " << harness << " -> "
             << config_path << "\n";

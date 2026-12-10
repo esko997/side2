@@ -978,7 +978,7 @@ void agent_status(Fixture &f) {
   }
   check(first_content == second_content, "hook-install is strictly idempotent");
 
-  // 3. Kitty Keyboard Protocol Ctrl+O encoding test (Claude Code / Codex TUI!)
+  // 3. Kitty Keyboard Protocol + Legacy Ctrl+O/W/U encoding test (Claude Code / Agy / readline!)
   {
     auto ksid = c.call<TerminalCreated>(
                      TerminalCreate{
@@ -986,13 +986,23 @@ void agent_status(Fixture &f) {
                          10,
                          f.root,
                          {"/bin/sh", "-c",
-                          "stty raw -echo; printf '\\033[>1uKITTY_READY\\r\\n'; "
-                          "dd bs=1 count=8 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\r\\n'; sleep 5"}})
+                          "stty raw -echo; printf '\\033[>5uKITTY_READY\\r\\n'; "
+                          "dd bs=1 count=24 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\r\\n'; "
+                          "printf '\\033[<uLEGACY_READY\\r\\n'; "
+                          "dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\r\\n'; sleep 5"}})
                     .session_id;
     see(c, "KITTY_READY");
     c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_O, 1, GHOSTTY_MODS_CTRL, "o"});
-    // Kitty protocol CSI 111 ; 5 u = 1b 5b 31 31 31 3b 35 75
-    see(c, "1b5b3131313b3575");
+    c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_W, 1, GHOSTTY_MODS_CTRL, "w"});
+    c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_U, 1, GHOSTTY_MODS_CTRL, "u"});
+    // Kitty CSI 111;5u + CSI 119;5u + CSI 117;5u
+    see(c, "1b5b3131313b35751b5b3131393b35751b5b3131373b3575");
+    see(c, "LEGACY_READY");
+    c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_O, 1, GHOSTTY_MODS_CTRL, "o"});
+    c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_W, 1, GHOSTTY_MODS_CTRL, "w"});
+    c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_U, 1, GHOSTTY_MODS_CTRL, "u"});
+    // Legacy Ctrl+O (0f), Ctrl+W (17), Ctrl+U (15)
+    see(c, "0f1715");
   }
 
   // 4. Fallback syntax highlighting for non-Tree-sitter languages (.py)
@@ -1015,23 +1025,29 @@ void agent_status(Fixture &f) {
           "fallback lexer highlights Python keywords/functions/comments/strings");
   }
 
-  // 5. mcp-install idempotency for claude and codex
+  // 5. mcp-install idempotency for claude, codex and agy
   {
     std::string m_claude = f.root + "/claude.json";
     std::string m_codex = f.root + "/codex.toml";
+    std::string m_agy = f.root + "/agy.json";
     check(run_cmd("\"" + f.daemon + "\" ctl mcp-install claude --config-path \"" +
                   m_claude + "\" >/dev/null 2>&1") == 0,
           "mcp-install claude");
     check(run_cmd("\"" + f.daemon + "\" ctl mcp-install codex --config-path \"" +
                   m_codex + "\" >/dev/null 2>&1") == 0,
           "mcp-install codex");
-    std::ifstream in_c(m_claude), in_x(m_codex);
-    std::ostringstream sc, sx;
+    check(run_cmd("\"" + f.daemon + "\" ctl mcp-install agy --config-path \"" +
+                  m_agy + "\" >/dev/null 2>&1") == 0,
+          "mcp-install agy");
+    std::ifstream in_c(m_claude), in_x(m_codex), in_a(m_agy);
+    std::ostringstream sc, sx, sa;
     sc << in_c.rdbuf();
     sx << in_x.rdbuf();
+    sa << in_a.rdbuf();
     check(sc.str().find("\"side2\"") != std::string::npos &&
-              sx.str().find("[mcp_servers.side2]") != std::string::npos,
-          "mcp-install wrote valid claude & codex entries");
+              sx.str().find("[mcp_servers.side2]") != std::string::npos &&
+              sa.str().find("\"side2\"") != std::string::npos,
+          "mcp-install wrote valid claude, codex & agy entries");
   }
 }
 

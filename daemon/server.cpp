@@ -55,6 +55,12 @@ class Server {
   std::map<SessionId, std::unique_ptr<HeldTerminal>> terminals;
   std::map<int, SessionId> masters;
   std::map<SessionId, TerminalExited> pending_exit;
+  struct DelayedInput {
+    uint64_t due_ms{};
+    SessionId sid;
+    std::string bytes;
+  };
+  std::vector<DelayedInput> delayed_inputs;
   void watch(int fd, uint32_t events, int op = EPOLL_CTL_MOD) {
     epoll_event e{};
     e.events = events;
@@ -153,6 +159,12 @@ class Server {
           flush_client_frames(c, true);
       }
     }
+  }
+  void drain_holder_pushes(HeldTerminal &t) {
+    if (!t.has_pending_pushes())
+      return;
+    auto res = t.drain_pushes();
+    apply_pump_result(t, res);
   }
   void apply_pump_result(HeldTerminal &t, HeldTerminal::PumpResult &res) {
     bool status_changed = false;
@@ -270,12 +282,17 @@ class Server {
             emit(TerminalStatusUpdate{sid, false, false, true, -1});
             emit(t.current_agent_status());
             return TerminalCreated{sid, std::move(initial)};
-          } else if constexpr (std::is_same_v<T, TerminalBlocksRead>)
-            return term(m.session_id).blocks(m.max_blocks);
-          else if constexpr (std::is_same_v<T, TerminalList>)
+          } else if constexpr (std::is_same_v<T, TerminalBlocksRead>) {
+            auto &t = term(m.session_id);
+            auto out = t.blocks(m.max_blocks);
+            drain_holder_pushes(t);
+            return out;
+          } else if constexpr (std::is_same_v<T, TerminalList>)
             return TerminalListing{list()};
           else if constexpr (std::is_same_v<T, TerminalAttach>) {
-            auto frame = term(m.session_id).attach(m.last_seen_generation);
+            auto &t = term(m.session_id);
+            drain_holder_pushes(t);
+            auto frame = t.attach(m.last_seen_generation);
             c.attached.insert(m.session_id);
             c.last_sent[m.session_id] = frame.generation;
             c.pending_frames.erase(m.session_id);
@@ -297,9 +314,12 @@ class Server {
               t.queue(m.bytes);
             arm(t);
             return Ack{};
-          } else if constexpr (std::is_same_v<T, TerminalScrollbackRead>)
-            return term(m.session_id).history(m);
-          else if constexpr (std::is_same_v<T, TerminalResize>) {
+          } else if constexpr (std::is_same_v<T, TerminalScrollbackRead>) {
+            auto &t = term(m.session_id);
+            auto out = t.history(m);
+            drain_holder_pushes(t);
+            return out;
+          } else if constexpr (std::is_same_v<T, TerminalResize>) {
             auto &t = term(m.session_id);
             if (t.resize(m))
               notify_frame(t);
@@ -463,6 +483,7 @@ class Server {
           } else if constexpr (std::is_same_v<T, AgentReport>) {
             auto &t = term(m.session_id);
             t.apply_agent_report(m);
+            drain_holder_pushes(t);
             const auto &ag = t.current_agent_status();
             emit(ag);
             if (ag.state == AgentState::Blocked && !t.attention) {
@@ -725,7 +746,10 @@ public:
           local.ready = true;
           return handle(local, message);
         },
-        [this](Message message) { emit(message); }, allow, std::move(script));
+        [this](Message message) { emit(message); }, allow, std::move(script),
+        [this](SessionId sid, std::string bytes, uint64_t delay_ms) {
+          delayed_inputs.push_back({now_ms() + delay_ms, sid, std::move(bytes)});
+        });
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
@@ -747,6 +771,29 @@ public:
   void run() {
     std::array<epoll_event, 64> events;
     while (running) {
+      if (!delayed_inputs.empty()) {
+        uint64_t now = now_ms();
+        std::vector<DelayedInput> due;
+        auto it = delayed_inputs.begin();
+        while (it != delayed_inputs.end()) {
+          if (it->due_ms <= now) {
+            due.push_back(std::move(*it));
+            it = delayed_inputs.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        for (auto &d : due) {
+          if (auto tit = terminals.find(d.sid);
+              tit != terminals.end() && tit->second->summary.alive) {
+            try {
+              tit->second->queue(d.bytes);
+              arm(*tit->second);
+            } catch (...) {
+            }
+          }
+        }
+      }
       bool any_pending = false;
       for (auto &[fd, c] : clients) {
         if (!c.pending_frames.empty() && !c.drop && !c.closing) {
@@ -758,6 +805,14 @@ public:
       int timeout = lsp->timeout();
       if (any_pending)
         timeout = timeout < 0 ? 16 : std::min(timeout, 16);
+      if (!delayed_inputs.empty()) {
+        uint64_t now = now_ms();
+        uint64_t soonest = delayed_inputs.front().due_ms;
+        for (const auto &d : delayed_inputs)
+          soonest = std::min(soonest, d.due_ms);
+        int wait_ms = soonest <= now ? 1 : int(std::min<uint64_t>(soonest - now, 1000));
+        timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
+      }
       int n = epoll_wait(loop.fd, events.data(), events.size(), timeout);
       if (n < 0 && errno == EINTR)
         continue;
