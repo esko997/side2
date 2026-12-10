@@ -1,5 +1,6 @@
 local d = side2.draw
 local windows, modules, helpers = {}, {}, {}
+local module_errors = {}
 local current, scope
 local ui = {}
 side2.ui = ui
@@ -32,11 +33,34 @@ local function load_module(path)
     return mod
 end
 local function invoke(p, name, ...)
-    local fn = modules[p.path][name]
-    if not fn or p.error then return end
+    local mod = modules[p.path]
+    local fn = mod and mod[name]
+    if not fn then return end
+    if p.runtime_error then return end
     local ok, result = pcall(fn, p.state, ...)
-    if not ok then p.error = tostring(result); return end
+    if not ok then
+        p.runtime_error = tostring(result)
+        p.error = p.runtime_error
+        return
+    end
     return result
+end
+
+function ui.inspect_info()
+    if not current then return {} end
+    local errs = {}
+    for _, p in pairs(current.panes or {}) do
+        if p.error then errs[#errs + 1] = {name = p.name, path = p.path, error = p.error} end
+    end
+    return {
+        hovered_pane = current.hovered_pane,
+        hovered_path = current.hovered_path,
+        hovered_hit = current.hovered_hit,
+        mouse_x = current.x or -1,
+        mouse_y = current.y or -1,
+        last_key = side2.keys and side2.keys.last_dispatch or nil,
+        errors = errs,
+    }
 end
 
 function ui.load(relpath)
@@ -89,6 +113,9 @@ function ui.hit(id, x, y, w, h)
     if rclicked then current.rclicked = nil end
     if dbl then current.dblclicked = nil end
     local hov = r.w > 0 and r.h > 0 and inside(r, current.x, current.y)
+    if hov then
+        current.hovered_hit = key
+    end
     return {
         hovered = hov,
         pressed = current.pressed == key,
@@ -109,6 +136,10 @@ function ui.mount(name, r, path)
     end
     current.order[#current.order + 1] = p
     p.rect = r
+    if r.w > 0 and r.h > 0 and inside(r, current.x or -1, current.y or -1) and name ~= "inspector" then
+        current.hovered_pane = name
+        current.hovered_path = path
+    end
     local _, _, _, _, depth = d.clip()
     d.push_clip(r.x, r.y, r.w, r.h)
     local parent = scope
@@ -120,8 +151,15 @@ function ui.mount(name, r, path)
     d.restore_clip(depth)
     if p.error then
         d.push_clip(r.x, r.y, r.w, r.h)
-        d.rect(r.x, r.y, r.w, r.h, 0x792f3cff, 4)
-        d.text(r.x + 5, r.y + 2, name .. "  " .. p.error, 0xffffffff)
+        local has_fallback = modules[p.path] and type(modules[p.path].draw) == "function" and not p.runtime_error
+        if has_fallback then
+            local bar_h = math.min(24, math.max(18, r.h))
+            d.rect(r.x + 2, r.y + 2, math.max(40, r.w - 4), bar_h, 0x8b2434ee, 4)
+            d.text(r.x + 8, r.y + 4, "Lua err (" .. name .. "): " .. tostring(p.error), 0xffffffff)
+        else
+            d.rect(r.x, r.y, r.w, r.h, 0x792f3cff, 4)
+            d.text(r.x + 5, r.y + 2, name .. "  " .. p.error, 0xffffffff)
+        end
         d.pop_clip()
     end
     return p.state, p.error
@@ -167,6 +205,9 @@ function side2_wrap(root)
         current = window(id)
         current.hits = {}
         current.order = {}
+        current.hovered_pane = nil
+        current.hovered_path = nil
+        current.hovered_hit = nil
         scope = nil
         for _, p in pairs(current.panes) do p.rect = nil end
         draw(s, w, h, id)
@@ -234,11 +275,26 @@ function side2_wrap(root)
     end
     root.on_reload = function(s)
         load_commands_and_user_overlay()
-        for path in pairs(modules) do modules[path] = load_module(path) end
+        for path, prev in pairs(modules) do
+            local fresh = load_module(path)
+            if fresh.error then
+                -- Keep last-working module live so UI stays interactive during syntax errors!
+                module_errors[path] = fresh.error
+                if not prev or not prev.draw then
+                    modules[path] = fresh
+                end
+            else
+                module_errors[path] = nil
+                modules[path] = fresh
+            end
+        end
         for _, w in pairs(windows) do
             for _, p in pairs(w.panes) do
-                p.error = modules[p.path].error
-                invoke(p, "on_reload")
+                p.runtime_error = nil
+                p.error = module_errors[p.path] or (modules[p.path] and modules[p.path].error)
+                if not p.error then
+                    invoke(p, "on_reload")
+                end
             end
         end
         if reload then reload(s) end

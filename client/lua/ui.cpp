@@ -135,8 +135,27 @@ enum Op {
   ConfigRead,
   ConfigWrite,
   SetCursorPos,
-  HostAllSpaces
+  HostAllSpaces,
+  HostAttention,
+  AstRange,
+  TermSend,
+  DiagnosticsList
 };
+const char *agent_state_str(AgentState s) {
+  switch (s) {
+  case AgentState::Unknown:
+    return "unknown";
+  case AgentState::Idle:
+    return "idle";
+  case AgentState::Working:
+    return "working";
+  case AgentState::Blocked:
+    return "blocked";
+  case AgentState::Exited:
+    return "exited";
+  }
+  return "unknown";
+}
 std::vector<Label> read_labels(lua_State *l, int idx) {
   std::vector<Label> out;
   if (!lua_istable(l, idx))
@@ -613,6 +632,45 @@ int binding(lua_State *l) {
       u.panes->follow = true;
       return 0;
     }
+    case AstRange: {
+      bool inner = lua_toboolean(l, 1) != 0;
+      auto &b = ws.buffer;
+      auto r = std::get<BufferRange>(
+          ws.request(BufferAstRange{b.buffer_id, b.cursor_byte_offset, inner}));
+      if (!r.found) {
+        lua_pushnil(l);
+        return 1;
+      }
+      lua_pushnumber(l, r.start_byte);
+      lua_pushnumber(l, r.end_byte);
+      return 2;
+    }
+    case TermSend: {
+      SessionId sid{uint64_t(luaL_checkinteger(l, 1))};
+      auto text = str(l, 2);
+      if (sid.value && !text.empty())
+        ws.request(TerminalInputBytes{sid, std::move(text)});
+      return 0;
+    }
+    case DiagnosticsList: {
+      lua_newtable(l);
+      for (size_t i = 0; i < ws.diagnostics.items.size(); ++i) {
+        const auto &d = ws.diagnostics.items[i];
+        lua_newtable(l);
+        lua_pushinteger(l, d.line);
+        lua_setfield(l, -2, "line");
+        lua_pushinteger(l, d.col);
+        lua_setfield(l, -2, "col");
+        lua_pushinteger(l, d.severity);
+        lua_setfield(l, -2, "severity");
+        push(l, d.message);
+        lua_setfield(l, -2, "message");
+        push(l, ws.buffer.path);
+        lua_setfield(l, -2, "path");
+        lua_rawseti(l, -2, int(i + 1));
+      }
+      return 1;
+    }
     case BufferText:
       push(l, ws.buffer.text);
       lua_pushnumber(l, ws.buffer.cursor_byte_offset);
@@ -711,6 +769,17 @@ int binding(lua_State *l) {
             lua_setfield(l, -2, "unread");
             lua_pushinteger(l, st.exit_status);
             lua_setfield(l, -2, "exit_status");
+            if (auto ag = wptr->agent_statuses.find(sid);
+                ag != wptr->agent_statuses.end()) {
+              push(l, agent_state_str(ag->second.state));
+              lua_setfield(l, -2, "agent_state");
+              push(l, ag->second.detail);
+              lua_setfield(l, -2, "agent_detail");
+              push(l, ag->second.harness);
+              lua_setfield(l, -2, "agent_harness");
+              push(l, ag->second.source);
+              lua_setfield(l, -2, "agent_source");
+            }
             lua_rawseti(l, -2, int(sid.value));
           }
           lua_setfield(l, -2, "statuses");
@@ -730,6 +799,114 @@ int binding(lua_State *l) {
         push_host_entry(++idx, h.id, h.label, st, h.active,
                         u.hosts->workspace_for(h.id));
       }
+      return 1;
+    }
+    case HostAttention: {
+      lua_newtable(l);
+      int idx = 0;
+      auto scan_host = [&](const std::string &hid, const std::string &hlabel,
+                           Workspace *wptr) {
+        if (!wptr)
+          return;
+        // 1. Pending MCP ask_user prompts (highest priority)
+        for (const auto &pr : wptr->prompts) {
+          lua_newtable(l);
+          push(l, "prompt");
+          lua_setfield(l, -2, "kind");
+          push(l, hid);
+          lua_setfield(l, -2, "host_id");
+          push(l, hlabel);
+          lua_setfield(l, -2, "host_label");
+          lua_pushnumber(l, pr.prompt_id);
+          lua_setfield(l, -2, "prompt_id");
+          lua_pushnumber(l, pr.prompt_epoch);
+          lua_setfield(l, -2, "prompt_epoch");
+          push(l, pr.question);
+          lua_setfield(l, -2, "title");
+          lua_newtable(l);
+          for (size_t oi = 0; oi < pr.options.size(); ++oi) {
+            push(l, pr.options[oi]);
+            lua_rawseti(l, -2, int(oi + 1));
+          }
+          lua_setfield(l, -2, "options");
+          lua_rawseti(l, -2, ++idx);
+        }
+        // 2. Blocked / attention terminals across all spaces on this host
+        for (const auto &tab : wptr->space_state.tabs) {
+          for (const auto &node : tab.nodes) {
+            if (node.is_split || node.kind != PaneKind::Terminal ||
+                !node.session_id.value)
+              continue;
+            auto sid = node.session_id;
+            auto ag_it = wptr->agent_statuses.find(sid);
+            auto st_it = wptr->statuses.find(sid);
+            bool blocked = ag_it != wptr->agent_statuses.end() &&
+                           ag_it->second.state == AgentState::Blocked;
+            bool attn = (st_it != wptr->statuses.end() && st_it->second.attention) ||
+                        wptr->attention.contains(sid);
+            bool failed_exit = st_it != wptr->statuses.end() &&
+                               !st_it->second.alive &&
+                               st_it->second.exit_status > 0;
+            if (blocked || attn || failed_exit) {
+              lua_newtable(l);
+              push(l, blocked ? "blocked" : failed_exit ? "failed" : "attention");
+              lua_setfield(l, -2, "kind");
+              push(l, hid);
+              lua_setfield(l, -2, "host_id");
+              push(l, hlabel);
+              lua_setfield(l, -2, "host_label");
+              lua_pushnumber(l, tab.space_id.value);
+              lua_setfield(l, -2, "space_id");
+              lua_pushnumber(l, tab.tab_id.value);
+              lua_setfield(l, -2, "tab_id");
+              lua_pushnumber(l, sid.value);
+              lua_setfield(l, -2, "session_id");
+              push(l, tab.title);
+              lua_setfield(l, -2, "title");
+              if (ag_it != wptr->agent_statuses.end()) {
+                push(l, agent_state_str(ag_it->second.state));
+                lua_setfield(l, -2, "agent_state");
+                push(l, ag_it->second.detail);
+                lua_setfield(l, -2, "detail");
+                push(l, ag_it->second.harness);
+                lua_setfield(l, -2, "harness");
+              } else if (failed_exit) {
+                push(l, "Exit status " + std::to_string(st_it->second.exit_status));
+                lua_setfield(l, -2, "detail");
+              }
+              lua_rawseti(l, -2, ++idx);
+            }
+          }
+        }
+        // 3. Pending diff proposals on active buffer of this host
+        if (!wptr->proposals.proposals.empty()) {
+          size_t hunks = 0;
+          for (const auto &p : wptr->proposals.proposals)
+            hunks += p.hunks.size();
+          if (hunks > 0) {
+            lua_newtable(l);
+            push(l, "proposal");
+            lua_setfield(l, -2, "kind");
+            push(l, hid);
+            lua_setfield(l, -2, "host_id");
+            push(l, hlabel);
+            lua_setfield(l, -2, "host_label");
+            lua_pushnumber(l, wptr->proposals.buffer_id.value);
+            lua_setfield(l, -2, "buffer_id");
+            push(l, wptr->buffer.path.empty() ? "Buffer" : wptr->buffer.path);
+            lua_setfield(l, -2, "title");
+            push(l, std::to_string(hunks) + " pending diff hunk(s)");
+            lua_setfield(l, -2, "detail");
+            lua_rawseti(l, -2, ++idx);
+          }
+        }
+      };
+      if (!u.hosts) {
+        scan_host("local", "Local", &ws);
+        return 1;
+      }
+      for (const auto &h : u.hosts->list())
+        scan_host(h.id, h.label, u.hosts->workspace_for(h.id));
       return 1;
     }
     case WinOpen: {
@@ -1237,6 +1414,20 @@ int binding(lua_State *l) {
       lua_setfield(l, -2, "alive");
       lua_pushinteger(l, it != ws.statuses.end() ? it->second.exit_status : -1);
       lua_setfield(l, -2, "exit_status");
+      if (auto ag = ws.agent_statuses.find(sid);
+          ag != ws.agent_statuses.end()) {
+        push(l, agent_state_str(ag->second.state));
+        lua_setfield(l, -2, "agent_state");
+        push(l, ag->second.detail);
+        lua_setfield(l, -2, "agent_detail");
+        push(l, ag->second.harness);
+        lua_setfield(l, -2, "agent_harness");
+        push(l, ag->second.source);
+        lua_setfield(l, -2, "agent_source");
+      } else {
+        push(l, "unknown");
+        lua_setfield(l, -2, "agent_state");
+      }
       return 1;
     }
     case HostList: {
@@ -1551,7 +1742,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"scrollback", Scrollback},
          {"blocks", Blocks},
          {"copy", CopySel},
-         {"paste", PasteClip}});
+         {"paste", PasteClip},
+         {"send", TermSend}});
   table(L, this, "clipboard", {{"get", ClipGet}, {"set", ClipSet}});
   table(L, this, "fs", {{"list", FsList}});
   table(L, this, "system",
@@ -1589,7 +1781,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"select", HostSelect},
          {"reconnect", HostReconnect},
          {"active_label", HostActiveLabel},
-         {"all_spaces", HostAllSpaces}});
+         {"all_spaces", HostAllSpaces},
+         {"attention_items", HostAttention}});
   table(L, this, "editor",
         {{"jump", Jump},
          {"is_file", RegularFile},
@@ -1600,6 +1793,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"definition", DefinitionOp},
          {"complete", Complete},
          {"ast_move", AstMove},
+         {"ast_range", AstRange},
          {"snapshot", BufferText},
          {"replace", Replace},
          {"set_cursor", SetCursorPos},
@@ -1651,6 +1845,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"prompt", GetPrompt},
          {"answer", AnswerPrompt},
          {"search", SearchOp},
+         {"diagnostics", DiagnosticsList},
          {"info", Info}});
   lua_setglobal(L, "side2");
   namespace fs = std::filesystem;

@@ -224,21 +224,32 @@ end
 
 function keys.dispatch(ev, root_state)
     local norm = event_chord(ev)
-    local list = bindings[norm]
-    if not list then return false end
+    local pretty = keys.format_event(ev) or norm
     local focus = side2.state and side2.state.focus() or "editor"
+    local list = bindings[norm]
+    if not list then
+        keys.last_dispatch = {chord = pretty, command = "(unbound)", when = focus, handled = false}
+        return false
+    end
     for _, want in ipairs({focus, "global"}) do
         for i = #list, 1, -1 do
             local b = list[i]
             if b.when == want then
                 if type(b.target) == "function" then
-                    if b.target(root_state, ev) ~= false then return true end
+                    if b.target(root_state, ev) ~= false then
+                        keys.last_dispatch = {chord = pretty, command = "<fn>", when = want, handled = true}
+                        return true
+                    end
                 elseif type(b.target) == "string" then
-                    if commands.run(b.target, root_state) then return true end
+                    if commands.run(b.target, root_state) then
+                        keys.last_dispatch = {chord = pretty, command = b.target, when = want, handled = true}
+                        return true
+                    end
                 end
             end
         end
     end
+    keys.last_dispatch = {chord = pretty, command = "(unhandled)", when = focus, handled = false}
     return false
 end
 

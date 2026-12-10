@@ -4,6 +4,9 @@
 #include <string_view>
 #include <vector>
 
+namespace side2 {
+int side2_hold_main(int argc, char **argv);
+}
 int side2_daemon_main(int argc, char **argv);
 int side2_ctl_main(int argc, char **argv);
 #ifdef SIDE2_BUILD_CLIENT
@@ -16,6 +19,7 @@ void print_help() {
       << "SIDE2 — unified daemon, CLI, and GUI binary\n\n"
       << "Usage:\n"
       << "  side2d [daemon] [opts...]        Run headless daemon (default)\n"
+      << "  side2d hold [opts...] -- <cmd>   Run detached terminal holder\n"
       << "  side2d ui [launch] [--gui] ...   Launch Vulkan desktop client\n"
       << "  side2d ctl <subcmd> ...          Run CLI / MCP / SSH bridge\n"
       << "  side2d connect | mcp | status | space | tab | run | read | send | "
@@ -28,7 +32,8 @@ void print_help() {
 bool is_ctl_subcmd(std::string_view s) {
   return s == "connect" || s == "mcp" || s == "status" || s == "space" ||
          s == "tab" || s == "run" || s == "read" || s == "send" ||
-         s == "interrupt" || s == "register-session" || s == "term-list" ||
+         s == "interrupt" || s == "register-session" || s == "report-agent" ||
+         s == "wait" || s == "hook-install" || s == "term-list" ||
          s == "term-new" || s == "buf-list" || s == "buf-open";
 }
 } // namespace
@@ -50,6 +55,13 @@ int main(int argc, char **argv) {
   if (cmd == "--help" || cmd == "-h" || cmd == "help") {
     print_help();
     return 0;
+  }
+  if (cmd == "hold") {
+    std::vector<char *> fwd;
+    fwd.push_back(argv[0]);
+    for (int i = 2; i < argc; ++i)
+      fwd.push_back(argv[i]);
+    return side2::side2_hold_main(int(fwd.size()), fwd.data());
   }
   if (cmd == "daemon") {
     std::vector<char *> fwd;

@@ -31,6 +31,12 @@ void Workspace::init_connection() {
                       "running? restart side2d): ") +
           e.what());
     }
+    try {
+      auto agents = std::get<AgentStatusListing>(request(AgentStatusList{}));
+      for (auto &a : agents.items)
+        agent_statuses[a.session_id] = std::move(a);
+    } catch (...) {
+    }
   } catch (...) {
     if (reader.joinable()) {
       shutdown(socket.fd, SHUT_RDWR);

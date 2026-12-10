@@ -34,7 +34,8 @@ std::string display_string(GhosttyString s) {
 }
 } // namespace
 Terminal::Terminal(SessionId id, const TerminalCreate &args, DaemonId daemon,
-                   const std::string &socket) {
+                   const std::string &socket)
+    : agent_status(id) {
   dimensions(args.cols, args.rows);
   auto argv = args.argv;
   if (argv.empty()) {
@@ -52,6 +53,18 @@ Terminal::Terminal(SessionId id, const TerminalCreate &args, DaemonId daemon,
   }
   command.push_back(nullptr);
   summary = {id, args.cols, args.rows, true, -1, {0}};
+  {
+    std::string exe = argv.front();
+    auto slash = exe.rfind('/');
+    if (slash != std::string::npos)
+      exe = exe.substr(slash + 1);
+    if (exe.find("claude") != std::string::npos)
+      agent_status.set_identity("claude", "");
+    else if (exe.find("codex") != std::string::npos)
+      agent_status.set_identity("codex", "");
+    else if (exe == "agy" || exe.find("antigravity") != std::string::npos)
+      agent_status.set_identity("agy", "");
+  }
   try {
     ok(ghostty_terminal_new(nullptr, &vt, args.cols, args.rows));
     ok(ghostty_render_state_new(nullptr, &render));
@@ -336,6 +349,8 @@ Row Terminal::read_render_row(uint32_t y) {
   return row;
 }
 void Terminal::feed(std::span<const uint8_t> bytes) {
+  for (const auto &rep : osc7501.feed(summary.session_id, bytes))
+    agent_status.apply_report(rep);
   ghostty_terminal_vt_write(vt, bytes.data(), bytes.size());
 }
 std::optional<TerminalFrame> Terminal::capture() {
@@ -393,6 +408,7 @@ std::optional<TerminalFrame> Terminal::capture() {
     }
   }
   ok(ghostty_render_state_clean(render));
+  agent_status.observe_frame(screen);
   ring.push_back(delta);
   if (ring.size() > 32)
     ring.pop_front();

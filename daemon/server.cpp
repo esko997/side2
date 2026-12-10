@@ -1,3 +1,4 @@
+#include "daemon/holder.hpp"
 #include "daemon/lsp.hpp"
 #include "daemon/mcp.hpp"
 #include "daemon/search.hpp"
@@ -41,7 +42,8 @@ class Server {
   Store store;
   Search search;
   Watcher watcher;
-  std::string path;
+  std::string path, state_dir;
+  bool use_holders{true};
   Fd socket_lock, listener, loop, signals;
   bool bound{}, running{true};
   DaemonId id;
@@ -50,7 +52,7 @@ class Server {
   std::unique_ptr<Lsp> lsp;
   std::unique_ptr<Mcp> mcp;
   uint64_t next_client{};
-  std::map<SessionId, std::unique_ptr<Terminal>> terminals;
+  std::map<SessionId, std::unique_ptr<HeldTerminal>> terminals;
   std::map<int, SessionId> masters;
   std::map<SessionId, TerminalExited> pending_exit;
   void watch(int fd, uint32_t events, int op = EPOLL_CTL_MOD) {
@@ -92,7 +94,7 @@ class Server {
         enqueue(c, blob);
       }
   }
-  Terminal &term(SessionId sid) {
+  HeldTerminal &term(SessionId sid) {
     auto it = terminals.find(sid);
     if (it == terminals.end())
       throw Problem(ErrorCode::Missing, "unknown terminal");
@@ -104,9 +106,9 @@ class Server {
       out.push_back(t->summary);
     return out;
   }
-  void arm(Terminal &t) {
-    if (t.master.fd >= 0)
-      watch(t.master.fd, EPOLLIN | (t.wants_write() ? EPOLLOUT : 0u));
+  void arm(HeldTerminal &t) {
+    if (t.fd.fd >= 0)
+      watch(t.fd.fd, EPOLLIN | (t.wants_write() ? EPOLLOUT : 0u));
   }
   static uint64_t now_ms() {
     return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -142,33 +144,49 @@ class Server {
     }
     c.last_frame_ms = now;
   }
-  void publish(Terminal &t) {
-    bool status_changed = false;
-    if (auto frame = t.capture()) {
-      auto sid = t.summary.session_id;
-      for (auto &[fd, c] : clients) {
-        if (c.ready && !c.drop && !c.bridge && c.attached.contains(sid)) {
-          c.pending_frames.insert(sid);
-          if (c.queued == 0)
-            flush_client_frames(c, true);
-        }
+  void notify_frame(HeldTerminal &t) {
+    auto sid = t.summary.session_id;
+    for (auto &[fd, c] : clients) {
+      if (c.ready && !c.drop && !c.bridge && c.attached.contains(sid)) {
+        c.pending_frames.insert(sid);
+        if (c.queued == 0)
+          flush_client_frames(c, true);
       }
+    }
+  }
+  void apply_pump_result(HeldTerminal &t, HeldTerminal::PumpResult &res) {
+    bool status_changed = false;
+    auto sid = t.summary.session_id;
+    if (res.frame_updated) {
+      notify_frame(t);
       if (!t.unread) {
         t.unread = true;
         status_changed = true;
       }
     }
-    for (auto &s : t.take_signals()) {
-      emit(s, t.summary.session_id);
+    for (auto &s : res.signals) {
+      emit(s, sid);
       if ((s.kind == SignalKind::Notification || s.kind == SignalKind::Bell) &&
           !t.attention) {
         t.attention = true;
         status_changed = true;
       }
     }
+    if (res.agent_updated) {
+      const auto &ag = t.current_agent_status();
+      emit(ag);
+      if (ag.state == AgentState::Blocked && !t.attention) {
+        t.attention = true;
+        status_changed = true;
+      }
+    }
+    if (res.exited) {
+      emit(*res.exited, sid);
+      status_changed = true;
+    }
     if (status_changed)
-      emit(TerminalStatusUpdate{t.summary.session_id, t.attention, t.unread,
-                                t.summary.alive, t.summary.exit_status});
+      emit(TerminalStatusUpdate{sid, t.attention, t.unread, t.summary.alive,
+                                t.summary.exit_status});
   }
   void publish_proposals(BufferId id) {
     emit(ProposalsUpdated{store.listing(id)});
@@ -235,15 +253,22 @@ class Server {
             if (terminals.size() >= 128)
               throw Problem(ErrorCode::Limit, "terminal limit reached");
             SessionId sid{next_session++};
-            auto obj = std::make_unique<Terminal>(sid, m, id, path);
+            std::unique_ptr<HeldTerminal> obj;
+            if (use_holders)
+              obj = HeldTerminal::spawn_held(sid, m, id, path,
+                                             state_dir + "/holders");
+            else
+              obj = std::make_unique<HeldTerminal>(
+                  std::make_unique<Terminal>(sid, m, id, path));
             auto &t = *obj;
-            watch(t.master.fd, EPOLLIN, EPOLL_CTL_ADD);
-            masters.emplace(t.master.fd, sid);
+            watch(t.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
+            masters.emplace(t.fd.fd, sid);
             terminals.emplace(sid, std::move(obj));
             auto initial = t.attach({});
             c.attached.insert(sid);
             c.last_sent[sid] = initial.generation;
             emit(TerminalStatusUpdate{sid, false, false, true, -1});
+            emit(t.current_agent_status());
             return TerminalCreated{sid, std::move(initial)};
           } else if constexpr (std::is_same_v<T, TerminalBlocksRead>)
             return term(m.session_id).blocks(m.max_blocks);
@@ -270,23 +295,29 @@ class Server {
               t.paste(m.utf8);
             else
               t.queue(m.bytes);
-            t.flush();
             arm(t);
             return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalScrollbackRead>)
             return term(m.session_id).history(m);
           else if constexpr (std::is_same_v<T, TerminalResize>) {
             auto &t = term(m.session_id);
-            t.resize(m);
-            publish(t);
+            if (t.resize(m))
+              notify_frame(t);
+            arm(t);
             return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalClose>) {
             auto &t = term(m.session_id);
             if (m.signal < 0 || m.signal >= NSIG)
               throw Problem(ErrorCode::Invalid, "invalid signal");
-            if (t.summary.alive)
+            if (t.summary.alive) {
               t.send_signal(m.signal ? m.signal : SIGHUP);
-            else {
+              arm(t);
+            } else {
+              if (t.fd.fd >= 0) {
+                epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
+                masters.erase(t.fd.fd);
+              }
+              t.close_holder();
               for (auto &[fd, p] : clients)
                 p.attached.erase(m.session_id);
               terminals.erase(m.session_id);
@@ -337,6 +368,9 @@ class Server {
             auto &b = store.get(m.buffer_id);
             return BufferOffset{b.buffer_rev,
                                 store.syntax(m.buffer_id).move(b, m)};
+          } else if constexpr (std::is_same_v<T, BufferAstRange>) {
+            auto &b = store.get(m.buffer_id);
+            return store.syntax(m.buffer_id).function_range(b, m);
           } else if constexpr (std::is_same_v<T, BufferPosition>) {
             return store.position(m);
           } else if constexpr (std::is_same_v<T, BufferUndo> ||
@@ -420,7 +454,29 @@ class Server {
           } else if constexpr (std::is_same_v<T, TerminalSessionRegister>) {
             if (store.register_terminal_session(m))
               emit(WorkspaceStateUpdated{store.workspace()});
+            if (auto it = terminals.find(m.session_id); it != terminals.end()) {
+              it->second->set_agent_identity(m.harness, m.external_session_id);
+              arm(*it->second);
+              emit(it->second->current_agent_status());
+            }
             return Ack{};
+          } else if constexpr (std::is_same_v<T, AgentReport>) {
+            auto &t = term(m.session_id);
+            t.apply_agent_report(m);
+            const auto &ag = t.current_agent_status();
+            emit(ag);
+            if (ag.state == AgentState::Blocked && !t.attention) {
+              t.attention = true;
+              emit(TerminalStatusUpdate{t.summary.session_id, true, t.unread,
+                                        t.summary.alive,
+                                        t.summary.exit_status});
+            }
+            return ag;
+          } else if constexpr (std::is_same_v<T, AgentStatusList>) {
+            AgentStatusListing out;
+            for (auto &[sid, t] : terminals)
+              out.items.push_back(t->current_agent_status());
+            return out;
           } else if constexpr (std::is_same_v<T, TerminalClearFlags>) {
             auto &t = term(m.session_id);
             if (t.attention || t.unread) {
@@ -533,37 +589,40 @@ class Server {
     watch(fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
     clients.emplace(fd, Client{std::move(s), ++next_client});
   }
-  void finish(Terminal &t) {
+  void finish(HeldTerminal &t) {
     auto sid = t.summary.session_id;
     auto it = pending_exit.find(sid);
-    if (t.master.fd >= 0 || it == pending_exit.end())
+    if (t.fd.fd >= 0 || it == pending_exit.end())
       return;
-    t.summary.alive = false;
-    t.summary.exit_status = it->second.term_signal
-                                ? 128 + it->second.term_signal
-                                : it->second.exit_code;
+    int32_t exit_status = it->second.term_signal ? 128 + it->second.term_signal
+                                                 : it->second.exit_code;
+    t.mark_local_exited(exit_status);
     emit(it->second, sid);
-    emit(TerminalStatusUpdate{sid, t.attention, t.unread, false,
-                              t.summary.exit_status});
+    emit(TerminalStatusUpdate{sid, t.attention, t.unread, false, exit_status});
+    emit(t.current_agent_status());
     pending_exit.erase(it);
   }
   void handle_pty(int fd, uint32_t events) {
-    auto &t = term(masters.at(fd));
+    auto sid = masters.at(fd);
+    auto &t = term(sid);
     if (events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
-      uint8_t data[16384];
-      auto n = read(fd, data, sizeof data);
-      if (n > 0) {
-        t.feed({data, size_t(n)});
-        publish(t);
-      } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+      auto res = t.pump_read();
+      apply_pump_result(t, res);
+      if (res.eof) {
+        epoll_ctl(loop.fd, EPOLL_CTL_DEL, fd, nullptr);
         masters.erase(fd);
-        t.master = Fd{};
-        finish(t);
+        if (!t.is_held())
+          finish(t);
         return;
       }
     }
-    if (events & EPOLLOUT)
-      t.flush();
+    if ((events & EPOLLOUT) && t.fd.fd >= 0) {
+      if (!t.pump_write()) {
+        epoll_ctl(loop.fd, EPOLL_CTL_DEL, fd, nullptr);
+        masters.erase(fd);
+        return;
+      }
+    }
     arm(t);
   }
   void handle_signal() {
@@ -579,8 +638,8 @@ class Server {
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
       lsp->reaped(pid);
       for (auto &[sid, t] : terminals)
-        if (t->pid == pid) {
-          t->pid = -1;
+        if (t->local_pid() == pid) {
+          t->clear_local_pid();
           pending_exit[sid] =
               TerminalExited{sid, WIFEXITED(status) ? WEXITSTATUS(status) : -1,
                              WIFSIGNALED(status) ? WTERMSIG(status) : 0};
@@ -589,12 +648,43 @@ class Server {
         }
     }
   }
+  void recover_holders() {
+    if (!use_holders)
+      return;
+    std::filesystem::path hdir = std::filesystem::path(state_dir) / "holders";
+    std::error_code ec;
+    if (!std::filesystem::exists(hdir, ec))
+      return;
+    for (auto &entry : std::filesystem::directory_iterator(hdir, ec)) {
+      auto name = entry.path().filename().string();
+      if (!name.starts_with("term-") || !name.ends_with(".sock"))
+        continue;
+      auto id_str = name.substr(5, name.size() - 10);
+      uint64_t raw_id = 0;
+      try {
+        raw_id = std::stoull(id_str);
+      } catch (...) {
+        continue;
+      }
+      if (!raw_id)
+        continue;
+      SessionId sid{raw_id};
+      if (auto ht = HeldTerminal::reconnect_held(sid, entry.path().string())) {
+        next_session = std::max(next_session, raw_id + 1);
+        int hfd = ht->fd.fd;
+        watch(hfd, EPOLLIN, EPOLL_CTL_ADD);
+        masters.emplace(hfd, sid);
+        terminals.emplace(sid, std::move(ht));
+      }
+    }
+  }
 
 public:
   Server(std::string socket_path, std::string state,
          std::map<std::string, std::string> commands, bool allow,
-         std::string script)
-      : store(std::move(state)), path(std::move(socket_path)) {
+         std::string script, bool holders = true)
+      : store(state), path(std::move(socket_path)), state_dir(std::move(state)),
+        use_holders(holders) {
     sys_check(getrandom(&id.value, sizeof id.value, 0) == sizeof id.value,
               "daemon id");
     auto address_ = address(path);
@@ -639,6 +729,7 @@ public:
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
+    recover_holders();
     for (auto &b : store.list())
       if (!b.path.empty()) {
         try {
@@ -715,6 +806,8 @@ int main(int argc, char **argv) {
     std::map<std::string, std::string> commands{
         {"cpp", "clangd -j=2 --log=error"}, {"lua", "lua-language-server"}};
     bool allow = false;
+    bool holders = !(getenv("SIDE2_NO_HOLDERS") &&
+                     std::string_view(getenv("SIDE2_NO_HOLDERS")) == "1");
     std::string script = "lua/daemon/init.lua";
     if (auto env = getenv("SIDE2_DAEMON_LUA"))
       script = env;
@@ -747,6 +840,14 @@ int main(int argc, char **argv) {
         allow = true;
         continue;
       }
+      if (opt == "--no-holders") {
+        holders = false;
+        continue;
+      }
+      if (opt == "--holders") {
+        holders = true;
+        continue;
+      }
       if (i + 1 >= argc)
         throw std::runtime_error("expected path");
       if (opt == "--socket")
@@ -768,7 +869,7 @@ int main(int argc, char **argv) {
                      "mask signals");
     side2::Server server(std::filesystem::absolute(path),
                          std::filesystem::absolute(state), std::move(commands),
-                         allow, script);
+                         allow, script, holders);
     server.run();
     return 0;
   } catch (const std::exception &e) {

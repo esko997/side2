@@ -222,4 +222,39 @@ uint64_t Syntax::move(const BufferSnapshot &b, const BufferAstMove &m) const {
   }
   return ts_node_is_null(node) ? pos : ts_node_start_byte(node);
 }
+BufferRange Syntax::function_range(const BufferSnapshot &b,
+                                   const BufferAstRange &req) const {
+  BufferRange out{b.buffer_rev, 0, 0, false};
+  if (!tree)
+    return out;
+  uint32_t pos = std::min<uint64_t>(req.cursor_byte, b.text.size());
+  TSNode node = ts_node_named_descendant_for_byte_range(ts_tree_root_node(tree),
+                                                        pos, pos);
+  while (!ts_node_is_null(node)) {
+    std::string_view t = ts_node_type(node);
+    if (t == "function_definition" || t == "function_declaration" ||
+        t == "lambda_expression" || t == "method_definition") {
+      uint32_t s = ts_node_start_byte(node);
+      uint32_t e = ts_node_end_byte(node);
+      if (req.inner) {
+        TSNode body = field(node, "body");
+        if (!ts_node_is_null(body)) {
+          s = ts_node_start_byte(body);
+          e = ts_node_end_byte(body);
+          if (e > s + 1 && s < b.text.size() && e <= b.text.size() &&
+              b.text[s] == '{' && b.text[e - 1] == '}') {
+            ++s;
+            --e;
+          }
+        }
+      }
+      out.start_byte = s;
+      out.end_byte = e;
+      out.found = true;
+      return out;
+    }
+    node = ts_node_parent(node);
+  }
+  return out;
+}
 } // namespace side2

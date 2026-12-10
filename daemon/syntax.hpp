@@ -22,5 +22,7 @@ public:
                               uint32_t count) const;
   std::vector<Definition> definitions(std::string_view text) const;
   uint64_t move(const BufferSnapshot &, const BufferAstMove &) const;
+  BufferRange function_range(const BufferSnapshot &,
+                             const BufferAstRange &) const;
 };
 } // namespace side2

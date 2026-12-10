@@ -14,7 +14,7 @@ def run_gate(name, desktop, daemon, root):
     with tempfile.TemporaryDirectory(dir=".", prefix=".side2-gpu-") as tmp:
         tmp = Path(tmp).resolve()
         sock = tmp / "run/s"
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", SIDE2_ROOT=str(root), SIDE2_GATE_DIR=str(tmp))
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", SIDE2_ROOT=str(root), SIDE2_GATE_DIR=str(tmp), SIDE2_NO_HOLDERS="1")
         if name=="lsp_ui": env["SIDE2_LSP_MAP"]="cpp="+str(root/"tests/mock_lsp.py")
         if name=="shader_effects": env["SIDE2_SCALE"]="1.0"
         proc = subprocess.Popen([daemon, "--socket", sock, "--state-dir", tmp/"state"], env=env,cwd=tmp)

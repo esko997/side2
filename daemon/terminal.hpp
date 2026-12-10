@@ -1,4 +1,5 @@
 #pragma once
+#include "daemon/agent_status.hpp"
 #include "shared/io.hpp"
 #include <deque>
 #include <ghostty/vt.h>
@@ -14,6 +15,8 @@ class Terminal {
   GhosttyKeyEvent event{};
   TerminalFrame screen;
   std::deque<TerminalFrame> ring;
+  Osc7501Scanner osc7501;
+  AgentStatusTracker agent_status;
   struct CommandBlock {
     Generation start, end;
     std::optional<Generation> input_start, output_start;
@@ -55,5 +58,16 @@ public:
   bool wants_write() const { return !input.empty(); }
   void flush();
   void send_signal(int sig);
+  void apply_agent_report(const AgentReport &r) {
+    agent_status.apply_report(r);
+  }
+  void set_agent_identity(std::string harness, std::string ext_id) {
+    agent_status.set_identity(std::move(harness), std::move(ext_id));
+  }
+  void mark_exited() { agent_status.set_alive(false); }
+  const AgentStatusUpdate &current_agent_status() const {
+    return agent_status.status();
+  }
+  bool take_agent_status_changed() { return agent_status.take_changed(); }
 };
 } // namespace side2

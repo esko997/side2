@@ -39,8 +39,9 @@ def main(daemon_path):
         tmp = Path(td)
         sock = tmp / "run/side2.sock"
         state = tmp / "state"
+        env = dict(os.environ, SIDE2_NO_HOLDERS="1")
 
-        proc = subprocess.Popen([str(daemon), "--socket", str(sock), "--state-dir", str(state)], cwd=tmp)
+        proc = subprocess.Popen([str(daemon), "--socket", str(sock), "--state-dir", str(state)], cwd=tmp, env=env)
         try:
             wait_sock(sock)
             # 1. Space CRUD
@@ -134,7 +135,7 @@ def main(daemon_path):
             # 5. SIGKILL daemon and restart: Spaces + Agent tab must survive!
             proc.send_signal(signal.SIGKILL)
             proc.wait(timeout=5)
-            proc = subprocess.Popen([str(daemon), "--socket", str(sock), "--state-dir", str(state)], cwd=tmp)
+            proc = subprocess.Popen([str(daemon), "--socket", str(sock), "--state-dir", str(state)], cwd=tmp, env=env)
             wait_sock(sock)
             ls_after = run_ctl(ctl, sock, "space", "ls")
             tabs_after = run_ctl(ctl, sock, "tab", "ls", "--space", sp1)

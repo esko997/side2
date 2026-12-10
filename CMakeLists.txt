@@ -52,8 +52,9 @@ target_include_directories(side2_shared PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${
 
 add_executable(side2d
   tools/side2_unified.cpp
-  daemon/server.cpp daemon/store.cpp daemon/terminal.cpp daemon/syntax.cpp
-  daemon/search.cpp daemon/watcher.cpp daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
+  daemon/server.cpp daemon/store.cpp daemon/terminal.cpp daemon/agent_status.cpp
+  daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
+  daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
   tools/side2ctl.cpp tools/mcp_bridge.cpp)
 target_compile_definitions(side2d PRIVATE SIDE2_UNIFIED_BINARY=1)
 
@@ -86,10 +87,10 @@ if(BUILD_TESTING)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 40 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
   endforeach()
-  add_executable(side2_daemon_tests tests/daemon_tests.cpp)
+  add_executable(side2_daemon_tests tests/daemon_tests.cpp daemon/agent_status.cpp)
   target_link_libraries(side2_daemon_tests PRIVATE side2_shared)
   add_dependencies(side2_daemon_tests side2d)
-  foreach(suite lsp proposals_and_disk search codec terminal buffers reconnect lag undo_redo syntax spaces pass_a)
+  foreach(suite lsp proposals_and_disk search codec terminal buffers reconnect lag undo_redo syntax spaces pass_a agent_status holder_survives_restart)
     add_test(NAME ${suite} COMMAND side2_daemon_tests ${suite} $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 30)
   endforeach()

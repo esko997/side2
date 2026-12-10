@@ -23,7 +23,7 @@ local function tab_status(tab, alive_set)
             has_term = true
             if n.session_id and n.session_id > 0 then
                 local st = spaces.status(n.session_id)
-                if st.attention then attention = true end
+                if st.attention or st.agent_state == "blocked" then attention = true end
                 if st.unread then unread = true end
                 if alive_set[n.session_id] then running = true
                 elseif n.keep and (n.keep.external_session_id ~= "" or n.keep.enabled) then recoverable = true
@@ -123,30 +123,39 @@ return {
             if sum.alive then alive_set[sum.id] = true end
         end
 
-        -- Right-hand action buttons (Split V, Split H, Zoom, Palette, Settings)
+        -- Right-hand action buttons (Inbox, Split V, Split H, Zoom, Palette, Settings)
+        local attn_items = (side2.hosts and side2.hosts.attention_items and side2.hosts.attention_items()) or {}
+        local attn_count = #attn_items
         local btn_h = r.h - 8
-        local actions_w = 212
+        local actions_w = 274
         local ax = r.x + r.w - actions_w - 8
         local ay = r.y + 4
         local btns = T.row({x = ax, y = ay, w = actions_w, h = btn_h},
-            {{size = 30}, {size = 30}, {size = 30}, {size = 52}, {flex = 1}}, {gap = 4})
-        if T.button("act_split_v", btns[1], "|", {bg = 0x1c242dff, fg = th.muted}).clicked then
+            {{size = 64}, {size = 28}, {size = 28}, {size = 28}, {size = 48}, {flex = 1}}, {gap = 4})
+        local inbox_lbl = attn_count > 0 and ("● " .. tostring(attn_count)) or "Inbox"
+        if T.button("act_inbox", btns[1], inbox_lbl, {
+            bg = attn_count > 0 and 0x3a241cff or 0x1c242dff,
+            fg = attn_count > 0 and 0xf2a65aff or th.muted,
+        }).clicked then
+            side2.commands.run("view.inbox_toggle")
+        end
+        if T.button("act_split_v", btns[2], "|", {bg = 0x1c242dff, fg = th.muted}).clicked then
             side2.commands.run("pane.split_right")
         end
-        if T.button("act_split_h", btns[2], "—", {bg = 0x1c242dff, fg = th.muted}).clicked then
+        if T.button("act_split_h", btns[3], "—", {bg = 0x1c242dff, fg = th.muted}).clicked then
             side2.commands.run("pane.split_down")
         end
-        if T.button("act_zoom", btns[3], "Z", {
+        if T.button("act_zoom", btns[4], "Z", {
             active = s.zoomed,
             bg = 0x1c242dff,
             fg = s.zoomed and th.accent or th.muted,
         }).clicked then
             side2.commands.run("pane.zoom_toggle")
         end
-        if T.button("act_palette", btns[4], "Cmd", {bg = 0x1c242dff, fg = th.accent}).clicked then
+        if T.button("act_palette", btns[5], "Cmd", {bg = 0x1c242dff, fg = th.accent}).clicked then
             side2.commands.run("palette.open")
         end
-        if T.button("act_settings", btns[5], "Prefs", {bg = 0x1c242dff, fg = th.muted}).clicked then
+        if T.button("act_settings", btns[6], "Prefs", {bg = 0x1c242dff, fg = th.muted}).clicked then
             side2.commands.run("settings.open")
         end
 

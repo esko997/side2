@@ -4,14 +4,15 @@ local templates = ui.load("templates.lua")
 local spaces = side2.spaces
 
 local function space_status_from(sp, tabs_by_id, statuses_map)
-    local running, attention, unread, exited = 0, false, false, false
+    local running, attention, unread, exited, working = 0, false, false, false, false
     for _, tid in ipairs(sp.tab_order or {}) do
         local tab = tabs_by_id[tid]
         if tab then
             for _, node in ipairs(tab.nodes or {}) do
                 if not node.is_split and node.kind == "terminal" and node.session_id and node.session_id > 0 then
                     local st = statuses_map[node.session_id] or {}
-                    if st.attention then attention = true end
+                    if st.attention or st.agent_state == "blocked" then attention = true end
+                    if st.agent_state == "working" then working = true end
                     if st.unread then unread = true end
                     if st.alive then running = running + 1
                     elseif st.exit_status and st.exit_status >= 0 then exited = true end
@@ -21,6 +22,7 @@ local function space_status_from(sp, tabs_by_id, statuses_map)
     end
     local dot = "idle"
     if attention then dot = "attention"
+    elseif working then dot = "running"
     elseif unread then dot = "unread"
     elseif running > 0 then dot = "running"
     elseif exited then dot = "exited" end

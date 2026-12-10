@@ -130,6 +130,30 @@ local function register_shell_commands(s)
             end
         end,
     })
+    C.register("view.inbox_toggle", {
+        title = "Toggle Cross-Host Attention Inbox",
+        category = "Agents",
+        shortcut = "Alt+I",
+        run = function()
+            local ib = ui.state("inbox")
+            if ib then
+                local mod = ui.load("panes/inbox.lua")
+                mod.toggle(ib)
+            end
+        end,
+    })
+    C.register("view.inspector_toggle", {
+        title = "Toggle Live UI Inspector",
+        category = "View",
+        shortcut = "Ctrl+Shift+I",
+        run = function()
+            local insp = ui.state("inspector")
+            if insp then
+                local mod = ui.load("panes/inspector.lua")
+                mod.toggle(insp)
+            end
+        end,
+    })
     side2.keys.bind("Ctrl+Shift+Space", "view.overview_toggle")
     C.register("space.new", {
         title = "New Space…",
@@ -596,8 +620,10 @@ return {
         ui.mount("picker", {x = 0, y = 0, w = w, h = h})
         ui.mount("palette", {x = 0, y = 0, w = w, h = h})
         ui.mount("overview", {x = 0, y = 0, w = w, h = h})
+        ui.mount("inbox", {x = 0, y = 0, w = w, h = h})
         ui.mount("settings", {x = 0, y = 0, w = w, h = h})
         ui.mount("question", {x = 0, y = 0, w = w, h = h})
+        ui.mount("inspector", {x = 0, y = 0, w = w, h = h})
 
         local sb = ui.state("sidebar")
         if sb and sb.modal then

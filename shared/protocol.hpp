@@ -724,6 +724,25 @@ struct AgentStatusUpdate {
   uint64_t seq{};
   FIELDS(session_id, state, source, detail, harness, external_session_id, seq)
 };
+struct AgentStatusList {
+  FIELDS()
+};
+struct AgentStatusListing {
+  std::vector<AgentStatusUpdate> items;
+  FIELDS(items)
+};
+struct BufferAstRange {
+  BufferId buffer_id;
+  uint64_t cursor_byte{};
+  bool inner{};
+  FIELDS(buffer_id, cursor_byte, inner)
+};
+struct BufferRange {
+  BufferRev buffer_rev;
+  uint64_t start_byte{}, end_byte{};
+  bool found{};
+  FIELDS(buffer_rev, start_byte, end_byte, found)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -747,7 +766,8 @@ using Message = std::variant<
     SpaceCreate, SpaceUpdate, SpaceDelete, SpaceSelect, TabCreate, TabUpdate,
     TabReorder, TabClose, TabSelect, TerminalSessionRegister,
     TerminalStatusUpdate, TerminalClearFlags, SpaceState, TabState,
-    BufferSetCursor, TerminalPaste, AgentReport, AgentStatusUpdate>;
+    BufferSetCursor, TerminalPaste, AgentReport, AgentStatusUpdate,
+    AgentStatusList, AgentStatusListing, BufferAstRange, BufferRange>;
 struct Packet {
   RequestId request_id;
   Message message;

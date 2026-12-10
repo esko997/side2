@@ -1,0 +1,70 @@
+#pragma once
+#include "shared/protocol.hpp"
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace side2 {
+
+const char *agent_state_name(AgentState s);
+std::optional<AgentState> parse_agent_state(std::string_view s);
+
+// Pure OSC 7501 streaming scanner (\x1b]7501;...(\x07|\x1b\\)).
+class Osc7501Scanner {
+  enum class Phase : uint8_t { Ground, Esc, OscNum, Payload, PayloadEsc };
+  Phase phase{Phase::Ground};
+  std::string num_buf;
+  std::string payload;
+
+public:
+  std::vector<AgentReport> feed(SessionId sid, std::span<const uint8_t> bytes);
+};
+
+// Parse an OSC 7501 payload (JSON object or semicolon-separated key=value pairs).
+std::optional<AgentReport> parse_osc7501_payload(SessionId sid,
+                                                 std::string_view raw);
+
+// Extract visible plain text lines from a TerminalFrame for screen classification.
+std::vector<std::string> frame_plain_lines(const TerminalFrame &frame);
+
+// Unified per-session agent status tracker implementing strict precedence:
+//   exited > explicit OSC 7501 / AgentReport (monotonic seq)
+//          > visible approval/blocked prompt
+//          > hook state
+//          > screen classifier (known harnesses)
+//          > explicit unknown (never collapsed into idle)
+class AgentStatusTracker {
+  SessionId sid;
+  bool alive{true};
+  std::string harness;
+  std::string external_session_id;
+
+  bool has_explicit{};
+  AgentReport explicit_report;
+
+  bool has_hook{};
+  AgentReport hook_report;
+
+  AgentState screen_state{AgentState::Unknown};
+  std::string screen_source;
+  std::string screen_detail;
+  bool screen_is_approval{};
+
+  AgentStatusUpdate resolved;
+  bool dirty{};
+
+  void recompute();
+
+public:
+  explicit AgentStatusTracker(SessionId id = {});
+  void set_identity(std::string h, std::string ext_id);
+  void set_alive(bool is_alive);
+  void apply_report(const AgentReport &r);
+  void observe_screen(const std::vector<std::string> &lines);
+  void observe_frame(const TerminalFrame &frame);
+  const AgentStatusUpdate &status() const { return resolved; }
+  bool take_changed();
+};
+
+} // namespace side2

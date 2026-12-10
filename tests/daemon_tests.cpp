@@ -1,3 +1,4 @@
+#include "daemon/agent_status.hpp"
 #include "shared/io.hpp"
 #ifdef SIDE2_TEST_DESKTOP
 #include "client/workspace.hpp"
@@ -27,8 +28,10 @@ void check(bool b, const char *msg) {
 }
 struct Fixture {
   std::string root, socket, daemon;
+  bool use_holders{false};
   pid_t pid{-1};
-  explicit Fixture(std::string exe) : daemon(std::move(exe)) {
+  explicit Fixture(std::string exe, bool holders = false)
+      : daemon(std::move(exe)), use_holders(holders) {
     std::string tmp = fs::absolute(".side2-test-XXXXXX");
     check(mkdtemp(tmp.data()), "mkdtemp");
     root = tmp;
@@ -46,8 +49,13 @@ struct Fixture {
     sys_check(pid >= 0, "fork daemon");
     if (pid == 0) {
       prctl(PR_SET_PDEATHSIG, SIGTERM);
-      execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
-            "--state-dir", (root + "/state").c_str(), nullptr);
+      if (use_holders) {
+        execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
+              "--state-dir", (root + "/state").c_str(), "--holders", nullptr);
+      } else {
+        execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
+              "--state-dir", (root + "/state").c_str(), "--no-holders", nullptr);
+      }
       _exit(127);
     }
     for (int i = 0; i < 300; i++) {
@@ -842,6 +850,208 @@ void pass_a(Fixture &f) {
       found_quarantine = true;
   check(found_quarantine, "corrupt journal quarantined on disk");
 }
+
+void agent_status(Fixture &f) {
+  // 1. Pure state-machine precedence checks
+  {
+    AgentStatusTracker tr(SessionId{7});
+    check(tr.status().state == AgentState::Unknown,
+          "default state must be explicit Unknown, never Idle");
+    tr.observe_screen({"$ ls -la", "README.md"});
+    check(tr.status().state == AgentState::Unknown,
+          "arbitrary shell output must remain Unknown, never collapsed to Idle");
+
+    // Hook sets working
+    tr.set_identity("claude", "ext-1");
+    tr.apply_report({SessionId{7}, AgentState::Working, "hook", "Running tool",
+                     "claude", "ext-1", 1});
+    check(tr.status().state == AgentState::Working, "hook working applied");
+
+    // Mismatched external_session_id hook must be ignored
+    tr.apply_report({SessionId{7}, AgentState::Idle, "hook", "Wrong session",
+                     "claude", "ext-OTHER", 2});
+    check(tr.status().state == AgentState::Working,
+          "mismatched hook external_session_id ignored");
+
+    // Visible approval prompt beats stale hook working!
+    tr.observe_screen({"Tool call: bash", "Do you want to proceed? [Y/n]"});
+    check(tr.status().state == AgentState::Blocked,
+          "visible approval prompt beats hook working");
+
+    // Explicit OSC 7501 with monotonic seq beats all
+    Osc7501Scanner scan;
+    std::string raw =
+        "hello\x1b]7501;{\"state\":\"working\",\"detail\":\"Editing\","
+        "\"seq\":5}\x07world";
+    auto reps = scan.feed(
+        SessionId{7},
+        {reinterpret_cast<const uint8_t *>(raw.data()), raw.size()});
+    check(reps.size() == 1 && reps[0].state == AgentState::Working &&
+              reps[0].seq == 5,
+          "OSC 7501 JSON parsed");
+    tr.apply_report(reps[0]);
+    check(tr.status().state == AgentState::Working &&
+              tr.status().detail == "Editing",
+          "explicit OSC 7501 applied");
+    // Out-of-order stale seq=3 rejected
+    tr.apply_report({SessionId{7}, AgentState::Idle, "osc7501", "stale", "", "",
+                     3});
+    check(tr.status().state == AgentState::Working, "stale seq rejected");
+  }
+
+  // 2. End-to-end daemon OSC 7501 + AgentReport + side2ctl --safe & hook-install
+  Client c(f.socket);
+  auto sid = c.call<TerminalCreated>(
+                  TerminalCreate{
+                      80,
+                      12,
+                      f.root,
+                      {"/bin/sh", "-c",
+                       "printf '\\033]7501;{\"state\":\"blocked\",\"detail\":"
+                       "\"Approve edit?\",\"harness\":\"claude\",\"seq\":1}\\007READY\\n'; "
+                       "sleep 10"}})
+                 .session_id;
+  see(c, "READY");
+  auto agents = c.call<AgentStatusListing>(AgentStatusList{});
+  bool found = false;
+  for (const auto &a : agents.items) {
+    if (a.session_id == sid) {
+      check(a.state == AgentState::Blocked && a.detail == "Approve edit?" &&
+                a.harness == "claude",
+            "daemon parsed OSC 7501 blocked state");
+      found = true;
+    }
+  }
+  check(found, "session present in AgentStatusList");
+
+  // side2ctl send --safe must refuse Blocked with exit code 2!
+  auto run_cmd = [](const std::string &cmd) {
+    int rc = system(cmd.c_str());
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+  };
+  std::string ctl = "\"" + f.daemon + "\" ctl --socket \"" + f.socket + "\"";
+  check(run_cmd(ctl + " send --safe " + std::to_string(sid.value) +
+                " hi >/dev/null 2>&1") == 2,
+        "send --safe refused blocked session");
+
+  // Update via AgentReport to Idle (seq 2), stale seq 1 ignored, send --safe succeeds!
+  auto updated = c.call<AgentStatusUpdate>(
+      AgentReport{sid, AgentState::Idle, "report", "Done", "claude", "", 2});
+  check(updated.state == AgentState::Idle, "AgentReport moved to Idle");
+  auto stale = c.call<AgentStatusUpdate>(
+      AgentReport{sid, AgentState::Blocked, "report", "Old", "claude", "", 1});
+  check(stale.state == AgentState::Idle, "stale AgentReport seq ignored");
+  check(run_cmd(ctl + " send --safe " + std::to_string(sid.value) +
+                " hi >/dev/null 2>&1") == 0,
+        "send --safe allowed idle session");
+
+  // hook-install idempotency + preserve existing user hooks
+  std::string cfg = f.root + "/claude_settings.json";
+  {
+    std::ofstream out(cfg);
+    out << "{\"customKey\": 42, \"hooks\": {\"Stop\": [{\"matcher\": \"\", "
+           "\"hooks\": [{\"type\": \"command\", \"command\": \"echo user\"}]}]}}";
+  }
+  check(run_cmd("\"" + f.daemon + "\" ctl hook-install claude --config-path \"" +
+                cfg + "\" >/dev/null 2>&1") == 0,
+        "hook-install first run");
+  std::string first_content;
+  {
+    std::ifstream in(cfg);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    first_content = ss.str();
+  }
+  check(first_content.find("customKey") != std::string::npos &&
+            first_content.find("echo user") != std::string::npos &&
+            first_content.find("report-agent") != std::string::npos,
+        "hook-install preserved user config and added fail-open hooks");
+  check(run_cmd("\"" + f.daemon + "\" ctl hook-install claude --config-path \"" +
+                cfg + "\" >/dev/null 2>&1") == 0,
+        "hook-install second run (idempotent)");
+  std::string second_content;
+  {
+    std::ifstream in(cfg);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    second_content = ss.str();
+  }
+  check(first_content == second_content, "hook-install is strictly idempotent");
+}
+
+void holder_survives_restart(Fixture &f) {
+  std::string pid_file = f.root + "/shell.pid";
+  SessionId sid{};
+  pid_t shell_pid = -1;
+  {
+    Client c(f.socket);
+    auto created = c.call<TerminalCreated>(
+        TerminalCreate{
+            80,
+            14,
+            f.root,
+            {"/bin/sh", "-c",
+             "echo $$ > \"" + pid_file +
+                 "\"; export MARKER=SURVIVED_99; echo HOLDER_READY; "
+                 "while IFS= read -r line; do eval \"$line\"; done"}});
+    sid = created.session_id;
+    if (!contains(created.frame, "HOLDER_READY"))
+      see(c, "HOLDER_READY");
+  }
+  for (int i = 0; i < 100 && shell_pid <= 0; ++i) {
+    std::ifstream in(pid_file);
+    if (in >> shell_pid && shell_pid > 0)
+      break;
+    std::this_thread::sleep_for(10ms);
+  }
+  check(shell_pid > 0 && kill(shell_pid, 0) == 0, "held shell running");
+
+  // 1. Crash side2d with SIGKILL — shell & holder MUST survive!
+  f.stop(SIGKILL);
+  std::this_thread::sleep_for(50ms);
+  check(kill(shell_pid, 0) == 0, "held PTY child survived daemon SIGKILL!");
+
+  auto has_text = [](const TerminalFrame &fr, std::string_view needle) {
+    for (const auto &ln : frame_plain_lines(fr))
+      if (ln.find(needle) != std::string::npos)
+        return true;
+    return false;
+  };
+  // 2. Restart side2d and verify seamless rediscovery & preserved screen
+  f.start();
+  {
+    Client c2(f.socket);
+    auto terms = c2.call<TerminalListing>(TerminalList{}).terminals;
+    check(terms.size() == 1 && terms[0].session_id == sid && terms[0].alive,
+          "restarted daemon rediscovered held session");
+    auto frame = c2.call<TerminalFrame>(TerminalAttach{sid, {0}});
+    check(has_text(frame, "HOLDER_READY"),
+          "screen content survived daemon SIGKILL");
+  }
+
+  // 3. Graceful SIGTERM restart — shell & holder MUST STILL survive!
+  f.stop(SIGTERM);
+  std::this_thread::sleep_for(50ms);
+  check(kill(shell_pid, 0) == 0, "held PTY child survived daemon SIGTERM!");
+
+  f.start();
+  {
+    Client c3(f.socket);
+    auto frame = c3.call<TerminalFrame>(TerminalAttach{sid, {0}});
+    check(has_text(frame, "HOLDER_READY"),
+          "screen content survived daemon SIGTERM");
+    c3.call<Ack>(TerminalInputBytes{sid, "echo $MARKER\n"});
+    see(c3, "SURVIVED_99");
+    // Cleanly close held terminal
+    c3.call<Ack>(TerminalClose{sid, SIGHUP});
+    c3.push<TerminalExited>([](auto &) { return true; });
+    c3.call<Ack>(TerminalClose{sid, 0});
+  }
+  for (int i = 0; i < 100 && kill(shell_pid, 0) == 0; ++i)
+    std::this_thread::sleep_for(10ms);
+  check(kill(shell_pid, 0) < 0 && errno == ESRCH,
+        "TerminalClose cleanly terminated held shell");
+}
 int pty_fixture(const char *expected_cwd) {
   if (fs::current_path() != expected_cwd || !getenv("SIDE2_SESSION_ID") ||
       !getenv("SIDE2_DAEMON_ID") || !getenv("SIDE2_SOCKET") ||
@@ -888,8 +1098,8 @@ int main(int argc, char **argv) {
         argc == 3 ||
             (argc == 5 && std::string_view(argv[1]) == "client_hydration"),
         "usage: side2_daemon_tests suite daemon-path [desktop-path ui-script]");
-    Fixture f(fs::absolute(argv[2]));
     std::string suite = argv[1];
+    Fixture f(fs::absolute(argv[2]), suite == "holder_survives_restart");
     if (suite == "lsp")
       lsp(f);
     else if (suite == "proposals_and_disk")
@@ -920,6 +1130,10 @@ int main(int argc, char **argv) {
       spaces(f);
     else if (suite == "pass_a")
       pass_a(f);
+    else if (suite == "agent_status")
+      agent_status(f);
+    else if (suite == "holder_survives_restart")
+      holder_survives_restart(f);
     else
       throw std::runtime_error("unknown suite");
     auto pid = std::to_string(f.pid);

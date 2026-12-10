@@ -1,12 +1,16 @@
+#include "daemon/agent_status.hpp"
 #include "shared/io.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <poll.h>
 #include <unistd.h>
 
@@ -134,8 +138,104 @@ void usage() {
       "  tab ls [--space ID] | tab new [--space ID] [--title T] [--cwd DIR] [--cmd ...] | tab close <id>\n"
       "  run [--space ID] [--cwd DIR] [--title T] [--label k=v] [--keep] [--bg] <cmd...>\n"
       "  read <session_id> [--lines N]\n"
-      "  send <session_id> <text> | interrupt <session_id>\n"
+      "  send [--safe] [--force] <session_id> <text> | interrupt <session_id>\n"
+      "  report-agent <session_id|env> --state <working|idle|blocked|unknown|exited> [--source S] [--detail D] [--harness H] [--seq N]\n"
+      "  wait <session_id> [--timeout SEC]\n"
+      "  hook-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
       "  register-session <session_id> --harness <name> --external-id <id> [--cwd DIR]");
+}
+
+int install_harness_hooks(const std::string &harness, bool dry_run,
+                          std::string config_path) {
+  const char *home = getenv("HOME");
+  std::string h = home ? home : ".";
+  if (config_path.empty()) {
+    if (harness == "claude")
+      config_path = h + "/.claude/settings.json";
+    else if (harness == "codex")
+      config_path = h + "/.codex/hooks.json";
+    else if (harness == "agy")
+      config_path = h + "/.gemini/antigravity/hooks.json";
+    else
+      throw std::runtime_error("unknown harness (expected claude|codex|agy): " +
+                               harness);
+  }
+  nlohmann::json root = nlohmann::json::object();
+  if (std::filesystem::exists(config_path)) {
+    std::ifstream in(config_path);
+    std::string raw((std::istreambuf_iterator<char>(in)), {});
+    if (!raw.empty())
+      root = nlohmann::json::parse(raw);
+    if (!root.is_object())
+      throw std::runtime_error("existing config is not a JSON object: " +
+                               config_path);
+  }
+  if (!root.contains("hooks") || !root["hooks"].is_object())
+    root["hooks"] = nlohmann::json::object();
+
+  // Fail-open shell snippet: only fires inside a SIDE2 terminal (SIDE2_SESSION_ID set)
+  auto make_cmd = [&](const char *state) {
+    return std::string(
+               "[ -n \"${SIDE2_SESSION_ID:-}\" ] && "
+               "(side2ctl --socket \"${SIDE2_SOCKET:-}\" report-agent "
+               "\"$SIDE2_SESSION_ID\" --state ") +
+           state + " --source hook --harness " + harness +
+           " >/dev/null 2>&1 || true)";
+  };
+
+  auto ensure_hook = [&](const char *event_name, const std::string &cmd_str) {
+    auto &arr = root["hooks"][event_name];
+    if (!arr.is_array())
+      arr = nlohmann::json::array();
+    // Idempotency: check if a side2ctl report-agent hook for this event already exists
+    for (const auto &entry : arr) {
+      if (entry.dump().find("side2ctl") != std::string::npos &&
+          entry.dump().find("report-agent") != std::string::npos)
+        return;
+    }
+    if (harness == "claude") {
+      arr.push_back(nlohmann::json{
+          {"matcher", ""},
+          {"hooks",
+           nlohmann::json::array({nlohmann::json{
+               {"type", "command"}, {"command", cmd_str}, {"timeout", 3}}})}});
+    } else {
+      arr.push_back(nlohmann::json{
+          {"type", "command"}, {"command", cmd_str}, {"timeout", 3}});
+    }
+  };
+
+  if (harness == "claude") {
+    ensure_hook("UserPromptSubmit", make_cmd("working"));
+    ensure_hook("PreToolUse", make_cmd("working"));
+    ensure_hook("Notification", make_cmd("blocked"));
+    ensure_hook("Stop", make_cmd("idle"));
+  } else {
+    ensure_hook("on_turn_start", make_cmd("working"));
+    ensure_hook("on_approval_required", make_cmd("blocked"));
+    ensure_hook("on_turn_end", make_cmd("idle"));
+  }
+
+  std::string out_str = root.dump(2) + "\n";
+  if (dry_run) {
+    std::cout << "# dry-run target: " << config_path << "\n" << out_str;
+    return 0;
+  }
+  std::filesystem::path p(config_path);
+  if (p.has_parent_path())
+    std::filesystem::create_directories(p.parent_path());
+  std::string tmp = config_path + ".side2tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << out_str;
+    out.flush();
+    if (!out)
+      throw std::runtime_error("failed writing " + tmp);
+  }
+  std::filesystem::rename(tmp, config_path);
+  std::cout << "installed fail-open " << harness << " hooks -> " << config_path
+            << "\n";
+  return 0;
 }
 } // namespace
 
@@ -154,6 +254,24 @@ int main(int argc, char **argv) {
     std::string cmd = i < argc ? argv[i++] : "status";
     if (cmd == "--help" || cmd == "-h") {
       usage();
+    }
+    if (cmd == "hook-install") {
+      if (i >= argc)
+        throw std::runtime_error(
+            "hook-install requires <claude|codex|agy>");
+      std::string harness = argv[i++];
+      bool dry_run = false;
+      std::string cfg;
+      while (i < argc) {
+        std::string a = argv[i++];
+        if (a == "--dry-run")
+          dry_run = true;
+        else if (a == "--config-path" && i < argc)
+          cfg = argv[i++];
+        else
+          throw std::runtime_error("unknown option: " + a);
+      }
+      return install_harness_hooks(harness, dry_run, std::move(cfg));
     }
     auto sock = connect_local(path);
     if (cmd == "connect")
@@ -400,6 +518,16 @@ int main(int argc, char **argv) {
       for (const auto &r : screen.changed)
         std::cout << row_plain(r) << '\n';
     } else if (cmd == "send") {
+      bool safe = false, force = false;
+      while (i < argc && std::string_view(argv[i]).starts_with("--")) {
+        std::string a = argv[i++];
+        if (a == "--safe")
+          safe = true;
+        else if (a == "--force")
+          force = true;
+        else
+          throw std::runtime_error("unknown send option: " + a);
+      }
       if (i + 1 >= argc)
         throw std::runtime_error("send requires <session_id> <text>");
       SessionId sid{std::stoull(argv[i++])};
@@ -409,7 +537,123 @@ int main(int argc, char **argv) {
           text += ' ';
         text += argv[i++];
       }
+      if (safe && !force) {
+        auto agents = std::get<AgentStatusListing>(call(AgentStatusList{}));
+        AgentState st = AgentState::Unknown;
+        for (const auto &a : agents.items) {
+          if (a.session_id == sid) {
+            st = a.state;
+            break;
+          }
+        }
+        if (st == AgentState::Blocked || st == AgentState::Unknown ||
+            st == AgentState::Exited) {
+          std::cerr << "side2ctl: refusing --safe send to session " << sid.value
+                    << " in state " << agent_state_name(st)
+                    << " (pass --force to override)\n";
+          return 2;
+        }
+      }
       call(TerminalInputBytes{sid, text});
+    } else if (cmd == "report-agent") {
+      if (i >= argc)
+        throw std::runtime_error("report-agent requires <session_id|env>");
+      AgentReport req;
+      std::string sid_arg = argv[i++];
+      if (sid_arg == "env") {
+        const char *env_id = getenv("SIDE2_SESSION_ID");
+        if (!env_id || !*env_id)
+          throw std::runtime_error("SIDE2_SESSION_ID not set");
+        req.session_id.value = std::stoull(env_id);
+      } else {
+        req.session_id.value = std::stoull(sid_arg);
+      }
+      bool got_state = false;
+      while (i < argc) {
+        std::string a = argv[i++];
+        if (a == "--state" && i < argc) {
+          auto st = parse_agent_state(argv[i++]);
+          if (!st)
+            throw std::runtime_error("invalid --state value");
+          req.state = *st;
+          got_state = true;
+        } else if (a == "--source" && i < argc)
+          req.source = argv[i++];
+        else if (a == "--detail" && i < argc)
+          req.detail = argv[i++];
+        else if (a == "--harness" && i < argc)
+          req.harness = argv[i++];
+        else if (a == "--external-id" && i < argc)
+          req.external_session_id = argv[i++];
+        else if (a == "--seq" && i < argc)
+          req.seq = std::stoull(argv[i++]);
+        else
+          throw std::runtime_error("unknown report-agent option: " + a);
+      }
+      if (!got_state)
+        throw std::runtime_error("report-agent requires --state");
+      auto st = std::get<AgentStatusUpdate>(call(req));
+      std::cout << agent_state_name(st.state) << "\tsource=" << st.source
+                << "\tdetail=" << st.detail << '\n';
+    } else if (cmd == "wait") {
+      if (i >= argc)
+        throw std::runtime_error("wait requires <session_id>");
+      SessionId sid{std::stoull(argv[i++])};
+      double timeout_sec = 60.0;
+      while (i < argc) {
+        std::string a = argv[i++];
+        if (a == "--timeout" && i < argc)
+          timeout_sec = std::stod(argv[i++]);
+        else
+          throw std::runtime_error("unknown wait option: " + a);
+      }
+      auto is_terminal_wait_state = [](AgentState st) {
+        return st == AgentState::Idle || st == AgentState::Blocked ||
+               st == AgentState::Exited;
+      };
+      auto check_now = [&]() -> std::optional<AgentStatusUpdate> {
+        auto agents = std::get<AgentStatusListing>(call(AgentStatusList{}));
+        for (const auto &a : agents.items)
+          if (a.session_id == sid && is_terminal_wait_state(a.state))
+            return a;
+        return {};
+      };
+      if (auto hit = check_now()) {
+        std::cout << agent_state_name(hit->state) << "\tsource=" << hit->source
+                  << "\tdetail=" << hit->detail << '\n';
+        return 0;
+      }
+      auto deadline = std::chrono::steady_clock::now() +
+                      std::chrono::milliseconds(int64_t(timeout_sec * 1000));
+      for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          std::cerr << "side2ctl: wait timed out\n";
+          return 124;
+        }
+        int rem_ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             deadline - now)
+                             .count());
+        pollfd p{sock.fd, POLLIN, 0};
+        int r = poll(&p, 1, std::min(rem_ms, 250));
+        if (r > 0 && (p.revents & POLLIN)) {
+          auto pkt = receive_packet(sock.fd);
+          if (auto *ag = std::get_if<AgentStatusUpdate>(&pkt.message)) {
+            if (ag->session_id == sid && is_terminal_wait_state(ag->state)) {
+              std::cout << agent_state_name(ag->state)
+                        << "\tsource=" << ag->source
+                        << "\tdetail=" << ag->detail << '\n';
+              return 0;
+            }
+          } else if (auto *ex = std::get_if<TerminalExited>(&pkt.message)) {
+            if (ex->session_id == sid) {
+              std::cout << "exited\tsource=process\tdetail=exit="
+                        << ex->exit_code << '\n';
+              return 0;
+            }
+          }
+        }
+      }
     } else if (cmd == "interrupt") {
       if (i >= argc)
         throw std::runtime_error("interrupt requires <session_id>");
