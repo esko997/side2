@@ -1,4 +1,5 @@
 #include "daemon/holder.hpp"
+#include "daemon/self_exe.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -486,7 +487,8 @@ HeldTerminal::spawn_held(SessionId id, const TerminalCreate &args, DaemonId did,
       holders_dir + "/term-" + std::to_string(id.value) + ".sock";
   unlink(sock_path.c_str());
 
-  std::string exe = std::filesystem::read_symlink("/proc/self/exe").string();
+  // Survives in-place rebuilds (`mv -f` over dist/side2d): see self_exe.hpp.
+  std::string exe = self_exe_path();
   std::vector<std::string> argv_str{
       exe,           "hold",
       "--socket",    sock_path,

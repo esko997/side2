@@ -2,6 +2,7 @@ local d, api, ui = side2.draw, side2.state, side2.ui
 local spaces = side2.spaces
 local T = ui.load("toolkit.lua")
 local templates = ui.load("templates.lua")
+local nav = ui.load("navigation.lua")
 
 local default_split = 0.5
 
@@ -68,6 +69,127 @@ local function ensure_default_space(s)
     spaces.tab_select(sid, tid)
 end
 
+-- Pass E: spatial pane focus, layout, tab and agent/space QoL commands.
+-- All are global (work from terminals) and use Alt / Ctrl+Shift / Ctrl+Alt /
+-- Ctrl+digit / Ctrl+PageUp chords so plain Ctrl+A..Z stays with the terminal.
+local function register_pass_e_commands(s, C)
+    nav = ui.load("navigation.lua")
+    local dirs = {
+        {"left", "Left", "Alt+H"},
+        {"down", "Down", "Alt+J"},
+        {"up", "Up", "Alt+K"},
+        {"right", "Right", "Alt+L"},
+    }
+    for _, d in ipairs(dirs) do
+        C.register("pane.focus_" .. d[1], {
+            title = "Focus Pane " .. d[2],
+            category = "Panes",
+            shortcut = d[3],
+            chords = {"Ctrl+Alt+" .. d[2]},
+            run = function() return nav.focus_dir(s, d[1]) end,
+        })
+    end
+    C.register("pane.focus_previous", {
+        title = "Focus Previous Pane (Ping-Pong)",
+        category = "Panes",
+        shortcut = "Alt+;",
+        run = function() return nav.focus_previous_pane(s) end,
+    })
+    C.register("pane.cycle_next", {
+        title = "Cycle to Next Pane",
+        category = "Panes",
+        shortcut = "Alt+]",
+        run = function() return nav.cycle(1) end,
+    })
+    C.register("pane.cycle_prev", {
+        title = "Cycle to Previous Pane",
+        category = "Panes",
+        shortcut = "Alt+[",
+        run = function() return nav.cycle(-1) end,
+    })
+    local resize = {
+        {"left", "Move Split Divider Left (-5%)", "Alt+Shift+H"},
+        {"down", "Move Split Divider Down (+5%)", "Alt+Shift+J"},
+        {"up", "Move Split Divider Up (-5%)", "Alt+Shift+K"},
+        {"right", "Move Split Divider Right (+5%)", "Alt+Shift+L"},
+    }
+    for _, r in ipairs(resize) do
+        C.register("pane.resize_" .. r[1], {
+            title = r[2],
+            category = "Panes",
+            shortcut = r[3],
+            run = function() return nav.resize(r[1], 0.05) end,
+        })
+    end
+    C.register("pane.equalize", {
+        title = "Equalize Split Sizes",
+        category = "Panes",
+        shortcut = "Alt+Shift+=",
+        run = function() return nav.equalize() end,
+    })
+    C.register("pane.swap_sibling", {
+        title = "Swap Pane With Sibling",
+        category = "Panes",
+        shortcut = "Alt+Shift+X",
+        run = function() return nav.swap_sibling() end,
+    })
+
+    for i = 1, 9 do
+        C.register("tab.jump_" .. i, {
+            title = i == 9 and "Jump to Last Tab" or ("Jump to Tab " .. i),
+            category = "Tabs",
+            shortcut = "Ctrl+" .. i,
+            run = function() return nav.jump_tab(i == 9 and "last" or i) end,
+        })
+    end
+    C.register("tab.next", {
+        title = "Next Tab",
+        category = "Tabs",
+        shortcut = "Ctrl+PageDown",
+        run = function() return nav.step_tab(1) end,
+    })
+    C.register("tab.prev", {
+        title = "Previous Tab",
+        category = "Tabs",
+        shortcut = "Ctrl+PageUp",
+        run = function() return nav.step_tab(-1) end,
+    })
+    C.register("tab.move_right", {
+        title = "Move Tab Right",
+        category = "Tabs",
+        shortcut = "Ctrl+Shift+PageDown",
+        run = function() return nav.move_tab(1) end,
+    })
+    C.register("tab.move_left", {
+        title = "Move Tab Left",
+        category = "Tabs",
+        shortcut = "Ctrl+Shift+PageUp",
+        run = function() return nav.move_tab(-1) end,
+    })
+    C.register("tab.new_picker", {
+        title = "New Tab from Template / Agent…",
+        category = "Tabs",
+        shortcut = "Alt+Shift+N",
+        run = function()
+            local pal = ui.state("palette")
+            if pal then ui.load("panes/palette.lua").open_query(pal, s, "New Tab: ") end
+        end,
+    })
+
+    C.register("agent.next_attention", {
+        title = "Jump to Next Agent Needing Attention",
+        category = "Agents",
+        shortcut = "Alt+A",
+        run = function() return nav.next_attention(s) end,
+    })
+    C.register("space.toggle_last", {
+        title = "Toggle Last Active Space",
+        category = "Spaces",
+        shortcut = "Alt+0",
+        run = function() return nav.toggle_last_space(s) end,
+    })
+end
+
 local function register_shell_commands(s)
     local C = side2.commands
     if not C then return end
@@ -90,29 +212,21 @@ local function register_shell_commands(s)
     C.register("picker.files", {
         title = "Find Files in Space",
         category = "Navigation",
+        shortcut = "Alt+P",
         chords = {"Space f f", "Alt+Space f f"},
         run = function()
             local pk = ui.state("picker")
-            if pk then
-                pk.mode = "files"
-                pk.query = ""
-                pk.items = api.search("files", "", ".", false)
-                pk.index = 1
-            end
+            if pk then ui.load("panes/picker.lua").open(pk, "files") end
         end,
     })
     C.register("picker.grep", {
         title = "Grep in Space",
         category = "Navigation",
+        shortcut = "Ctrl+Shift+F",
         chords = {"Space f g", "Alt+Space f g"},
         run = function()
             local pk = ui.state("picker")
-            if pk then
-                pk.mode = "grep"
-                pk.query = ""
-                pk.items = {}
-                pk.index = 1
-            end
+            if pk then ui.load("panes/picker.lua").open(pk, "grep") end
         end,
     })
     C.register("editor.save", {
@@ -285,9 +399,10 @@ local function register_shell_commands(s)
         C.register("tab.new_" .. tpl.id, {
             title = "New Tab: " .. tpl.title,
             category = "Tabs",
-            shortcut = tpl.id == "shell" and "Ctrl+T" or nil,
-            when = tpl.id == "shell" and "editor" or nil,
-            chords = tpl.id == "shell" and {"Space t n", "Alt+Space t n"} or nil,
+            -- Ctrl+Shift+T works everywhere (terminals too); plain Ctrl+T stays editor-only.
+            shortcut = tpl.id == "shell" and "Ctrl+Shift+T" or nil,
+            chords = tpl.id == "shell"
+                and {{"Ctrl+T", when = "editor"}, {"Space t n", when = "editor"}, "Alt+Space t n"} or nil,
             run = function()
                 local _, sp = active_space_and_tab()
                 if sp then templates.spawn_tab(tpl.id, sp) end
@@ -300,23 +415,26 @@ local function register_shell_commands(s)
         shortcut = "Ctrl+\\",
         run = function()
             local _, sp, tab = active_space_and_tab()
-            if sp and tab then templates.split_leaf(tab, tab.active_leaf, true, "terminal", sp.cwd) end
+            if sp and tab then templates.split_leaf(tab, nav.current_leaf(tab), true, "terminal", sp.cwd) end
         end,
     })
     C.register("pane.split_down", {
         title = "Split Pane Down (Shell)",
         category = "Panes",
+        shortcut = "Ctrl+Shift+\\",
+        chords = {"Alt+Shift+-"},
         run = function()
             local _, sp, tab = active_space_and_tab()
-            if sp and tab then templates.split_leaf(tab, tab.active_leaf, false, "terminal", sp.cwd) end
+            if sp and tab then templates.split_leaf(tab, nav.current_leaf(tab), false, "terminal", sp.cwd) end
         end,
     })
     C.register("pane.split_editor", {
         title = "Split Pane Right (Editor)",
         category = "Panes",
+        shortcut = "Alt+Shift+E",
         run = function()
             local _, sp, tab = active_space_and_tab()
-            if sp and tab then templates.split_leaf(tab, tab.active_leaf, true, "editor", sp.cwd) end
+            if sp and tab then templates.split_leaf(tab, nav.current_leaf(tab), true, "editor", sp.cwd) end
         end,
     })
     C.register("pane.zoom_toggle", {
@@ -331,9 +449,10 @@ local function register_shell_commands(s)
         shortcut = "Ctrl+Shift+W",
         run = function()
             local _, _, tab = active_space_and_tab()
-            if tab then templates.close_leaf(tab, tab.active_leaf) end
+            if tab then templates.close_leaf(tab, nav.current_leaf(tab) or tab.active_leaf) end
         end,
     })
+    register_pass_e_commands(s, C)
 end
 
 local function draw_recoverable_card(s, tab, leaf_idx, node, r)
@@ -532,6 +651,7 @@ return {
     on_reload = function(s)
         T = ui.load("toolkit.lua")
         templates = ui.load("templates.lua")
+        nav = ui.load("navigation.lua")
         register_shell_commands(s)
         if s.default_split ~= default_split then
             s.split = math.max(0.1, math.min(0.9, default_split))
@@ -627,7 +747,7 @@ return {
                             end
                         end
                         if not has_ed and sp then
-                            templates.split_leaf(tab, tab.active_leaf, true, "editor", sp.cwd)
+                            templates.split_leaf(tab, nav.current_leaf(tab), true, "editor", sp.cwd)
                             local _, _, updated = active_space_and_tab()
                             if updated then
                                 local un = templates.copy_nodes(updated.nodes)
@@ -660,6 +780,7 @@ return {
             w = main_w,
             h = math.max(1, body_h - tabbar_h - results_h),
         }
+        s.content_r = content_r
         local _, active_sp, active_tab = active_space_and_tab()
         local cur_bid = info.buffer
         if cur_bid and cur_bid > 0 and cur_bid ~= s.last_active_buf then
@@ -688,6 +809,7 @@ return {
                 end
             end
         end
+        nav.track(s)
         local alive_set = {}
         for _, sum in ipairs(api.summaries() or {}) do
             if sum.alive then alive_set[sum.id] = true end

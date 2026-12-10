@@ -283,7 +283,7 @@ function side2_wrap(root)
                 end
                 if not modal_open and side2.keys.should_intercept_prefix(ev) then
                     if side2.keys.dispatch(ev, s) then
-                        if not ev.ctrl and not ev.alt and not ev.super then
+                        if not ev.ctrl and not ev.super then  -- Alt chords may still emit text on some layouts
                             current.swallow_text = true
                         end
                         return true
@@ -300,7 +300,7 @@ function side2_wrap(root)
         if event and event(s, ev) then return true end
         if ev.kind == "key" and side2.keys and side2.keys.dispatch and not root.disable_key_dispatch then
             if side2.keys.dispatch(ev, s) then
-                if not ev.ctrl and not ev.alt and not ev.super then
+                if not ev.ctrl and not ev.super then  -- Alt chords may still emit text on some layouts
                     current.swallow_text = true
                 end
                 return true

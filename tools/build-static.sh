@@ -58,7 +58,7 @@ mkdir -p "$ROOT/dist" "$ROOT/build-static"
 
     echo "=== Running headless CTest inside Fedora 41 container ==="
     ctest --test-dir /work/build-static --output-on-failure \
-      -E "^(fuzzy_picker|inline_diff|lsp_ui|mcp_ui|multi_window|pane_modules|shader_effects|terminal_overlays|modal_editor|syntax_render|multi_view|dogfood_shell|multi_host)$"
+      -E "^(fuzzy_picker|inline_diff|lsp_ui|mcp_ui|multi_window|pane_modules|shader_effects|terminal_overlays|modal_editor|syntax_render|multi_view|dogfood_shell|multi_host|vim_grammar|pane_navigation)$"
 
     cp -f /work/build-static/side2d /work/dist/side2d
     strip --strip-unneeded /work/dist/side2d || true

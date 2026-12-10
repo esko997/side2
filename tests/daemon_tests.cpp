@@ -1,4 +1,5 @@
 #include "daemon/agent_status.hpp"
+#include "daemon/self_exe.hpp"
 #include "shared/io.hpp"
 #ifdef SIDE2_TEST_DESKTOP
 #include "client/workspace.hpp"
@@ -1124,6 +1125,38 @@ void holder_survives_restart(Fixture &f) {
   check(kill(shell_pid, 0) < 0 && errno == ESRCH,
         "TerminalClose cleanly terminated held shell");
 }
+// Regression: after `mv -f` replaces the daemon binary in place, the running
+// side2d's /proc/self/exe reads "<path> (deleted)". New held terminals
+// (pane.split_down, new tabs) must still spawn, using the fresh binary.
+void holder_self_rebuild(Fixture &f, const std::string &exe_dir) {
+  // Pure resolver checks first.
+  std::string fresh = exe_dir + "/side2d";
+  check(resolve_self_exe(fresh + " (deleted)") == fresh,
+        "deleted suffix stripped when clean path is executable");
+  check(resolve_self_exe(exe_dir + "/missing (deleted)") == "/proc/self/exe",
+        "falls back to /proc/self/exe when clean path is gone");
+  check(resolve_self_exe(fresh) == fresh, "normal path untouched");
+  check(resolve_self_exe("") == "/proc/self/exe", "empty link falls back");
+
+  // Replace the running daemon's executable exactly like a dist/ rebuild.
+  std::string staged = exe_dir + "/side2d.new";
+  fs::copy_file(fresh, staged, fs::copy_options::overwrite_existing);
+  check(std::rename(staged.c_str(), fresh.c_str()) == 0, "mv -f over side2d");
+  auto link = fs::read_symlink("/proc/" + std::to_string(f.pid) + "/exe");
+  check(link.string().ends_with(" (deleted)"),
+        "running daemon now sees its exe as (deleted)");
+
+  Client c(f.socket);
+  auto created = c.call<TerminalCreated>(TerminalCreate{
+      80, 10, f.root,
+      {"/bin/sh", "-c",
+       "echo REBUILD_OK; while IFS= read -r line; do eval \"$line\"; done"}});
+  if (!contains(created.frame, "REBUILD_OK"))
+    see(c, "REBUILD_OK");
+  c.call<Ack>(TerminalClose{created.session_id, SIGHUP});
+  c.push<TerminalExited>([](auto &) { return true; });
+  c.call<Ack>(TerminalClose{created.session_id, 0});
+}
 int pty_fixture(const char *expected_cwd) {
   if (fs::current_path() != expected_cwd || !getenv("SIDE2_SESSION_ID") ||
       !getenv("SIDE2_DAEMON_ID") || !getenv("SIDE2_SOCKET") ||
@@ -1171,7 +1204,25 @@ int main(int argc, char **argv) {
             (argc == 5 && std::string_view(argv[1]) == "client_hydration"),
         "usage: side2_daemon_tests suite daemon-path [desktop-path ui-script]");
     std::string suite = argv[1];
-    Fixture f(fs::absolute(argv[2]), suite == "holder_survives_restart");
+    std::string daemon_exe = fs::absolute(argv[2]);
+    std::string exe_dir;
+    if (suite == "holder_self_rebuild") {
+      // Run a private copy so the test can replace it in place.
+      std::string tmp = fs::absolute(".side2-exe-XXXXXX");
+      check(mkdtemp(tmp.data()), "mkdtemp exe dir");
+      exe_dir = tmp;
+      fs::copy_file(daemon_exe, exe_dir + "/side2d");
+      daemon_exe = exe_dir + "/side2d";
+    }
+    struct ExeDirCleanup {
+      std::string dir;
+      ~ExeDirCleanup() {
+        if (!dir.empty())
+          fs::remove_all(dir);
+      }
+    } exe_cleanup{exe_dir};
+    Fixture f(daemon_exe, suite == "holder_survives_restart" ||
+                              suite == "holder_self_rebuild");
     if (suite == "lsp")
       lsp(f);
     else if (suite == "proposals_and_disk")
@@ -1206,6 +1257,8 @@ int main(int argc, char **argv) {
       agent_status(f);
     else if (suite == "holder_survives_restart")
       holder_survives_restart(f);
+    else if (suite == "holder_self_rebuild")
+      holder_self_rebuild(f, exe_dir);
     else
       throw std::runtime_error("unknown suite");
     auto pid = std::to_string(f.pid);

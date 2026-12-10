@@ -36,6 +36,15 @@ return {
         end
     end,
 
+    -- Open (not toggle) with a pre-filled query, e.g. "New Tab" for the template picker.
+    open_query = function(s, root_state, query)
+        s.open = true
+        s.root_state = root_state
+        s.input = T.input_init(query or "")
+        s.choice = 1
+        s.items = filter_commands(query or "")
+    end,
+
     on_event = function(s, ev)
         if not s.open then return false end
         if ev.kind == "key" then

@@ -131,6 +131,19 @@ local function save_user_keybinds()
     pcall(side2.system.config_write, "keybinds.lua", table.concat(lines, "\n") .. "\n")
 end
 
+-- Extra chords may be plain strings (inherit the command's `when`) or
+-- {"Chord", when = "editor"} tables with their own scope, e.g. Ctrl+T in the
+-- editor only while Ctrl+Shift+T works everywhere.
+local function bind_extra_chords(id, spec)
+    for _, ch in ipairs(spec.chords or {}) do
+        if type(ch) == "table" then
+            keys.bind(ch[1] or ch.chord, id, {when = ch.when or spec.when})
+        else
+            keys.bind(ch, id, {when = spec.when})
+        end
+    end
+end
+
 function commands.register(id, spec)
     assert(type(id) == "string" and type(spec) == "table", "commands.register(id, spec)")
     if not cmds[id] then order[#order + 1] = id end
@@ -145,11 +158,7 @@ function commands.register(id, spec)
     if effective ~= "" then
         keys.bind(effective, id, {when = spec.when})
     end
-    if spec.chords then
-        for _, ch in ipairs(spec.chords) do
-            keys.bind(ch, id, {when = spec.when})
-        end
-    end
+    bind_extra_chords(id, spec)
     return spec
 end
 
@@ -212,11 +221,7 @@ function commands.reset_all_bindings()
             if c.shortcut ~= "" then
                 keys.bind(c.shortcut, id, {when = c.when})
             end
-            if c.chords then
-                for _, ch in ipairs(c.chords) do
-                    keys.bind(ch, id, {when = c.when})
-                end
-            end
+            bind_extra_chords(id, c)
         end
     end
     save_user_keybinds()
@@ -560,13 +565,11 @@ commands.register("focus.toggle", {
 commands.register("focus.editor", {
     title = "Focus Editor",
     category = "Navigation",
-    shortcut = "Alt+H",
     run = function() side2.state.focus("editor") end,
 })
 commands.register("focus.terminal", {
     title = "Focus Terminal",
     category = "Navigation",
-    shortcut = "Alt+L",
     run = function() side2.state.focus("terminal") end,
 })
 

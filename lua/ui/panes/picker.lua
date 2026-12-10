@@ -43,9 +43,21 @@ local function activate(s)
 end
 
 return {
+    open = function(s, mode)
+        s.mode = mode
+        s.query = ""
+        refresh(s)
+        return true
+    end,
+
     on_event = function(s, e)
-        if e.kind == "key" and e.ctrl and (e.key == "P" and not e.shift and not e.alt and not s.mode or e.shift and not e.alt and (e.key == "F" or e.key == "O")) then
-            s.mode = e.key == "P" and "files" or e.key == "F" and "grep" or "context"
+        -- Plain Ctrl+P only opens the file picker from the editor; terminals keep
+        -- every plain Ctrl+<letter>. Ctrl+Shift+F (grep) and Alt+P (files) are
+        -- global commands registered in init.lua (picker.grep / picker.files).
+        if e.kind == "key" and e.ctrl and not e.alt and (
+            (e.key == "P" and not e.shift and not s.mode and api.focus() == "editor")
+            or (e.shift and e.key == "O")) then
+            s.mode = e.key == "P" and "files" or "context"
             s.query = ""
             refresh(s)
             return true

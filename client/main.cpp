@@ -483,10 +483,10 @@ int run(const Options &o) {
           windows.invalidate();
         } else if (ctrl && k.scancode == SDL_SCANCODE_TAB) {
           ui.focus(active_ws.focus == "editor" ? "terminal" : "editor");
-        } else if (alt && (k.scancode == SDL_SCANCODE_H ||
-                           k.scancode == SDL_SCANCODE_L)) {
-          ui.focus(k.scancode == SDL_SCANCODE_H ? "editor" : "terminal");
         } else {
+          // Alt+H/J/K/L are spatial pane focus (Lua `pane.focus_*`); no
+          // editor/terminal fallback here so Lua owns them (and minimal
+          // scripts pass them through to the terminal as Meta keys).
           panes.key(k);
         }
         break;
