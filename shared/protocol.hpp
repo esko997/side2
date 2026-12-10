@@ -28,6 +28,8 @@ using BufferId = Id<struct BufferTag>;
 using Generation = Id<struct GenerationTag>;
 using BufferRev = Id<struct BufferRevTag>;
 using RequestId = Id<struct RequestTag>;
+using SpaceId = Id<struct SpaceTag>;
+using TabId = Id<struct TabTag>;
 
 enum class ErrorCode : uint8_t {
   Invalid,
@@ -547,6 +549,144 @@ struct PromptResult {
   int32_t option_index{};
   FIELDS(prompt_id, prompt_epoch, status, option_index)
 };
+struct Label {
+  std::string key, value;
+  FIELDS(key, value)
+};
+struct KeepSpec {
+  bool enabled{};
+  std::string template_name;
+  std::string cwd;
+  std::vector<std::string> argv;
+  std::string harness;
+  std::string external_session_id;
+  FIELDS(enabled, template_name, cwd, argv, harness, external_session_id)
+};
+enum class PaneKind : uint8_t { Terminal, Editor, Custom };
+struct SplitNode {
+  bool is_split{};
+  bool vertical{};
+  uint32_t ratio_milli{500};
+  uint32_t first{}, second{};
+  PaneKind kind{PaneKind::Terminal};
+  SessionId session_id;
+  BufferId buffer_id;
+  std::string pane_name;
+  KeepSpec keep;
+  FIELDS(is_split, vertical, ratio_milli, first, second, kind, session_id,
+         buffer_id, pane_name, keep)
+};
+struct TabState {
+  TabId tab_id;
+  SpaceId space_id;
+  std::string title;
+  bool pinned{};
+  uint32_t active_leaf{};
+  std::vector<SplitNode> nodes;
+  std::vector<Label> labels;
+  std::string meta_json;
+  FIELDS(tab_id, space_id, title, pinned, active_leaf, nodes, labels, meta_json)
+};
+struct SpaceState {
+  SpaceId space_id;
+  std::string name;
+  std::string cwd;
+  TabId active_tab_id;
+  std::vector<TabId> tab_order;
+  std::vector<Label> labels;
+  std::string meta_json;
+  FIELDS(space_id, name, cwd, active_tab_id, tab_order, labels, meta_json)
+};
+struct WorkspaceState {
+  uint64_t workspace_rev{};
+  SpaceId active_space_id;
+  std::vector<SpaceState> spaces;
+  std::vector<TabState> tabs;
+  FIELDS(workspace_rev, active_space_id, spaces, tabs)
+};
+struct WorkspaceGet {
+  FIELDS()
+};
+struct WorkspaceStateUpdated {
+  WorkspaceState state;
+  FIELDS(state)
+};
+struct SpaceCreate {
+  std::string name;
+  std::string cwd;
+  std::vector<Label> labels;
+  std::string meta_json;
+  FIELDS(name, cwd, labels, meta_json)
+};
+struct SpaceUpdate {
+  SpaceId space_id;
+  std::string name;
+  std::string cwd;
+  TabId active_tab_id;
+  std::vector<Label> labels;
+  std::string meta_json;
+  FIELDS(space_id, name, cwd, active_tab_id, labels, meta_json)
+};
+struct SpaceDelete {
+  SpaceId space_id;
+  FIELDS(space_id)
+};
+struct SpaceSelect {
+  SpaceId space_id;
+  FIELDS(space_id)
+};
+struct TabCreate {
+  SpaceId space_id;
+  std::string title;
+  bool pinned{};
+  std::vector<SplitNode> nodes;
+  std::vector<Label> labels;
+  std::string meta_json;
+  FIELDS(space_id, title, pinned, nodes, labels, meta_json)
+};
+struct TabUpdate {
+  TabId tab_id;
+  std::string title;
+  bool pinned{};
+  uint32_t active_leaf{};
+  std::vector<SplitNode> nodes;
+  std::vector<Label> labels;
+  std::string meta_json;
+  FIELDS(tab_id, title, pinned, active_leaf, nodes, labels, meta_json)
+};
+struct TabReorder {
+  SpaceId space_id;
+  std::vector<TabId> tab_order;
+  FIELDS(space_id, tab_order)
+};
+struct TabClose {
+  TabId tab_id;
+  FIELDS(tab_id)
+};
+struct TabSelect {
+  SpaceId space_id;
+  TabId tab_id;
+  FIELDS(space_id, tab_id)
+};
+struct TerminalSessionRegister {
+  SessionId session_id;
+  std::string harness;
+  std::string external_session_id;
+  std::string cwd;
+  FIELDS(session_id, harness, external_session_id, cwd)
+};
+struct TerminalStatusUpdate {
+  SessionId session_id;
+  bool attention{};
+  bool unread{};
+  bool alive{true};
+  int32_t exit_status{-1};
+  FIELDS(session_id, attention, unread, alive, exit_status)
+};
+struct TerminalClearFlags {
+  SessionId session_id;
+  FIELDS(session_id)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -566,7 +706,10 @@ using Message = std::variant<
     LspComplete, LspCompletions, DaemonReload, McpRequest, McpResponse,
     McpNotification, EditorContext, NavigateEditor, AnnotationsUpdated,
     AnnotationsRead, PromptOpened, PromptsRead, PromptListing, PromptAnswer,
-    PromptResult>;
+    PromptResult, WorkspaceState, WorkspaceGet, WorkspaceStateUpdated,
+    SpaceCreate, SpaceUpdate, SpaceDelete, SpaceSelect, TabCreate, TabUpdate,
+    TabReorder, TabClose, TabSelect, TerminalSessionRegister,
+    TerminalStatusUpdate, TerminalClearFlags, SpaceState, TabState>;
 struct Packet {
   RequestId request_id;
   Message message;

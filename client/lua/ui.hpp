@@ -1,5 +1,6 @@
 #pragma once
 #include "client/windows.hpp"
+#include <vector>
 struct lua_State;
 namespace side2::ui {
 class Ui {
@@ -9,18 +10,27 @@ class Ui {
   bool call(int ref, const char *name, int args, bool *handled = nullptr);
 
 public:
+  struct Timer {
+    uint64_t due_ns{};
+    int ref{};
+  };
+  std::vector<Timer> timers;
   Panes *panes;
   Windows &windows;
   WindowId current{};
   Scene *scene{};
   Font *font{};
+  int base_font_px{16};
+  std::string cursor_shape{"default"};
   int reloads{};
   std::string error;
   explicit Ui(Panes &, Windows &, std::string script);
   ~Ui();
   void reload();
+  int tick_timers();
   bool event(const char *kind, float x, float y, float delta = 0,
-             const char *key = "", SDL_Keymod mods = SDL_KMOD_NONE);
+             const char *key = "", SDL_Keymod mods = SDL_KMOD_NONE,
+             int button = 0, int clicks = 0);
   void notify(const char *name);
   void draw(Scene &, Font &, int w, int h);
   void focus(std::string name);

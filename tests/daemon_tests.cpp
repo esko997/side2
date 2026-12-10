@@ -679,6 +679,117 @@ void lag(Fixture &f) {
   check(c.call<TerminalListing>(TerminalList{}).terminals.at(0).alive,
         "responsive peer during slow-client overflow");
 }
+void spaces(Fixture &f) {
+  SpaceId s1_id, s2_id;
+  TabId t1_id, t2_id;
+  {
+    Client c(f.socket);
+    auto init = c.call<WorkspaceState>(WorkspaceGet{});
+    check(init.spaces.empty() && init.tabs.empty(), "initial workspace empty");
+
+    auto s1 = c.call<SpaceState>(
+        SpaceCreate{"side2", f.root, {{"env", "dev"}}, "{\"color\":1}"});
+    auto s2 = c.call<SpaceState>(SpaceCreate{"notes", "/tmp", {}, ""});
+    s1_id = s1.space_id;
+    s2_id = s2.space_id;
+    check(s1.space_id.value > 0 && s2.space_id.value > s1.space_id.value,
+          "space ids monotonic");
+
+    auto term1 =
+        c.call<TerminalCreated>(
+             TerminalCreate{80, 24, f.root, {"/bin/sh", "-c", "printf '\\a'; sleep 30"}})
+            .session_id;
+    auto term2 =
+        c.call<TerminalCreated>(
+             TerminalCreate{80, 24, f.root, {"/bin/sh", "-c", "echo hi; sleep 30"}})
+            .session_id;
+
+    // Build a 3-node split tree: root split (vertical) -> [term1, term2]
+    SplitNode root_split;
+    root_split.is_split = true;
+    root_split.vertical = true;
+    root_split.ratio_milli = 550;
+    root_split.first = 1;
+    root_split.second = 2;
+    SplitNode leaf1;
+    leaf1.kind = PaneKind::Terminal;
+    leaf1.session_id = term1;
+    leaf1.keep = KeepSpec{true, "claude", f.root, {"claude"}, "claude", ""};
+    SplitNode leaf2;
+    leaf2.kind = PaneKind::Terminal;
+    leaf2.session_id = term2;
+
+    auto t1 = c.call<TabState>(TabCreate{
+        s1.space_id, "Agent Split", true, {root_split, leaf1, leaf2}, {{"role", "agent"}}, ""});
+    auto t2 = c.call<TabState>(
+        TabCreate{s1.space_id, "Shell", false, {leaf2}, {}, ""});
+    t1_id = t1.tab_id;
+    t2_id = t2.tab_id;
+    check(t1.nodes.size() == 3 && t2.tab_id.value != t1.tab_id.value,
+          "tabs created with split tree");
+
+    c.call<SpaceState>(TabReorder{s1.space_id, {t2.tab_id, t1.tab_id}});
+    c.call<SpaceState>(TabSelect{s1.space_id, t1.tab_id});
+    c.call<WorkspaceState>(SpaceSelect{s1.space_id});
+
+    // Register official harness external session ID
+    c.call<Ack>(TerminalSessionRegister{term1, "claude", "sess-abc-123", f.root});
+
+    // Wait for BEL attention status push on term1
+    auto st = c.push<TerminalStatusUpdate>(
+        [&](const TerminalStatusUpdate &u) {
+          return u.session_id == term1 && u.attention;
+        });
+    check(st.attention && st.alive, "attention broadcast on BEL");
+    c.call<Ack>(TerminalClearFlags{term1});
+
+    // Verify SpaceUpdate & TabUpdate
+    c.call<SpaceState>(SpaceUpdate{s1.space_id, "side2-main", f.root, t1.tab_id,
+                                   {{"env", "prod"}}, "{\"color\":2}"});
+    auto ws_before = c.call<WorkspaceState>(WorkspaceGet{});
+    check(ws_before.active_space_id == s1.space_id, "active space set");
+    check(ws_before.spaces.size() == 2 && ws_before.tabs.size() == 2,
+          "workspace counts");
+    check(ws_before.spaces[0].name == "side2-main" &&
+              ws_before.spaces[0].tab_order.size() == 2 &&
+              ws_before.spaces[0].tab_order[0] == t2.tab_id,
+          "reordered tab order preserved");
+  }
+
+  // Hard crash (SIGKILL) and restart side2d: Spaces, Tabs, SplitNodes & KeepSpec must survive!
+  f.stop(SIGKILL);
+  f.start();
+
+  Client c2(f.socket);
+  auto ws_after = c2.call<WorkspaceState>(WorkspaceGet{});
+  check(ws_after.active_space_id == s1_id, "active space survived SIGKILL");
+  check(ws_after.spaces.size() == 2 && ws_after.tabs.size() == 2,
+        "spaces and tabs survived SIGKILL");
+  check(ws_after.spaces[0].name == "side2-main" &&
+            ws_after.spaces[0].tab_order[0] == t2_id,
+        "tab order survived SIGKILL");
+  bool found_keep = false;
+  for (const auto &t : ws_after.tabs) {
+    if (t.tab_id == t1_id) {
+      check(t.nodes.size() == 3 && t.nodes[0].is_split &&
+                t.nodes[0].ratio_milli == 550,
+            "split tree survived SIGKILL");
+      check(t.nodes[1].keep.harness == "claude" &&
+                t.nodes[1].keep.external_session_id == "sess-abc-123" &&
+                t.nodes[1].keep.cwd == f.root,
+            "KeepSpec harness resume ID survived SIGKILL");
+      found_keep = true;
+    }
+  }
+  check(found_keep, "found recovered agent tab");
+
+  // Test TabClose & SpaceDelete
+  c2.call<Ack>(TabClose{t2_id});
+  c2.call<Ack>(SpaceDelete{s2_id});
+  auto ws_closed = c2.call<WorkspaceState>(WorkspaceGet{});
+  check(ws_closed.spaces.size() == 1 && ws_closed.tabs.size() == 1,
+        "tab close and space delete");
+}
 int pty_fixture(const char *expected_cwd) {
   if (fs::current_path() != expected_cwd || !getenv("SIDE2_SESSION_ID") ||
       !getenv("SIDE2_DAEMON_ID") || !getenv("SIDE2_SOCKET") ||
@@ -753,6 +864,8 @@ int main(int argc, char **argv) {
 #endif
     else if (suite == "lag")
       lag(f);
+    else if (suite == "spaces")
+      spaces(f);
     else
       throw std::runtime_error("unknown suite");
     auto pid = std::to_string(f.pid);

@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -22,7 +23,11 @@ class Workspace {
   void frame(TerminalFrame);
 
 public:
-  std::set<SessionId> subscribed, unread;
+  std::set<SessionId> subscribed, unread, attention;
+  std::map<SessionId, TerminalFrame> screens;
+  std::map<SessionId, TerminalStatusUpdate> statuses;
+  std::map<BufferId, BufferSnapshot> buffers;
+  WorkspaceState space_state;
   std::vector<TerminalSummary> sessions();
   Welcome welcome;
   TerminalFrame screen;
@@ -43,14 +48,23 @@ public:
   ~Workspace();
   Message request(Message);
   void drain();
+  void refresh_workspace();
   void terminal(SessionId); // zero creates
+  SessionId terminal_create(const std::string &cwd,
+                            const std::vector<std::string> &argv,
+                            uint16_t cols = 80, uint16_t rows = 24);
+  const TerminalFrame *screen_for(SessionId);
+  const BufferSnapshot *buffer_for(BufferId);
+  void clear_flags(SessionId);
   void open(BufferId, const std::string &path = {});
   void edit(size_t start, size_t end, std::string replacement, size_t cursor);
   void save(std::string path);
   void scroll_terminal(int lines);
   void resize(int cols, int rows, int cw, int ch);
+  void resize_session(SessionId, int cols, int rows, int cw, int ch);
 
 private:
   uint16_t last_cw{}, last_ch{};
+  std::map<SessionId, std::pair<uint16_t, uint16_t>> last_cell_px;
 };
 } // namespace side2::ui

@@ -84,8 +84,240 @@ enum Op {
   Undo,
   Redo,
   SaveFile,
-  OpenFile
+  OpenFile,
+  TermCreate,
+  ClipGet,
+  ClipSet,
+  CopySel,
+  PasteClip,
+  SetCursor,
+  ZoomFont,
+  FontSize,
+  AfterTimer,
+  ReloadUi,
+  ReloadDaemon,
+  FsList,
+  CwdPath,
+  SpacesState,
+  SpaceNew,
+  SpaceEdit,
+  SpaceDel,
+  SpaceSel,
+  TabNew,
+  TabEdit,
+  TabReord,
+  TabDel,
+  TabSel,
+  RegSession,
+  ClearFlags,
+  TermStatus
 };
+std::vector<Label> read_labels(lua_State *l, int idx) {
+  std::vector<Label> out;
+  if (!lua_istable(l, idx))
+    return out;
+  lua_pushnil(l);
+  while (lua_next(l, idx)) {
+    if (lua_type(l, -2) == LUA_TSTRING && lua_isstring(l, -1))
+      out.push_back({str(l, -2), str(l, -1)});
+    lua_pop(l, 1);
+  }
+  return out;
+}
+void push_labels(lua_State *l, const std::vector<Label> &labels) {
+  lua_newtable(l);
+  for (const auto &lb : labels) {
+    push(l, lb.value);
+    lua_setfield(l, -2, lb.key.c_str());
+  }
+}
+std::vector<SplitNode> read_nodes(lua_State *l, int idx) {
+  std::vector<SplitNode> out;
+  if (!lua_istable(l, idx))
+    return out;
+  int n = int(lua_objlen(l, idx));
+  for (int i = 1; i <= n; ++i) {
+    lua_rawgeti(l, idx, i);
+    SplitNode node;
+    lua_getfield(l, -1, "is_split");
+    node.is_split = lua_toboolean(l, -1);
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "vertical");
+    node.vertical = lua_toboolean(l, -1);
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "ratio");
+    if (lua_isnumber(l, -1))
+      node.ratio_milli = uint32_t(
+          std::clamp<int>(int(std::lround(lua_tonumber(l, -1) * 1000.0)), 50,
+                          950));
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "first");
+    node.first =
+        uint32_t(std::max<lua_Integer>(0, luaL_optinteger(l, -1, 1) - 1));
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "second");
+    node.second =
+        uint32_t(std::max<lua_Integer>(0, luaL_optinteger(l, -1, 1) - 1));
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "kind");
+    if (lua_isstring(l, -1)) {
+      auto k = str(l, -1);
+      node.kind = k == "editor"   ? PaneKind::Editor
+                  : k == "custom" ? PaneKind::Custom
+                                  : PaneKind::Terminal;
+    }
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "session_id");
+    node.session_id.value =
+        uint64_t(std::max<lua_Integer>(0, luaL_optinteger(l, -1, 0)));
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "buffer_id");
+    node.buffer_id.value =
+        uint64_t(std::max<lua_Integer>(0, luaL_optinteger(l, -1, 0)));
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "pane_name");
+    if (lua_isstring(l, -1))
+      node.pane_name = str(l, -1);
+    lua_pop(l, 1);
+    lua_getfield(l, -1, "keep");
+    if (lua_istable(l, -1)) {
+      lua_getfield(l, -1, "enabled");
+      node.keep.enabled = lua_toboolean(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, -1, "template");
+      if (lua_isstring(l, -1))
+        node.keep.template_name = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, -1, "cwd");
+      if (lua_isstring(l, -1))
+        node.keep.cwd = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, -1, "harness");
+      if (lua_isstring(l, -1))
+        node.keep.harness = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, -1, "external_session_id");
+      if (lua_isstring(l, -1))
+        node.keep.external_session_id = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, -1, "argv");
+      if (lua_istable(l, -1)) {
+        for (int j = 1; j <= int(lua_objlen(l, -1)); ++j) {
+          lua_rawgeti(l, -1, j);
+          if (lua_isstring(l, -1))
+            node.keep.argv.push_back(str(l, -1));
+          lua_pop(l, 1);
+        }
+      }
+      lua_pop(l, 1);
+    }
+    lua_pop(l, 1);
+    out.push_back(std::move(node));
+    lua_pop(l, 1);
+  }
+  return out;
+}
+void push_nodes(lua_State *l, const std::vector<SplitNode> &nodes) {
+  lua_newtable(l);
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto &n = nodes[i];
+    lua_newtable(l);
+    lua_pushboolean(l, n.is_split);
+    lua_setfield(l, -2, "is_split");
+    lua_pushboolean(l, n.vertical);
+    lua_setfield(l, -2, "vertical");
+    lua_pushnumber(l, double(n.ratio_milli) / 1000.0);
+    lua_setfield(l, -2, "ratio");
+    lua_pushinteger(l, n.first + 1);
+    lua_setfield(l, -2, "first");
+    lua_pushinteger(l, n.second + 1);
+    lua_setfield(l, -2, "second");
+    push(l, n.kind == PaneKind::Editor   ? "editor"
+            : n.kind == PaneKind::Custom ? "custom"
+                                         : "terminal");
+    lua_setfield(l, -2, "kind");
+    lua_pushnumber(l, n.session_id.value);
+    lua_setfield(l, -2, "session_id");
+    lua_pushnumber(l, n.buffer_id.value);
+    lua_setfield(l, -2, "buffer_id");
+    push(l, n.pane_name);
+    lua_setfield(l, -2, "pane_name");
+    lua_newtable(l);
+    lua_pushboolean(l, n.keep.enabled);
+    lua_setfield(l, -2, "enabled");
+    push(l, n.keep.template_name);
+    lua_setfield(l, -2, "template");
+    push(l, n.keep.cwd);
+    lua_setfield(l, -2, "cwd");
+    push(l, n.keep.harness);
+    lua_setfield(l, -2, "harness");
+    push(l, n.keep.external_session_id);
+    lua_setfield(l, -2, "external_session_id");
+    lua_newtable(l);
+    for (size_t j = 0; j < n.keep.argv.size(); ++j) {
+      push(l, n.keep.argv[j]);
+      lua_rawseti(l, -2, int(j + 1));
+    }
+    lua_setfield(l, -2, "argv");
+    lua_setfield(l, -2, "keep");
+    lua_rawseti(l, -2, int(i + 1));
+  }
+}
+void push_workspace(lua_State *l, const WorkspaceState &st) {
+  lua_newtable(l);
+  lua_pushnumber(l, st.workspace_rev);
+  lua_setfield(l, -2, "rev");
+  lua_pushnumber(l, st.active_space_id.value);
+  lua_setfield(l, -2, "active_space_id");
+  lua_newtable(l);
+  for (size_t i = 0; i < st.spaces.size(); ++i) {
+    const auto &s = st.spaces[i];
+    lua_newtable(l);
+    lua_pushnumber(l, s.space_id.value);
+    lua_setfield(l, -2, "id");
+    push(l, s.name);
+    lua_setfield(l, -2, "name");
+    push(l, s.cwd);
+    lua_setfield(l, -2, "cwd");
+    lua_pushnumber(l, s.active_tab_id.value);
+    lua_setfield(l, -2, "active_tab_id");
+    lua_newtable(l);
+    for (size_t j = 0; j < s.tab_order.size(); ++j) {
+      lua_pushnumber(l, s.tab_order[j].value);
+      lua_rawseti(l, -2, int(j + 1));
+    }
+    lua_setfield(l, -2, "tab_order");
+    push_labels(l, s.labels);
+    lua_setfield(l, -2, "labels");
+    push(l, s.meta_json);
+    lua_setfield(l, -2, "meta");
+    lua_rawseti(l, -2, int(i + 1));
+  }
+  lua_setfield(l, -2, "spaces");
+  lua_newtable(l);
+  for (size_t i = 0; i < st.tabs.size(); ++i) {
+    const auto &t = st.tabs[i];
+    lua_newtable(l);
+    lua_pushnumber(l, t.tab_id.value);
+    lua_setfield(l, -2, "id");
+    lua_pushnumber(l, t.space_id.value);
+    lua_setfield(l, -2, "space_id");
+    push(l, t.title);
+    lua_setfield(l, -2, "title");
+    lua_pushboolean(l, t.pinned);
+    lua_setfield(l, -2, "pinned");
+    lua_pushinteger(l, t.active_leaf + 1);
+    lua_setfield(l, -2, "active_leaf");
+    push_nodes(l, t.nodes);
+    lua_setfield(l, -2, "nodes");
+    push_labels(l, t.labels);
+    lua_setfield(l, -2, "labels");
+    push(l, t.meta_json);
+    lua_setfield(l, -2, "meta");
+    lua_rawseti(l, -2, int(i + 1));
+  }
+  lua_setfield(l, -2, "tabs");
+}
 void push_row(lua_State *l, const Row &row, uint32_t y) {
   lua_newtable(l);
   lua_pushnumber(l, y);
@@ -121,16 +353,25 @@ int binding(lua_State *l) {
     case VisibleLines: {
       SessionId id{uint64_t(luaL_checkinteger(l, 1))};
       lua_newtable(l);
-      if (id != ws.screen.session_id)
+      const TerminalFrame *sc =
+          id == ws.screen.session_id ? &ws.screen : ws.screen_for(id);
+      if (!sc)
         return 1;
       uint32_t y = 0;
-      for (auto *rows : {&ws.history, &ws.screen.changed})
-        for (auto &row : *rows) {
-          if (y >= ws.screen.rows)
+      if (id == ws.screen.session_id) {
+        for (auto &row : ws.history) {
+          if (y >= sc->rows)
             break;
           push_row(l, row, y);
           lua_rawseti(l, -2, ++y);
         }
+      }
+      for (auto &row : sc->changed) {
+        if (y >= sc->rows)
+          break;
+        push_row(l, row, y);
+        lua_rawseti(l, -2, ++y);
+      }
       return 1;
     }
     case Scrollback: {
@@ -610,8 +851,12 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "id");
         lua_pushboolean(l, t.alive);
         lua_setfield(l, -2, "alive");
+        lua_pushinteger(l, t.exit_status);
+        lua_setfield(l, -2, "exit_status");
         lua_pushboolean(l, ws.unread.contains(t.session_id));
         lua_setfield(l, -2, "unread");
+        lua_pushboolean(l, ws.attention.contains(t.session_id));
+        lua_setfield(l, -2, "attention");
         lua_rawseti(l, -2, i++);
       }
       return 1;
@@ -643,11 +888,261 @@ int binding(lua_State *l) {
       auto &c = canvas(l);
       auto id = uint64_t(luaL_checknumber(l, 1));
       auto r = rect(l, 2);
-      if (op == Terminal && id == ws.screen.session_id.value)
-        u.panes->terminal(c, *u.font, r);
-      if (op == Editor && id == ws.buffer.buffer_id.value)
-        u.panes->editor(c, *u.font, r);
+      if (op == Terminal)
+        u.panes->terminal(c, *u.font, r, {id});
+      if (op == Editor)
+        u.panes->editor(c, *u.font, r, {id});
       break;
+    }
+    case TermCreate: {
+      std::string cwd = lua_isstring(l, 1) ? str(l, 1) : std::string();
+      std::vector<std::string> argv;
+      if (lua_istable(l, 2)) {
+        for (int i = 1; i <= int(lua_objlen(l, 2)); ++i) {
+          lua_rawgeti(l, 2, i);
+          if (lua_isstring(l, -1))
+            argv.push_back(str(l, -1));
+          lua_pop(l, 1);
+        }
+      }
+      auto sid = ws.terminal_create(cwd, argv);
+      lua_pushnumber(l, sid.value);
+      return 1;
+    }
+    case ClipGet: {
+      char *clip = SDL_GetClipboardText();
+      push(l, clip ? clip : "");
+      if (clip)
+        SDL_free(clip);
+      return 1;
+    }
+    case ClipSet: {
+      auto text = str(l, 1);
+      SDL_SetClipboardText(text.c_str());
+      return 0;
+    }
+    case CopySel:
+      lua_pushboolean(l, u.panes->copy_selection());
+      return 1;
+    case PasteClip:
+      lua_pushboolean(l, u.panes->paste_clipboard());
+      return 1;
+    case SetCursor:
+      u.cursor_shape = str(l, 1);
+      return 0;
+    case ZoomFont: {
+      int delta = luaL_optinteger(l, 1, 0);
+      u.base_font_px =
+          delta == 0 ? 16 : std::clamp(u.base_font_px + delta, 10, 36);
+      u.windows.invalidate();
+      lua_pushinteger(l, u.base_font_px);
+      return 1;
+    }
+    case FontSize:
+      lua_pushinteger(l, u.base_font_px);
+      return 1;
+    case AfterTimer: {
+      int ms = std::max<int>(1, luaL_checkinteger(l, 1));
+      luaL_checktype(l, 2, LUA_TFUNCTION);
+      lua_pushvalue(l, 2);
+      int ref = luaL_ref(l, LUA_REGISTRYINDEX);
+      u.timers.push_back({SDL_GetTicksNS() + uint64_t(ms) * 1000000ull, ref});
+      return 0;
+    }
+    case ReloadUi:
+      u.reload();
+      u.windows.invalidate();
+      return 0;
+    case ReloadDaemon:
+      ws.request(DaemonReload{});
+      return 0;
+    case FsList: {
+      namespace fs = std::filesystem;
+      auto dir = str(l, 1);
+      lua_newtable(l);
+      std::error_code ec;
+      if (dir.empty() || !fs::is_directory(dir, ec))
+        return 1;
+      struct Entry {
+        std::string name, path;
+        bool is_dir;
+      };
+      std::vector<Entry> items;
+      for (auto &e : fs::directory_iterator(dir, ec)) {
+        if (items.size() >= 500)
+          break;
+        auto name = e.path().filename().string();
+        if (name == ".git" || name == ".tools" || name == "build" ||
+            name == "build-appimage" || name == "node_modules")
+          continue;
+        items.push_back({name, e.path().string(), e.is_directory(ec)});
+      }
+      std::sort(items.begin(), items.end(), [](const Entry &a, const Entry &b) {
+        if (a.is_dir != b.is_dir)
+          return a.is_dir > b.is_dir;
+        return a.name < b.name;
+      });
+      int idx = 0;
+      for (const auto &it : items) {
+        lua_newtable(l);
+        push(l, it.name);
+        lua_setfield(l, -2, "name");
+        push(l, it.path);
+        lua_setfield(l, -2, "path");
+        lua_pushboolean(l, it.is_dir);
+        lua_setfield(l, -2, "is_dir");
+        lua_rawseti(l, -2, ++idx);
+      }
+      return 1;
+    }
+    case CwdPath: {
+      std::error_code ec;
+      auto cwd = std::filesystem::current_path(ec).string();
+      push(l, cwd);
+      return 1;
+    }
+    case SpacesState:
+      push_workspace(l, ws.space_state);
+      return 1;
+    case SpaceNew: {
+      SpaceCreate req{str(l, 1), luaL_optstring(l, 2, ""), read_labels(l, 3),
+                      luaL_optstring(l, 4, "")};
+      auto s = std::get<SpaceState>(ws.request(req));
+      ws.refresh_workspace();
+      lua_pushnumber(l, s.space_id.value);
+      return 1;
+    }
+    case SpaceEdit: {
+      SpaceId sid{uint64_t(luaL_checkinteger(l, 1))};
+      luaL_checktype(l, 2, LUA_TTABLE);
+      SpaceUpdate req{sid};
+      lua_getfield(l, 2, "name");
+      req.name = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "cwd");
+      req.cwd = luaL_optstring(l, -1, "");
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "active_tab_id");
+      req.active_tab_id.value =
+          uint64_t(std::max<lua_Integer>(0, luaL_optinteger(l, -1, 0)));
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "labels");
+      req.labels = read_labels(l, lua_gettop(l));
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "meta");
+      req.meta_json = luaL_optstring(l, -1, "");
+      lua_pop(l, 1);
+      ws.request(req);
+      ws.refresh_workspace();
+      return 0;
+    }
+    case SpaceDel:
+      ws.request(SpaceDelete{{uint64_t(luaL_checkinteger(l, 1))}});
+      ws.refresh_workspace();
+      return 0;
+    case SpaceSel:
+      ws.space_state = std::get<WorkspaceState>(
+          ws.request(SpaceSelect{{uint64_t(luaL_checkinteger(l, 1))}}));
+      return 0;
+    case TabNew: {
+      SpaceId sid{uint64_t(luaL_checkinteger(l, 1))};
+      luaL_checktype(l, 2, LUA_TTABLE);
+      TabCreate req{sid};
+      lua_getfield(l, 2, "title");
+      req.title = luaL_optstring(l, -1, "Tab");
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "pinned");
+      req.pinned = lua_toboolean(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "nodes");
+      req.nodes = read_nodes(l, lua_gettop(l));
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "labels");
+      req.labels = read_labels(l, lua_gettop(l));
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "meta");
+      req.meta_json = luaL_optstring(l, -1, "");
+      lua_pop(l, 1);
+      auto t = std::get<TabState>(ws.request(req));
+      ws.refresh_workspace();
+      lua_pushnumber(l, t.tab_id.value);
+      return 1;
+    }
+    case TabEdit: {
+      TabId tid{uint64_t(luaL_checkinteger(l, 1))};
+      luaL_checktype(l, 2, LUA_TTABLE);
+      TabUpdate req{tid};
+      lua_getfield(l, 2, "title");
+      req.title = luaL_optstring(l, -1, "Tab");
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "pinned");
+      req.pinned = lua_toboolean(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "active_leaf");
+      req.active_leaf =
+          uint32_t(std::max<lua_Integer>(0, luaL_optinteger(l, -1, 1) - 1));
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "nodes");
+      req.nodes = read_nodes(l, lua_gettop(l));
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "labels");
+      req.labels = read_labels(l, lua_gettop(l));
+      lua_pop(l, 1);
+      lua_getfield(l, 2, "meta");
+      req.meta_json = luaL_optstring(l, -1, "");
+      lua_pop(l, 1);
+      ws.request(req);
+      ws.refresh_workspace();
+      return 0;
+    }
+    case TabReord: {
+      SpaceId sid{uint64_t(luaL_checkinteger(l, 1))};
+      luaL_checktype(l, 2, LUA_TTABLE);
+      TabReorder req{sid};
+      for (int i = 1; i <= int(lua_objlen(l, 2)); ++i) {
+        lua_rawgeti(l, 2, i);
+        req.tab_order.push_back({uint64_t(luaL_checkinteger(l, -1))});
+        lua_pop(l, 1);
+      }
+      ws.request(req);
+      ws.refresh_workspace();
+      return 0;
+    }
+    case TabDel:
+      ws.request(TabClose{{uint64_t(luaL_checkinteger(l, 1))}});
+      ws.refresh_workspace();
+      return 0;
+    case TabSel:
+      ws.request(TabSelect{{uint64_t(luaL_checkinteger(l, 1))},
+                           {uint64_t(luaL_checkinteger(l, 2))}});
+      ws.refresh_workspace();
+      return 0;
+    case RegSession:
+      ws.request(TerminalSessionRegister{
+          {uint64_t(luaL_checkinteger(l, 1))},
+          str(l, 2),
+          str(l, 3),
+          luaL_optstring(l, 4, "")});
+      ws.refresh_workspace();
+      return 0;
+    case ClearFlags:
+      ws.clear_flags({uint64_t(luaL_checkinteger(l, 1))});
+      return 0;
+    case TermStatus: {
+      SessionId sid{uint64_t(luaL_checkinteger(l, 1))};
+      auto it = ws.statuses.find(sid);
+      lua_newtable(l);
+      lua_pushboolean(l, it != ws.statuses.end() ? it->second.attention
+                                                 : ws.attention.contains(sid));
+      lua_setfield(l, -2, "attention");
+      lua_pushboolean(l, it != ws.statuses.end() ? it->second.unread
+                                                 : ws.unread.contains(sid));
+      lua_setfield(l, -2, "unread");
+      lua_pushboolean(l, it != ws.statuses.end() ? it->second.alive : false);
+      lua_setfield(l, -2, "alive");
+      lua_pushinteger(l, it != ws.statuses.end() ? it->second.exit_status : -1);
+      lua_setfield(l, -2, "exit_status");
+      return 1;
     }
     case Sessions:
     case Buffers: {
@@ -754,7 +1249,33 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
   table(L, this, "terminal",
         {{"visible_lines", VisibleLines},
          {"scrollback", Scrollback},
-         {"blocks", Blocks}});
+         {"blocks", Blocks},
+         {"copy", CopySel},
+         {"paste", PasteClip}});
+  table(L, this, "clipboard", {{"get", ClipGet}, {"set", ClipSet}});
+  table(L, this, "fs", {{"list", FsList}});
+  table(L, this, "system",
+        {{"set_cursor", SetCursor},
+         {"zoom", ZoomFont},
+         {"font_size", FontSize},
+         {"after", AfterTimer},
+         {"reload", ReloadUi},
+         {"daemon_reload", ReloadDaemon},
+         {"cwd", CwdPath}});
+  table(L, this, "spaces",
+        {{"state", SpacesState},
+         {"create", SpaceNew},
+         {"update", SpaceEdit},
+         {"delete", SpaceDel},
+         {"select", SpaceSel},
+         {"tab_create", TabNew},
+         {"tab_update", TabEdit},
+         {"tab_reorder", TabReord},
+         {"tab_close", TabDel},
+         {"tab_select", TabSel},
+         {"register_session", RegSession},
+         {"clear_flags", ClearFlags},
+         {"status", TermStatus}});
   table(L, this, "editor",
         {{"jump", Jump},
          {"is_file", RegularFile},
@@ -771,7 +1292,9 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"undo", Undo},
          {"redo", Redo},
          {"open", OpenFile},
-         {"save", SaveFile}});
+         {"save", SaveFile},
+         {"copy", CopySel},
+         {"paste", PasteClip}});
   table(L, this, "window",
         {{"open", WinOpen},
          {"close", WinClose},
@@ -803,6 +1326,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"summaries", Summary},
          {"buffers", Buffers},
          {"terminal", Attach},
+         {"terminal_create", TermCreate},
          {"buffer", Open},
          {"layout_get", GetLayout},
          {"layout_set", SetLayout},
@@ -820,6 +1344,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
     assets = fs::read_symlink("/proc/self/exe").parent_path() / "lua/ui";
   push(L, fs::absolute(assets).string());
   lua_setglobal(L, "SIDE2_UI_DIR");
+  push(L, fs::absolute(path).string());
+  lua_setglobal(L, "SIDE2_UI_PATH");
   if (luaL_dofile(L, (assets / "runtime.lua").c_str())) {
     std::string msg = lua_tostring(L, -1);
     lua_close(L);
@@ -829,7 +1355,49 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
   state = luaL_ref(L, LUA_REGISTRYINDEX);
   reload();
 }
-Ui::~Ui() { lua_close(L); }
+Ui::~Ui() {
+  if (L) {
+    for (auto &t : timers)
+      luaL_unref(L, LUA_REGISTRYINDEX, t.ref);
+    timers.clear();
+    lua_close(L);
+  }
+}
+int Ui::tick_timers() {
+  if (timers.empty())
+    return -1;
+  uint64_t now = SDL_GetTicksNS();
+  std::vector<int> ready;
+  uint64_t next_due = UINT64_MAX;
+  for (auto it = timers.begin(); it != timers.end();) {
+    if (it->due_ns <= now) {
+      ready.push_back(it->ref);
+      it = timers.erase(it);
+    } else {
+      next_due = std::min(next_due, it->due_ns);
+      ++it;
+    }
+  }
+  for (int ref : ready) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+    if (lua_pcall(L, 0, 0, 0)) {
+      error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "Lua timer failed";
+      lua_pop(L, 1);
+      std::fprintf(stderr, "Lua timer: %s\n", error.c_str());
+    }
+  }
+  if (!ready.empty())
+    windows.invalidate();
+  if (timers.empty())
+    return -1;
+  now = SDL_GetTicksNS();
+  for (auto &t : timers)
+    next_due = std::min(next_due, t.due_ns);
+  if (next_due <= now)
+    return 0;
+  return int((next_due - now + 999999) / 1000000);
+}
 bool Ui::call(int ref, const char *name, int args, bool *handled) {
   int base = lua_gettop(L) - args;
   lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
@@ -894,7 +1462,7 @@ void Ui::reload() {
   error.clear();
 }
 bool Ui::event(const char *kind, float x, float y, float delta, const char *key,
-               SDL_Keymod mods) {
+               SDL_Keymod mods, int button, int clicks) {
   if (module == -1)
     return false;
   lua_newtable(L);
@@ -910,10 +1478,18 @@ bool Ui::event(const char *kind, float x, float y, float delta, const char *key,
   lua_setfield(L, -2, "delta");
   lua_pushinteger(L, current);
   lua_setfield(L, -2, "window");
+  lua_pushinteger(L, button);
+  lua_setfield(L, -2, "button");
+  lua_pushinteger(L, clicks);
+  lua_setfield(L, -2, "clicks");
   lua_pushboolean(L, mods & SDL_KMOD_CTRL);
   lua_setfield(L, -2, "ctrl");
   lua_pushboolean(L, mods & SDL_KMOD_SHIFT);
   lua_setfield(L, -2, "shift");
+  lua_pushboolean(L, mods & SDL_KMOD_ALT);
+  lua_setfield(L, -2, "alt");
+  lua_pushboolean(L, mods & SDL_KMOD_GUI);
+  lua_setfield(L, -2, "super");
   bool handled = false;
   call(module, "on_event", 1, &handled);
   return handled;
@@ -931,6 +1507,8 @@ void Ui::focus(std::string name) {
 void Ui::draw(Scene &s, Font &f, int w, int h) {
   scene = &s;
   font = &f;
+  cursor_shape = "default";
+  panes->mounted.clear();
   panes->editor_box = panes->terminal_box = {};
   if (module != -1) {
     lua_pushnumber(L, w);
