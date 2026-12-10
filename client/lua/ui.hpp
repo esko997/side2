@@ -22,7 +22,11 @@ public:
   WindowId current{};
   Scene *scene{};
   Font *font{};
-  int base_font_px{16};
+  int base_font_px{14};
+  int ui_font_px{13};
+  float ui_scale{1.0f};
+  std::string code_font_family{"monospace"};
+  std::string ui_font_family{"sans-serif"};
   std::string cursor_shape{"default"};
   int reloads{};
   std::string error;

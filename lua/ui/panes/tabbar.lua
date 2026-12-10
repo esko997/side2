@@ -123,13 +123,13 @@ return {
             if sum.alive then alive_set[sum.id] = true end
         end
 
-        -- Right-hand action buttons (Split V, Split H, Zoom, Palette)
+        -- Right-hand action buttons (Split V, Split H, Zoom, Palette, Settings)
         local btn_h = r.h - 8
-        local actions_w = 148
-        local ax = r.x + r.w - actions_w - 6
+        local actions_w = 212
+        local ax = r.x + r.w - actions_w - 8
         local ay = r.y + 4
         local btns = T.row({x = ax, y = ay, w = actions_w, h = btn_h},
-            {{size = 32}, {size = 32}, {size = 32}, {flex = 1}}, {gap = 4})
+            {{size = 30}, {size = 30}, {size = 30}, {size = 52}, {flex = 1}}, {gap = 4})
         if T.button("act_split_v", btns[1], "|", {bg = 0x1c242dff, fg = th.muted}).clicked then
             side2.commands.run("pane.split_right")
         end
@@ -145,6 +145,9 @@ return {
         end
         if T.button("act_palette", btns[4], "Cmd", {bg = 0x1c242dff, fg = th.accent}).clicked then
             side2.commands.run("palette.open")
+        end
+        if T.button("act_settings", btns[5], "Prefs", {bg = 0x1c242dff, fg = th.muted}).clicked then
+            side2.commands.run("settings.open")
         end
 
         -- Tabs strip

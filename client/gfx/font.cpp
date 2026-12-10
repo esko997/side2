@@ -1,16 +1,21 @@
 #include "client/gfx/font.hpp"
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <hb-ft.h>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 namespace side2::ui {
 namespace {
-std::string match(uint32_t cp) {
+std::string match_font(const std::string &family, uint32_t cp) {
   FcPattern *p = FcPatternCreate();
-  FcPatternAddString(p, FC_FAMILY, (const FcChar8 *)"monospace");
+  const char *fam = family.empty() ? "monospace" : family.c_str();
+  FcPatternAddString(p, FC_FAMILY, reinterpret_cast<const FcChar8 *>(fam));
   if (cp) {
     auto chars = FcCharSetCreate();
     FcCharSetAddChar(chars, cp);
@@ -25,11 +30,24 @@ std::string match(uint32_t cp) {
   FcChar8 *path = nullptr;
   std::string out;
   if (f && FcPatternGetString(f, FC_FILE, 0, &path) == FcResultMatch)
-    out = (const char *)path;
+    out = reinterpret_cast<const char *>(path);
   if (f)
     FcPatternDestroy(f);
   return out;
 }
+
+std::string resolve_spec(const std::string &spec, const std::string &fallback) {
+  if (!spec.empty()) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(spec, ec))
+      return spec;
+    auto matched = match_font(spec, 0);
+    if (!matched.empty())
+      return matched;
+  }
+  return match_font(fallback, 0);
+}
+
 uint32_t scalar(std::string_view s, size_t &i) {
   unsigned c = (unsigned char)s[i++];
   if (c < 128)
@@ -44,6 +62,7 @@ struct Face {
   FT_Face ft{};
   hb_font_t *hb{};
   float scale{1};
+  int pixel_size{};
   ~Face() {
     if (hb)
       hb_font_destroy(hb);
@@ -61,16 +80,55 @@ struct Glyph {
   int x{}, y{}, w{}, h{}, left{}, top{};
 };
 } // namespace
+
+std::vector<FontFamily> list_font_families() {
+  std::map<std::string, bool> by_name;
+  FcPattern *pat = FcPatternCreate();
+  FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_SPACING, nullptr);
+  FcFontSet *fs = FcFontList(nullptr, pat, os);
+  if (fs) {
+    for (int i = 0; i < fs->nfont; ++i) {
+      FcChar8 *fam = nullptr;
+      int spacing = FC_PROPORTIONAL;
+      if (FcPatternGetString(fs->fonts[i], FC_FAMILY, 0, &fam) ==
+              FcResultMatch &&
+          fam) {
+        FcPatternGetInteger(fs->fonts[i], FC_SPACING, 0, &spacing);
+        std::string name = reinterpret_cast<const char *>(fam);
+        bool mono = (spacing == FC_MONO || spacing == FC_DUAL ||
+                     spacing == FC_CHARCELL);
+        auto it = by_name.find(name);
+        if (it == by_name.end())
+          by_name.emplace(std::move(name), mono);
+        else
+          it->second = it->second || mono;
+      }
+    }
+    FcFontSetDestroy(fs);
+  }
+  FcObjectSetDestroy(os);
+  FcPatternDestroy(pat);
+  std::vector<FontFamily> out;
+  out.reserve(by_name.size());
+  for (auto &[name, mono] : by_name)
+    out.push_back({name, mono});
+  return out;
+}
+
 struct Font::Impl {
   FT_Library ft{};
-  int size{}, x = 1, y = 1, shelf{};
+  int x = 1, y = 1, shelf{};
   bool full{};
-  std::map<std::string, Face> faces;
-  std::map<uint32_t, Face *> fallbacks;
+  float dpr{1.0f};
+  std::string code_family{"monospace"}, ui_family{"sans-serif"};
+  std::map<std::pair<std::string, int>, Face> faces;
+  std::map<std::pair<Face *, uint32_t>, Face *> fallbacks;
   std::map<std::pair<Face *, unsigned>, Glyph> glyphs;
-  Face *base{};
-  std::map<std::string, std::vector<Placement>, std::less<>> runs;
-  std::vector<Placement> shape(std::string_view);
+  Face *code_base{};
+  Face *ui_base{};
+  std::map<std::pair<Face *, std::string>, std::vector<Placement>> runs;
+  std::vector<Placement> shape(Face *base_face, const std::string &fam,
+                               int px_size, std::string_view);
   Impl() {
     if (FT_Init_FreeType(&ft))
       throw std::runtime_error("FreeType initialization failed");
@@ -79,29 +137,33 @@ struct Font::Impl {
     faces.clear();
     FT_Done_FreeType(ft);
   }
-  Face &load(const std::string &path) {
-    auto [it, fresh] = faces.try_emplace(path);
+  Face &load(const std::string &path, int px_size) {
+    auto key = std::make_pair(path, px_size);
+    auto [it, fresh] = faces.try_emplace(key);
     auto &f = it->second;
     if (fresh) {
+      f.pixel_size = px_size;
       if (FT_New_Face(ft, path.c_str(), 0, &f.ft))
         throw std::runtime_error("cannot open font " + path);
-      if (FT_Set_Pixel_Sizes(f.ft, 0, size)) {
+      if (FT_Set_Pixel_Sizes(f.ft, 0, px_size)) {
         if (!f.ft->num_fixed_sizes || FT_Select_Size(f.ft, 0))
           throw std::runtime_error("font has no usable size");
-        f.scale = float(size) / f.ft->size->metrics.y_ppem;
+        f.scale = float(px_size) / f.ft->size->metrics.y_ppem;
       }
       f.hb = hb_ft_font_create_referenced(f.ft);
     }
     return f;
   }
-  Face *face(uint32_t cp) {
-    if (FT_Get_Char_Index(base->ft, cp) || cp == 0xfe0f || cp == 0x200d)
-      return base;
-    auto [it, fresh] = fallbacks.try_emplace(cp, base);
+  Face *face(Face *base_face, const std::string &fam, int px_size,
+             uint32_t cp) {
+    if (FT_Get_Char_Index(base_face->ft, cp) || cp == 0xfe0f || cp == 0x200d)
+      return base_face;
+    auto key = std::make_pair(base_face, cp);
+    auto [it, fresh] = fallbacks.try_emplace(key, base_face);
     if (fresh) {
-      auto path = match(cp);
+      auto path = match_font(fam, cp);
       if (!path.empty())
-        it->second = &load(path);
+        it->second = &load(path, px_size);
     }
     return it->second;
   }
@@ -146,18 +208,99 @@ struct Font::Impl {
       font.dirty = true;
     return g;
   }
+  float draw_run(Font &font, Face *base_face, const std::string &fam,
+                 float base_ascent, float base_line, Scene *scene, float x,
+                 float y, std::string_view s, Tint color, bool bold,
+                 bool italic, float max_width,
+                 const std::vector<Tint> *byte_colors) {
+    const float origin = x;
+    const float inv = 1.f / dpr;
+    std::vector<Placement> long_run;
+    const std::vector<Placement> *run;
+    if (s.size() <= 128) {
+      auto key = std::make_pair(base_face, std::string(s));
+      auto it = runs.find(key);
+      if (it == runs.end()) {
+        if (runs.size() >= 6144)
+          runs.clear();
+        it = runs.emplace(std::move(key),
+                          shape(base_face, fam, base_face->pixel_size, s))
+                 .first;
+      }
+      run = &it->second;
+    } else {
+      long_run = shape(base_face, fam, base_face->pixel_size, s);
+      run = &long_run;
+    }
+    for (const auto &placed : *run) {
+      if (scene) {
+        auto g = raster(font, *placed.face, placed.glyph);
+        float left = x + (g.left + placed.dx) * inv;
+        float top = y + base_ascent - (g.top + placed.dy) * inv;
+        float w = g.w * inv, h = g.h * inv;
+        if (max_width > 0 && w > max_width) {
+          h *= max_width / w;
+          w = max_width;
+          top = y + (base_line - h) / 2;
+        }
+        constexpr float uv = 1.f / atlas_size;
+        Quad q{{std::round(left * dpr) * inv, std::round(top * dpr) * inv, w, h},
+               {g.x * uv, g.y * uv, (g.x + g.w) * uv, (g.y + g.h) * uv},
+               byte_colors ? byte_colors->at(placed.cluster) : color,
+               -1,
+               italic ? h * .16f : 0};
+        scene->add(q);
+        if (bold) {
+          q.box.x += inv;
+          scene->add(q);
+        }
+      }
+      x += placed.advance * inv;
+    }
+    return x - origin;
+  }
 };
-Font::Font(std::string path, int px)
-    : pixels(atlas_size * atlas_size), impl(std::make_unique<Impl>()) {
-  impl->size = px;
-  auto &f = impl->load(path.empty() ? match(0) : path);
-  impl->base = &f;
-  FT_Load_Char(f.ft, 'M', FT_LOAD_DEFAULT);
-  cell = std::max(1, int((f.ft->glyph->advance.x + 32) / 64));
-  ascent = (f.ft->size->metrics.ascender + 63) / 64;
-  line = std::max(px, int((f.ft->size->metrics.height + 63) / 64)) + 2;
+
+Font::Font(std::string code_spec, int code_px, std::string ui_spec, int ui_px,
+           float scale_dpr)
+    : dpr(std::max(0.5f, scale_dpr)), pixels(atlas_size * atlas_size),
+      impl(std::make_unique<Impl>()) {
+  impl->dpr = dpr;
+  impl->code_family = code_spec.empty() ? "monospace" : code_spec;
+  impl->ui_family = ui_spec.empty() ? "sans-serif" : ui_spec;
+  int phys_code = std::max(8, int(std::lround(code_px * dpr)));
+  auto &cf = impl->load(resolve_spec(code_spec, "monospace"), phys_code);
+  impl->code_base = &cf;
+  FT_Load_Char(cf.ft, 'M', FT_LOAD_DEFAULT);
+  float phys_cell = std::max(1.f, float(cf.ft->glyph->advance.x + 32) / 64.f);
+  float phys_ascent = float(cf.ft->size->metrics.ascender + 63) / 64.f;
+  float phys_line =
+      std::max(float(phys_code), float(cf.ft->size->metrics.height + 63) / 64.f) +
+      2.f * dpr;
+  cell = std::max(1.f, std::round(phys_cell) / dpr);
+  ascent = phys_ascent / dpr;
+  line = std::max(float(code_px), std::round(phys_line) / dpr);
+
+  if (ui_px > 0) {
+    int phys_ui = std::max(8, int(std::lround(ui_px * dpr)));
+    auto &uf = impl->load(resolve_spec(ui_spec, "sans-serif"), phys_ui);
+    impl->ui_base = &uf;
+    float phys_u_asc = float(uf.ft->size->metrics.ascender + 63) / 64.f;
+    float phys_u_line =
+        std::max(float(phys_ui),
+                 float(uf.ft->size->metrics.height + 63) / 64.f) +
+        2.f * dpr;
+    ui_ascent = phys_u_asc / dpr;
+    ui_line = std::max(float(ui_px), std::round(phys_u_line) / dpr);
+  } else {
+    impl->ui_base = impl->code_base;
+    ui_ascent = ascent;
+    ui_line = line;
+  }
 }
+
 Font::~Font() = default;
+
 void Font::begin_frame() {
   if (impl->full) {
     impl->glyphs.clear();
@@ -168,29 +311,33 @@ void Font::begin_frame() {
     dirty = true;
   }
 }
-std::vector<Placement> Font::Impl::shape(std::string_view s) {
+
+std::vector<Placement> Font::Impl::shape(Face *base_face,
+                                         const std::string &fam, int px_size,
+                                         std::string_view s) {
   std::vector<Placement> placements;
   size_t start = 0;
   while (start < s.size()) {
     size_t end = start;
-    Face *face = this->face(scalar(s, end));
+    Face *f = this->face(base_face, fam, px_size, scalar(s, end));
     while (end < s.size()) {
       size_t next = end;
       auto cp = scalar(s, next);
-      if (cp != 0xfe0f && cp != 0x200d && this->face(cp) != face)
+      if (cp != 0xfe0f && cp != 0x200d &&
+          this->face(base_face, fam, px_size, cp) != f)
         break;
       end = next;
     }
     auto b = hb_buffer_create();
     hb_buffer_add_utf8(b, s.data() + start, end - start, 0, end - start);
     hb_buffer_guess_segment_properties(b);
-    hb_shape(face->hb, b, nullptr, 0);
+    hb_shape(f->hb, b, nullptr, 0);
     unsigned count = 0;
     auto info = hb_buffer_get_glyph_infos(b, &count);
     auto p = hb_buffer_get_glyph_positions(b, &count);
     for (unsigned i = 0; i < count; ++i) {
-      float unit = face->scale / 64.f;
-      placements.push_back({face, info[i].codepoint, start + info[i].cluster,
+      float unit = f->scale / 64.f;
+      placements.push_back({f, info[i].codepoint, start + info[i].cluster,
                             p[i].x_offset * unit, p[i].y_offset * unit,
                             p[i].x_advance * unit});
     }
@@ -199,51 +346,19 @@ std::vector<Placement> Font::Impl::shape(std::string_view s) {
   }
   return placements;
 }
+
 float Font::text(Scene *scene, float x, float y, std::string_view s, Tint color,
                  bool bold, bool italic, float max_width,
                  const std::vector<Tint> *byte_colors) {
-  const float origin = x;
-  // Cache short shaped runs shared by cells and pane labels. Cache entries
-  // reference font glyphs, so atlas repacking does not invalidate them.
-  std::vector<Placement> long_run;
-  const std::vector<Placement> *run;
-  if (s.size() <= 128) {
-    auto it = impl->runs.find(s);
-    if (it == impl->runs.end()) {
-      if (impl->runs.size() >= 4096)
-        impl->runs.clear();
-      it = impl->runs.emplace(s, impl->shape(s)).first;
-    }
-    run = &it->second;
-  } else {
-    long_run = impl->shape(s);
-    run = &long_run;
-  }
-  for (const auto &placed : *run) {
-    if (scene) {
-      auto g = impl->raster(*this, *placed.face, placed.glyph);
-      float left = x + g.left + placed.dx;
-      float top = y + ascent - g.top - placed.dy;
-      float w = g.w, h = g.h;
-      if (max_width > 0 && w > max_width) {
-        h *= max_width / w;
-        w = max_width;
-        top = y + (line - h) / 2;
-      }
-      constexpr float uv = 1.f / atlas_size;
-      Quad q{{std::round(left), std::round(top), w, h},
-             {g.x * uv, g.y * uv, (g.x + g.w) * uv, (g.y + g.h) * uv},
-             byte_colors ? byte_colors->at(placed.cluster) : color,
-             -1,
-             italic ? h * .16f : 0};
-      scene->add(q);
-      if (bold) {
-        q.box.x += 1;
-        scene->add(q);
-      }
-    }
-    x += placed.advance;
-  }
-  return x - origin;
+  return impl->draw_run(*this, impl->code_base, impl->code_family, ascent, line,
+                        scene, x, y, s, color, bold, italic, max_width,
+                        byte_colors);
+}
+
+float Font::ui_text(Scene *scene, float x, float y, std::string_view s,
+                    Tint color, bool bold) {
+  return impl->draw_run(*this, impl->ui_base, impl->ui_family, ui_ascent,
+                        ui_line, scene, x, y, s, color, bold, false, 0,
+                        nullptr);
 }
 } // namespace side2::ui

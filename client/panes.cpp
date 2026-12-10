@@ -149,7 +149,8 @@ namespace {
 size_t editor_offset_at(const BufferSnapshot &b, Font &f, Rect box, int top,
                         int left_px, float x, float y) {
   std::string_view s(b.text);
-  int target_line = top + std::max(0, int((y - box.y) / std::max(1, f.line)));
+  int target_line =
+      top + std::max(0, int((y - box.y) / std::max(1.f, f.line)));
   size_t offset = 0;
   for (int i = 0; i < target_line && offset < s.size(); ++i) {
     auto nl = s.find('\n', offset);
@@ -203,7 +204,7 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   size_t cursor = std::min<size_t>(b.cursor_byte_offset, s.size());
   int caret_line = std::count(s.begin(), s.begin() + cursor, '\n');
   int total_lines = 1 + int(std::count(s.begin(), s.end(), '\n'));
-  int visible = std::max(1, int(box.h) / f.line);
+  int visible = std::max(1, int(box.h / std::max(1.f, f.line)));
   int top = active ? editor_top : std::max(0, caret_line - visible / 2);
   int left_px = active ? editor_left : 0;
   float cx = f.text(
@@ -364,8 +365,10 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
     terminal_box = box;
   scene.push(box);
   if (drives_size)
-    ws.resize_session(t.session_id, int(box.w) / f.cell, int(box.h) / f.line,
-                      f.cell, f.line);
+    ws.resize_session(t.session_id, int(box.w / std::max(1.f, f.cell)),
+                      int(box.h / std::max(1.f, f.line)),
+                      int(std::lround(f.cell * f.dpr)),
+                      int(std::lround(f.line * f.dpr)));
   int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
   bool has_sel = term_sel_valid && term_sel_session == t.session_id &&
                  (term_sel_ax != term_sel_bx || term_sel_ay != term_sel_by);
@@ -496,8 +499,8 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
       else
         ws.clear_flags(it->session_id);
       ws.focus = "terminal";
-      int col = std::max(0, int((x - it->box.x) / std::max(1, f.cell)));
-      int row = std::max(0, int((y - it->box.y) / std::max(1, f.line)));
+      int col = std::max(0, int((x - it->box.x) / std::max(1.f, f.cell)));
+      int row = std::max(0, int((y - it->box.y) / std::max(1.f, f.line)));
       term_sel_session = it->session_id;
       term_sel_ax = term_sel_bx = col;
       term_sel_ay = term_sel_by = row;
@@ -521,8 +524,8 @@ bool Panes::pointer_move(float x, float y, Font &f) {
     return true;
   }
   if (dragging_terminal) {
-    int col = std::max(0, int((x - terminal_box.x) / std::max(1, f.cell)));
-    int row = std::max(0, int((y - terminal_box.y) / std::max(1, f.line)));
+    int col = std::max(0, int((x - terminal_box.x) / std::max(1.f, f.cell)));
+    int row = std::max(0, int((y - terminal_box.y) / std::max(1.f, f.line)));
     term_sel_bx = col;
     term_sel_by = row;
     return true;

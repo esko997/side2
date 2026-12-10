@@ -114,10 +114,10 @@ return {
                     local hit = ui.hit("ov_card_" .. i, cx, cy, card_w, card_h)
                     if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
                     d.shadow(cx, cy, card_w, card_h, 8, 6, th.shadow)
-                    d.rect(cx, cy, card_w, card_h, hit.hovered and 0x1e2832ff or th.panel_bg, 8)
                     local border_col = c.status == "attention" and th.attention
                         or (hit.hovered and th.accent or th.panel_border)
-                    d.border(cx, cy, card_w, card_h, border_col, 8, 1, 0)
+                    T.panel({x = cx, y = cy, w = card_w, h = card_h},
+                        hit.hovered and 0x1e2832ff or th.panel_bg, border_col, 8)
 
                     -- Card header
                     local sp_name = c.space and c.space.name or "Space"
@@ -144,7 +144,8 @@ return {
                         d.text(cx + 16, py + 8, T.truncate(msg, card_w - 32), th.dim)
                     else
                         for li, line in ipairs(c.tail) do
-                            d.text(cx + 16, py + 6 + (li - 1) * lh, T.truncate(line, card_w - 32), 0xb8c8d2ff)
+                            local draw_fn = d.mono_text or d.text
+                            draw_fn(cx + 16, py + 6 + (li - 1) * lh, T.truncate(line, card_w - 32), 0xb8c8d2ff)
                         end
                     end
                     d.pop_clip()

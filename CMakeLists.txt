@@ -3,7 +3,9 @@ project(SIDE2 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-option(SIDE2_BUILD_CLIENT "Build Vulkan desktop client" ON)
+option(SIDE2_BUILD_CLIENT "Build Vulkan desktop client into unified side2d binary" ON)
+option(SIDE2_STATIC_DEPS "Statically link third-party libraries from SIDE2_STATIC_PREFIX" OFF)
+set(SIDE2_STATIC_PREFIX "/opt/side2-static" CACHE PATH "Prefix for statically built dependencies")
 
 include(FetchContent)
 set(GHOSTTY_ZIG_BUILD_FLAGS "-j4" CACHE STRING "Limit Zig build workers" FORCE)
@@ -32,19 +34,54 @@ side2_source(jsonlib nlohmann/json v3.11.3 0d8ef5af7f9794e3263480193c491549b2ba6
 add_library(side2_json INTERFACE)
 target_include_directories(side2_json SYSTEM INTERFACE "${jsonlib_SOURCE_DIR}/single_include")
 
-add_library(side2_shared STATIC shared/protocol.cpp shared/io.cpp)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+file(GLOB_RECURSE side2_asset_files CONFIGURE_DEPENDS
+  "${PROJECT_SOURCE_DIR}/lua/*.lua"
+  "${PROJECT_SOURCE_DIR}/shaders/effects/*.frag")
+set(EMBEDDED_ASSETS_CPP "${PROJECT_BINARY_DIR}/embedded_assets.cpp")
+add_custom_command(
+  OUTPUT "${EMBEDDED_ASSETS_CPP}"
+  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/embed_assets.py"
+          "${PROJECT_SOURCE_DIR}" "${EMBEDDED_ASSETS_CPP}"
+  DEPENDS "${PROJECT_SOURCE_DIR}/tools/embed_assets.py" ${side2_asset_files}
+  COMMENT "Embedding default Lua & shader assets into side2d"
+  VERBATIM)
+
+add_library(side2_shared STATIC shared/protocol.cpp shared/io.cpp "${EMBEDDED_ASSETS_CPP}")
 target_include_directories(side2_shared PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${ghostty_SOURCE_DIR}/include")
-add_executable(side2d daemon/server.cpp daemon/store.cpp daemon/terminal.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp)
+
+add_executable(side2d
+  tools/side2_unified.cpp
+  daemon/server.cpp daemon/store.cpp daemon/terminal.cpp daemon/syntax.cpp
+  daemon/search.cpp daemon/watcher.cpp daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
+  tools/side2ctl.cpp tools/mcp_bridge.cpp)
+target_compile_definitions(side2d PRIVATE SIDE2_UNIFIED_BINARY=1)
+
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(daemon_luajit REQUIRED IMPORTED_TARGET luajit)
+if(SIDE2_STATIC_DEPS)
+  target_include_directories(side2d SYSTEM PRIVATE "${SIDE2_STATIC_PREFIX}/include/luajit-2.1")
+  target_link_libraries(side2d PRIVATE "${SIDE2_STATIC_PREFIX}/lib/libluajit-5.1.a")
+else()
+  pkg_check_modules(daemon_luajit REQUIRED IMPORTED_TARGET luajit)
+  target_link_libraries(side2d PRIVATE PkgConfig::daemon_luajit)
+endif()
+
 file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/lua/daemon")
 configure_file(lua/daemon/init.lua "${PROJECT_BINARY_DIR}/lua/daemon/init.lua" COPYONLY)
-target_link_libraries(side2d PRIVATE PkgConfig::daemon_luajit side2_shared side2_grammars side2_json ghostty-vt-static util)
-add_executable(side2ctl tools/side2ctl.cpp tools/mcp_bridge.cpp)
-target_link_libraries(side2ctl PRIVATE side2_shared)
+target_link_libraries(side2d PRIVATE side2_shared side2_grammars side2_json ghostty-vt-static util)
+
+# Convenience symlinks so side2ctl / side2 resolve directly to the unified side2d binary.
+add_custom_command(TARGET side2d POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E create_symlink side2d "${PROJECT_BINARY_DIR}/side2ctl"
+  VERBATIM)
+if(SIDE2_BUILD_CLIENT)
+  add_custom_command(TARGET side2d POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink side2d "${PROJECT_BINARY_DIR}/side2"
+    VERBATIM)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   foreach(suite mcp_server mcp_benchmark cli_and_resume)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 40 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
@@ -58,6 +95,7 @@ if(BUILD_TESTING)
   endforeach()
   set_tests_properties(lsp PROPERTIES ENVIRONMENT "SIDE2_LSP_MAP=cpp=${PROJECT_SOURCE_DIR}/tests/mock_lsp.py")
 endif()
+
 if(SIDE2_BUILD_CLIENT)
   add_subdirectory(client)
 endif()

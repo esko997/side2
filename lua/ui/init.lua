@@ -95,6 +95,29 @@ local function register_shell_commands(s)
             end
         end,
     })
+    C.register("settings.open", {
+        title = "Open Settings (Fonts & Keybinds)",
+        category = "General",
+        shortcut = "Ctrl+,",
+        run = function()
+            local st = ui.state("settings")
+            if st then
+                local mod = ui.load("panes/settings.lua")
+                mod.toggle(st)
+            end
+        end,
+    })
+    C.register("settings.keybinds", {
+        title = "Edit Keybindings…",
+        category = "General",
+        run = function()
+            local st = ui.state("settings")
+            if st then
+                local mod = ui.load("panes/settings.lua")
+                mod.toggle(st, "keybinds")
+            end
+        end,
+    })
     C.register("view.overview_toggle", {
         title = "Toggle Mission Control Overview",
         category = "View",
@@ -206,8 +229,7 @@ local function draw_recoverable_card(s, tab, leaf_idx, node, r)
     local cx = r.x + math.floor((r.w - cw) / 2)
     local cy = r.y + math.floor((r.h - ch) / 2)
     d.shadow(cx, cy, cw, ch, 10, 10, th.shadow)
-    d.rect(cx, cy, cw, ch, th.panel_bg, 10)
-    d.border(cx, cy, cw, ch, th.recoverable, 10, 1, 0)
+    T.panel({x = cx, y = cy, w = cw, h = ch}, th.panel_bg, th.recoverable, 10)
 
     local keep = node.keep or {}
     local harness = keep.harness or ""
@@ -295,10 +317,14 @@ local function draw_split_tree(s, tab, node_idx, r, alive_set, mounted_editors)
     end
 
     -- Leaf view
-    local pad = 6
+    local pad = 8
+    local info = api.info()
     if node.kind == "editor" then
         local bid = (node.buffer_id and node.buffer_id > 0) and node.buffer_id or (s.buf or 1)
         d.rect(r.x, r.y, r.w, r.h, th.editor_bg)
+        if info.focus == "editor" and info.buffer == bid then
+            d.rect(r.x, r.y, r.w, 2, th.accent)
+        end
         local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
         d.editor(bid, inner.x, inner.y, inner.w, inner.h)
         mounted_editors[#mounted_editors + 1] = inner
@@ -311,6 +337,9 @@ local function draw_split_tree(s, tab, node_idx, r, alive_set, mounted_editors)
         else
             if sid == 0 then sid = s.term or 1 end
             d.rect(r.x, r.y, r.w, r.h, th.terminal_bg)
+            if info.focus == "terminal" and info.session == sid then
+                d.rect(r.x, r.y, r.w, 2, th.accent)
+            end
             local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
             d.terminal(sid, inner.x, inner.y, inner.w, inner.h)
             ui.mount("terminal_links_" .. node_idx, inner, SIDE2_UI_DIR .. "/overlays/terminal_links.lua")
@@ -350,6 +379,13 @@ return {
         if layout == "" then persist_windows(s) end
         ensure_default_space(s)
         register_shell_commands(s)
+        pcall(function()
+            local smod = ui.load("panes/settings.lua")
+            if smod and smod.load_settings then smod.load_settings() end
+        end)
+        if side2.commands and side2.commands.load_user_keybinds then
+            side2.commands.load_user_keybinds()
+        end
         if side2.hosts and not os.getenv("SIDE2_NO_USER_CONFIG") then
             local home = os.getenv("HOME")
             if home and home ~= "" then
@@ -436,11 +472,11 @@ return {
         local th = T.theme
         if s.crt then d.push_shader("shaders/effects/crt.frag") end
         local info = api.info()
-        local lh = info.line
-        local footer_h = lh + 12
-        local tabbar_h = lh + 16
-        local sidebar_w = s.sidebar_open and math.min(230, math.floor(w * 0.24)) or 0
-        local explorer_w = s.explorer_open and math.min(210, math.floor(w * 0.22)) or 0
+        local lh = info.ui_line or info.line
+        local footer_h = math.ceil(lh) + 12
+        local tabbar_h = math.ceil(lh) + 18
+        local sidebar_w = s.sidebar_open and math.max(190, math.min(240, math.floor(w * 0.22))) or 0
+        local explorer_w = s.explorer_open and math.max(180, math.min(230, math.floor(w * 0.20))) or 0
 
         d.rect(0, 0, w, h, th.terminal_bg)
 
@@ -560,6 +596,7 @@ return {
         ui.mount("picker", {x = 0, y = 0, w = w, h = h})
         ui.mount("palette", {x = 0, y = 0, w = w, h = h})
         ui.mount("overview", {x = 0, y = 0, w = w, h = h})
+        ui.mount("settings", {x = 0, y = 0, w = w, h = h})
         ui.mount("question", {x = 0, y = 0, w = w, h = h})
 
         local sb = ui.state("sidebar")

@@ -20,9 +20,10 @@ return {
         assert(#st.spaces == 1 and #st.tabs == 1 and #st.tabs[1].nodes == 3, "spaces state synced")
         side2.clipboard.set("side2-clip-test")
         assert(side2.clipboard.get() == "side2-clip-test", "clipboard roundtrip")
+        local base = side2.ui.font_size()
         local px = side2.ui.zoom(2)
-        assert(px == 18 and side2.ui.font_size() == 18, "font zoom in")
-        assert(side2.ui.zoom(0) == 16, "font zoom reset")
+        assert(px == base + 2 and side2.ui.font_size() == base + 2, "font zoom in")
+        assert(side2.ui.zoom(0) == 14, "font zoom reset")
         side2.commands.register("test.ping", {
             title = "Test Ping",
             category = "Test",

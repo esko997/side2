@@ -16,18 +16,19 @@ std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec) {
   } else {
     if (spec.ssh.empty())
       throw std::runtime_error("missing ssh target");
-    argv = {"ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "ServerAliveInterval=10",
-            "-o",
-            "ServerAliveCountMax=3",
-            spec.ssh,
-            "side2ctl",
-            "connect"};
+    argv = {
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=3",
+        spec.ssh,
+        "sh -lc 'if command -v side2d >/dev/null 2>&1; then exec side2d "
+        "connect; else exec side2ctl connect; fi'"};
   }
   int sv[2]{-1, -1};
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
@@ -191,6 +192,26 @@ void HostManager::reconnect(const std::string &id) {
   r->next_retry_ns = 0;
   if (!r->connector.joinable())
     start_connect(*r);
+}
+
+void HostManager::notify_disconnect(const std::string &id,
+                                    const std::string &reason) {
+  auto *r = find(id);
+  if (!r || r->status != HostStatus::Connected)
+    return;
+  uint64_t now = SDL_GetTicksNS();
+  r->error = reason;
+  r->ws.reset();
+  r->status = HostStatus::Reconnecting;
+  r->backoff_ms = 1000;
+  r->next_retry_ns = now + uint64_t(r->backoff_ms) * 1000000ull;
+  r->backoff_ms = next_backoff(r->backoff_ms);
+  if (current_id == r->spec.id) {
+    current_id = "local";
+    local_ws.notice = "Host " + r->spec.label + " disconnected — reconnecting";
+    if (on_active_changed)
+      on_active_changed(local_ws);
+  }
 }
 
 int HostManager::tick() {

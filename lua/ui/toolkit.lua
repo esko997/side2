@@ -115,6 +115,10 @@ function T.short_path(path)
     return "…/" .. parts[#parts - 1] .. "/" .. parts[#parts]
 end
 
+function T.panel(r, bg, border, radius)
+    d.border(r.x, r.y, r.w, r.h, bg or T.theme.panel_bg, radius or 8, 1, border or T.theme.panel_border)
+end
+
 function T.button(id, r, label, opts)
     opts = opts or {}
     local h = ui.hit(id, r.x, r.y, r.w, r.h)
@@ -122,8 +126,11 @@ function T.button(id, r, label, opts)
     local bg = opts.bg
     if opts.active then bg = opts.active_bg or T.theme.active_bg
     elseif h.hovered then bg = opts.hover_bg or T.theme.hover_bg end
-    if bg then d.rect(r.x, r.y, r.w, r.h, bg, opts.radius or 5) end
-    if opts.border then d.border(r.x, r.y, r.w, r.h, opts.border, opts.radius or 5, 1, 0) end
+    if opts.border then
+        d.border(r.x, r.y, r.w, r.h, bg or 0, opts.radius or 5, 1, opts.border)
+    elseif bg then
+        d.rect(r.x, r.y, r.w, r.h, bg, opts.radius or 5)
+    end
     local tw, lh = d.measure_text(label)
     local tx = opts.align == "left" and (r.x + (opts.pad_x or 8)) or (r.x + math.floor((r.w - tw) / 2))
     local ty = r.y + math.floor((r.h - lh) / 2)
@@ -153,8 +160,8 @@ function T.input_draw(id, st, r, opts)
     opts = opts or {}
     local h = ui.hit(id, r.x, r.y, r.w, r.h)
     if h.hovered and ui.set_cursor then ui.set_cursor("text") end
-    d.rect(r.x, r.y, r.w, r.h, T.theme.input_bg, 6)
-    d.border(r.x, r.y, r.w, r.h, opts.focused and T.theme.accent or T.theme.panel_border, 6, 1, 0)
+    d.border(r.x, r.y, r.w, r.h, T.theme.input_bg, 6, 1,
+        opts.focused and T.theme.accent or T.theme.panel_border)
     local _, lh = d.measure_text("M")
     local ty = r.y + math.floor((r.h - lh) / 2)
     local pad = 8
@@ -309,8 +316,7 @@ function T.draw_menu(w, h)
     local my = math.max(4, math.min(h - mh - 4, active_menu.y))
     active_menu.rect = {x = mx, y = my, w = mw, h = mh}
     d.shadow(mx, my, mw, mh, 8, 8, T.theme.shadow)
-    d.rect(mx, my, mw, mh, T.theme.panel_bg, 8)
-    d.border(mx, my, mw, mh, T.theme.panel_border, 8, 1, 0)
+    T.panel({x = mx, y = my, w = mw, h = mh}, T.theme.panel_bg, T.theme.panel_border, 8)
     local y = my + 4
     for i, it in ipairs(items) do
         if it.sep then

@@ -289,8 +289,7 @@ return {
         local mx = math.floor((w - mw) / 2)
         local my = math.floor((h - mh) / 3)
         d.shadow(mx, my, mw, mh, 10, 12, th.shadow)
-        d.rect(mx, my, mw, mh, th.panel_bg, 10)
-        d.border(mx, my, mw, mh, th.panel_border, 10, 1, 0)
+        T.panel({x = mx, y = my, w = mw, h = mh}, th.panel_bg, th.panel_border, 10)
         local title = s.modal.mode == "add_host" and "Add Remote SSH Host"
             or (s.modal.mode == "new" and "New Space" or "Rename Space")
         d.text(mx + 16, my + 14, title, th.ink)

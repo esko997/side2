@@ -1,5 +1,6 @@
 #include "client/gfx/backend.hpp"
 #include "client/lua/ui.hpp"
+#include "shared/embedded_assets.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -18,9 +19,11 @@ using namespace side2::ui;
 namespace {
 constexpr char title[] = "SIDE2 · Editor & Terminal";
 struct Options {
-  std::string socket = default_socket(), ui, font;
+  std::string socket = default_socket(), ui, font, screenshot;
   bool check{};
   int frames{}, sample_x = -1, sample_y = -1;
+  int width{}, height{};
+  float scale{0.f};
 };
 Options options(int argc, char **argv) {
   Options o;
@@ -28,6 +31,8 @@ Options options(int argc, char **argv) {
     o.font = p;
   if (auto p = getenv("SIDE2_UI"))
     o.ui = p;
+  if (auto p = getenv("SIDE2_SCALE"))
+    o.scale = std::stof(p);
   for (int i = 1; i < argc; i++) {
     std::string arg = argv[i];
     auto value = [&] {
@@ -41,6 +46,14 @@ Options options(int argc, char **argv) {
       o.ui = value();
     else if (arg == "--font")
       o.font = value();
+    else if (arg == "--screenshot")
+      o.screenshot = value();
+    else if (arg == "--scale")
+      o.scale = std::stof(value());
+    else if (arg == "--width")
+      o.width = std::stoi(value());
+    else if (arg == "--height")
+      o.height = std::stoi(value());
     else if (arg == "--hydrate-check")
       o.check = true;
     else if (arg == "--sample-pixel") {
@@ -53,10 +66,20 @@ Options options(int argc, char **argv) {
     } else
       throw std::runtime_error("unknown option " + arg);
   }
+  if (!o.screenshot.empty() && o.frames == 0)
+    o.frames = 3;
   if (o.ui.empty()) {
     o.ui = "lua/ui/init.lua";
-    if (!fs::exists(o.ui))
-      o.ui = (fs::read_symlink("/proc/self/exe").parent_path() / o.ui).string();
+    if (!fs::exists(o.ui)) {
+      auto exe_rel = fs::read_symlink("/proc/self/exe").parent_path() / o.ui;
+      if (fs::exists(exe_rel))
+        o.ui = exe_rel.string();
+      else {
+        auto emb = materialize_embedded_assets();
+        if (!emb.empty())
+          o.ui = (fs::path(emb) / o.ui).string();
+      }
+    }
   }
   return o;
 }
@@ -238,7 +261,16 @@ int run(const Options &o) {
       SDL_PushEvent(&e);
     }
   };
-  Workspace ws(o.socket, wake_fn);
+  std::unique_ptr<Workspace> ws_holder;
+  try {
+    ws_holder = std::make_unique<Workspace>(o.socket, wake_fn);
+  } catch (const std::system_error &e) {
+    throw std::runtime_error("cannot connect to side2d on " + o.socket +
+                             " (start the daemon with 'side2d' or 'side2d "
+                             "daemon'): " +
+                             e.what());
+  }
+  Workspace &ws = *ws_holder;
   ws.prompts = std::get<PromptListing>(ws.request(PromptsRead{})).prompts;
   Panes panes{ws};
   Windows windows(ws);
@@ -247,9 +279,17 @@ int run(const Options &o) {
     windows.rebind(next_ws);
     windows.invalidate();
   });
-  if (!o.check)
-    windows.open({});
+  if (!o.check) {
+    WindowOptions wo{};
+    if (o.width > 0)
+      wo.width = o.width;
+    if (o.height > 0)
+      wo.height = o.height;
+    windows.open(wo);
+  }
   Ui ui(panes, windows, o.ui, &hosts);
+  if (!o.font.empty())
+    ui.code_font_family = o.font;
   double ms = std::chrono::duration<double, std::milli>(
                   std::chrono::steady_clock::now() - start)
                   .count();
@@ -268,8 +308,19 @@ int run(const Options &o) {
   std::unique_ptr<Font> font;
   if (o.sample_x >= 0)
     windows.gfx->sample_pixel(o.sample_x, o.sample_y);
-  int font_px = 0;
+  if (!o.screenshot.empty())
+    windows.gfx->enable_readback();
+  struct FontKey {
+    std::string code_fam, ui_fam;
+    int code_px{}, ui_px{}, dpr_milli{};
+    bool operator==(const FontKey &) const = default;
+  };
+  FontKey cur_font_key{};
   bool running = true, layout_changed = false;
+  auto win_dpr = [&](SDL_Window *target) {
+    float raw = o.scale > 0.f ? o.scale : SDL_GetWindowDisplayScale(target);
+    return std::clamp(raw * ui.ui_scale, 0.5f, 4.0f);
+  };
   auto process = [&](SDL_Event &e) {
     if (e.type == SDL_EVENT_QUIT) {
       running = false;
@@ -323,10 +374,9 @@ int run(const Options &o) {
     SDL_GetWindowSizeInPixels(target, &w, &h);
     SDL_GetWindowSize(target, &lw, &lh);
     auto xy = [&](float x, float y) {
-      float scale = float(ui.base_font_px) * SDL_GetWindowDisplayScale(target) /
-                    std::max(1, font_px);
-      return std::pair{x * w / std::max(1, lw) / scale,
-                       y * h / std::max(1, lh) / scale};
+      float dpr = win_dpr(target);
+      return std::pair{x * w / std::max(1, lw) / dpr,
+                       y * h / std::max(1, lh) / dpr};
     };
     try {
       auto &active_ws = panes.ws();
@@ -418,15 +468,15 @@ int run(const Options &o) {
         } else if (ctrl && !alt &&
                    (k.scancode == SDL_SCANCODE_EQUALS ||
                     k.scancode == SDL_SCANCODE_KP_PLUS)) {
-          ui.base_font_px = std::clamp(ui.base_font_px + 2, 10, 36);
+          ui.base_font_px = std::clamp(ui.base_font_px + 1, 9, 32);
           windows.invalidate();
         } else if (ctrl && !alt &&
                    (k.scancode == SDL_SCANCODE_MINUS ||
                     k.scancode == SDL_SCANCODE_KP_MINUS)) {
-          ui.base_font_px = std::clamp(ui.base_font_px - 2, 10, 36);
+          ui.base_font_px = std::clamp(ui.base_font_px - 1, 9, 32);
           windows.invalidate();
         } else if (ctrl && !alt && !shift && k.scancode == SDL_SCANCODE_0) {
-          ui.base_font_px = 16;
+          ui.base_font_px = 14;
           windows.invalidate();
         } else if (ctrl && k.scancode == SDL_SCANCODE_TAB) {
           ui.focus(active_ws.focus == "editor" ? "terminal" : "editor");
@@ -491,14 +541,15 @@ int run(const Options &o) {
       layout_changed = false;
       windows.invalidate();
     }
-    int px = ui.base_font_px;
+    float max_dpr = 1.0f;
     for (auto &[id, win] : windows.all)
-      px = std::max(
-          px, int(std::lround(float(ui.base_font_px) *
-                              SDL_GetWindowDisplayScale(win.handle.get()))));
-    if (px != font_px) {
-      font = std::make_unique<Font>(o.font, px);
-      font_px = px;
+      max_dpr = std::max(max_dpr, win_dpr(win.handle.get()));
+    FontKey want_font{ui.code_font_family, ui.ui_font_family, ui.base_font_px,
+                      ui.ui_font_px, int(std::lround(max_dpr * 1000.f))};
+    if (!font || want_font != cur_font_key) {
+      font = std::make_unique<Font>(ui.code_font_family, ui.base_font_px,
+                                    ui.ui_font_family, ui.ui_font_px, max_dpr);
+      cur_font_key = want_font;
       windows.invalidate();
     }
     int delay = ui.tick_timers();
@@ -515,9 +566,11 @@ int run(const Options &o) {
         auto *target = win.handle.get();
         int w, h;
         SDL_GetWindowSizeInPixels(target, &w, &h);
-        float scale = float(ui.base_font_px) *
-                      SDL_GetWindowDisplayScale(target) / font_px;
-        int vw = std::lround(w / scale), vh = std::lround(h / scale);
+        float scale = win_dpr(target);
+        int vw = std::max(1, int(std::lround(w / scale)));
+        int vh = std::max(1, int(std::lround(h / scale)));
+        if (hosts.active_id() != "local" && !hosts.active().healthy())
+          hosts.tick();
         font->begin_frame();
         Scene scene(vw, vh);
         ui.current = id;
@@ -558,6 +611,10 @@ int run(const Options &o) {
         for (auto &fx : scene.effects) {
           scaled(fx.area);
           scaled(fx.cursor);
+        }
+        if (!o.screenshot.empty() && o.frames > 0 &&
+            win.frames + 1 == o.frames && windows.active == id) {
+          windows.gfx->request_screenshot(o.screenshot);
         }
         bool presented = windows.gfx->present(id, scene, *font);
         if (presented) {
@@ -607,9 +664,15 @@ int run(const Options &o) {
   return 0;
 }
 } // namespace
+#ifdef SIDE2_UNIFIED_BINARY
+int side2_client_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
   if (argc == 2 && std::string_view(argv[1]) == "--help") {
-    std::cout << "side2 [--socket PATH] [--ui FILE] [--font FILE] "
+    std::cout << "side2d ui launch --gui [--socket PATH] [--ui FILE] "
+                 "[--font FAMILY_OR_PATH] [--scale FLOAT] "
+                 "[--width W --height H] [--screenshot PATH] "
                  "[--hydrate-check | --smoke-frames N]\n";
     return 0;
   }

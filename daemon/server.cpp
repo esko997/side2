@@ -4,6 +4,7 @@
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
 #include "daemon/watcher.hpp"
+#include "shared/embedded_assets.hpp"
 #include <array>
 #include <cstring>
 #include <deque>
@@ -633,7 +634,11 @@ public:
 };
 } // namespace
 } // namespace side2
+#ifdef SIDE2_UNIFIED_BINARY
+int side2_daemon_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
   try {
     auto path = side2::default_socket(), state = side2::default_state();
     std::map<std::string, std::string> commands{
@@ -642,10 +647,18 @@ int main(int argc, char **argv) {
     std::string script = "lua/daemon/init.lua";
     if (auto env = getenv("SIDE2_DAEMON_LUA"))
       script = env;
-    else if (!std::filesystem::exists(script))
-      script = (std::filesystem::read_symlink("/proc/self/exe").parent_path() /
-                script)
-                   .string();
+    else if (!std::filesystem::exists(script)) {
+      auto exe_rel =
+          std::filesystem::read_symlink("/proc/self/exe").parent_path() /
+          script;
+      if (std::filesystem::exists(exe_rel))
+        script = exe_rel.string();
+      else {
+        auto emb = side2::materialize_embedded_assets();
+        if (!emb.empty())
+          script = (std::filesystem::path(emb) / script).string();
+      }
+    }
     auto configure = [&](std::string value) {
       auto eq = value.find('=');
       if (eq == value.npos)

@@ -1,7 +1,13 @@
 #include "client/lua/ui.hpp"
+#include "shared/embedded_assets.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <lua.hpp>
+#include <sstream>
+#include <sys/stat.h>
 namespace side2::ui {
 namespace {
 Ui &ui(lua_State *l) {
@@ -33,6 +39,8 @@ enum Op {
   RectOp,
   Text,
   Measure,
+  MonoText,
+  MeasureMono,
   PushClip,
   PopClip,
   Terminal,
@@ -116,7 +124,13 @@ enum Op {
   HostRemove,
   HostSelect,
   HostReconnect,
-  HostActiveLabel
+  HostActiveLabel,
+  ListFonts,
+  GetFont,
+  SetFont,
+  ConfigDir,
+  ConfigRead,
+  ConfigWrite
 };
 std::vector<Label> read_labels(lua_State *l, int idx) {
   std::vector<Label> out;
@@ -874,10 +888,24 @@ int binding(lua_State *l) {
     case Text: {
       auto &c = canvas(l);
       auto x = num(l, 1), y = num(l, 2);
-      u.font->text(&c, x, y, str(l, 3), Tint(luaL_checknumber(l, 4)));
+      u.font->ui_text(&c, x, y, str(l, 3), Tint(luaL_checknumber(l, 4)),
+                      bool(lua_toboolean(l, 5)));
       break;
     }
     case Measure: {
+      canvas(l);
+      lua_pushnumber(l, u.font->ui_text(nullptr, 0, 0, str(l, 1), 0));
+      lua_pushnumber(l, u.font->ui_line);
+      return 2;
+    }
+    case MonoText: {
+      auto &c = canvas(l);
+      auto x = num(l, 1), y = num(l, 2);
+      u.font->text(&c, x, y, str(l, 3), Tint(luaL_checknumber(l, 4)),
+                   bool(lua_toboolean(l, 5)));
+      break;
+    }
+    case MeasureMono: {
       canvas(l);
       lua_pushnumber(l, u.font->text(nullptr, 0, 0, str(l, 1), 0));
       lua_pushnumber(l, u.font->line);
@@ -939,7 +967,7 @@ int binding(lua_State *l) {
     case ZoomFont: {
       int delta = luaL_optinteger(l, 1, 0);
       u.base_font_px =
-          delta == 0 ? 16 : std::clamp(u.base_font_px + delta, 10, 36);
+          delta == 0 ? 14 : std::clamp(u.base_font_px + delta, 9, 32);
       u.windows.invalidate();
       lua_pushinteger(l, u.base_font_px);
       return 1;
@@ -1242,6 +1270,112 @@ int binding(lua_State *l) {
       push(l, u.hosts ? u.hosts->active_label() : "Local");
       return 1;
     }
+    case ListFonts: {
+      auto fams = list_font_families();
+      lua_newtable(l);
+      int idx = 0;
+      for (const auto &f : fams) {
+        lua_newtable(l);
+        push(l, f.family);
+        lua_setfield(l, -2, "family");
+        lua_pushboolean(l, f.monospace);
+        lua_setfield(l, -2, "monospace");
+        lua_rawseti(l, -2, ++idx);
+      }
+      return 1;
+    }
+    case GetFont: {
+      lua_newtable(l);
+      push(l, u.code_font_family);
+      lua_setfield(l, -2, "family");
+      lua_pushinteger(l, u.base_font_px);
+      lua_setfield(l, -2, "size");
+      push(l, u.ui_font_family);
+      lua_setfield(l, -2, "ui_family");
+      lua_pushinteger(l, u.ui_font_px);
+      lua_setfield(l, -2, "ui_size");
+      lua_pushnumber(l, u.ui_scale);
+      lua_setfield(l, -2, "ui_scale");
+      return 1;
+    }
+    case SetFont: {
+      luaL_checktype(l, 1, LUA_TTABLE);
+      lua_getfield(l, 1, "family");
+      if (lua_isstring(l, -1))
+        u.code_font_family = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "size");
+      if (lua_isnumber(l, -1))
+        u.base_font_px = std::clamp<int>(lua_tointeger(l, -1), 9, 32);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "ui_family");
+      if (lua_isstring(l, -1))
+        u.ui_font_family = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "ui_size");
+      if (lua_isnumber(l, -1))
+        u.ui_font_px = std::clamp<int>(lua_tointeger(l, -1), 10, 22);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "ui_scale");
+      if (lua_isnumber(l, -1))
+        u.ui_scale = std::clamp<float>(float(lua_tonumber(l, -1)), 0.75f, 2.0f);
+      lua_pop(l, 1);
+      u.windows.invalidate();
+      return 0;
+    }
+    case ConfigDir: {
+      const char *xdg = getenv("XDG_CONFIG_HOME");
+      const char *home = getenv("HOME");
+      std::filesystem::path dir =
+          (xdg && *xdg) ? std::filesystem::path(xdg) / "side2"
+                        : std::filesystem::path(home ? home : "/tmp") /
+                              ".config" / "side2";
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+      chmod(dir.c_str(), 0700);
+      push(l, dir.string());
+      return 1;
+    }
+    case ConfigRead:
+    case ConfigWrite: {
+      auto name = str(l, 1);
+      if (name.empty() || name.find('/') != name.npos ||
+          name.find("..") != name.npos)
+        throw std::runtime_error("invalid config filename");
+      const char *xdg = getenv("XDG_CONFIG_HOME");
+      const char *home = getenv("HOME");
+      std::filesystem::path dir =
+          (xdg && *xdg) ? std::filesystem::path(xdg) / "side2"
+                        : std::filesystem::path(home ? home : "/tmp") /
+                              ".config" / "side2";
+      std::filesystem::path full = dir / name;
+      if (op == ConfigRead) {
+        std::ifstream in(full, std::ios::binary);
+        if (!in) {
+          lua_pushnil(l);
+          return 1;
+        }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        push(l, ss.str());
+        return 1;
+      }
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+      chmod(dir.c_str(), 0700);
+      auto content = str(l, 2);
+      std::filesystem::path tmp = full.string() + ".tmp";
+      {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out)
+          throw std::runtime_error("cannot write " + full.string());
+        out.write(content.data(), content.size());
+      }
+      std::filesystem::rename(tmp, full, ec);
+      if (ec)
+        throw std::runtime_error("rename failed: " + ec.message());
+      return 0;
+    }
     case Sessions:
     case Buffers: {
       lua_newtable(l);
@@ -1305,6 +1439,7 @@ int binding(lua_State *l) {
       field("buffer", ws.buffer.buffer_id.value);
       field("cell", u.font ? u.font->cell : 8);
       field("line", u.font ? u.font->line : 18);
+      field("ui_line", u.font ? u.font->ui_line : 16);
       lua_pushboolean(l, u.panes->save_prompt);
       lua_setfield(l, -2, "save_prompt");
       push(l, ws.buffer.path);
@@ -1321,6 +1456,12 @@ int binding(lua_State *l) {
     }
     return 0;
   } catch (const std::exception &e) {
+    auto &u = ui(l);
+    if (u.hosts && u.hosts->active_id() != "local" &&
+        !u.panes->ws().healthy()) {
+      u.hosts->notify_disconnect(u.hosts->active_id(), e.what());
+      return 0;
+    }
     lua_pushstring(l, e.what());
   }
   return lua_error(l);
@@ -1359,7 +1500,13 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"after", AfterTimer},
          {"reload", ReloadUi},
          {"daemon_reload", ReloadDaemon},
-         {"cwd", CwdPath}});
+         {"cwd", CwdPath},
+         {"list_fonts", ListFonts},
+         {"get_font", GetFont},
+         {"set_font", SetFont},
+         {"config_dir", ConfigDir},
+         {"config_read", ConfigRead},
+         {"config_write", ConfigWrite}});
   table(L, this, "spaces",
         {{"state", SpacesState},
          {"create", SpaceNew},
@@ -1422,6 +1569,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"restore_clip", ClipReset},
          {"text", Text},
          {"measure_text", Measure},
+         {"mono_text", MonoText},
+         {"measure_mono", MeasureMono},
          {"push_clip", PushClip},
          {"pop_clip", PopClip},
          {"terminal", Terminal},
@@ -1447,6 +1596,11 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
     assets = "lua/ui";
   if (!fs::exists(assets / "runtime.lua"))
     assets = fs::read_symlink("/proc/self/exe").parent_path() / "lua/ui";
+  if (!fs::exists(assets / "runtime.lua")) {
+    auto emb = materialize_embedded_assets();
+    if (!emb.empty())
+      assets = fs::path(emb) / "lua/ui";
+  }
   push(L, fs::absolute(assets).string());
   lua_setglobal(L, "SIDE2_UI_DIR");
   push(L, fs::absolute(path).string());

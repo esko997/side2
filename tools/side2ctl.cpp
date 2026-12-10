@@ -139,7 +139,11 @@ void usage() {
 }
 } // namespace
 
+#ifdef SIDE2_UNIFIED_BINARY
+int side2_ctl_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
   try {
     int i = 1;
     std::string path = default_socket();

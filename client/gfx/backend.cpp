@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <span>
@@ -84,6 +85,73 @@ void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from,
   b.dstAccessMask = write;
   vkCmdPipelineBarrier(cmd, src, dst, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
+void write_png_rgba(const std::string &path, uint32_t w, uint32_t h,
+                    const uint8_t *rgba) {
+  auto put_be32 = [](std::vector<uint8_t> &v, uint32_t n) {
+    v.push_back((n >> 24) & 0xFF);
+    v.push_back((n >> 16) & 0xFF);
+    v.push_back((n >> 8) & 0xFF);
+    v.push_back(n & 0xFF);
+  };
+  auto crc32 = [](const uint8_t *data, size_t len) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+      c ^= data[i];
+      for (int k = 0; k < 8; ++k)
+        c = (c >> 1) ^ (0xEDB88320u & (-(c & 1)));
+    }
+    return ~c;
+  };
+  auto add_chunk = [&](std::vector<uint8_t> &out, const char type[4],
+                       const std::vector<uint8_t> &body) {
+    put_be32(out, uint32_t(body.size()));
+    size_t start = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), body.begin(), body.end());
+    put_be32(out, crc32(out.data() + start, out.size() - start));
+  };
+  size_t row_bytes = size_t(w) * 4 + 1;
+  std::vector<uint8_t> raw;
+  raw.reserve(row_bytes * h);
+  for (uint32_t y = 0; y < h; ++y) {
+    raw.push_back(0);
+    const uint8_t *src = rgba + size_t(y) * w * 4;
+    raw.insert(raw.end(), src, src + size_t(w) * 4);
+  }
+  uint32_t s1 = 1, s2 = 0;
+  for (uint8_t b : raw) {
+    s1 = (s1 + b) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  std::vector<uint8_t> zlib;
+  zlib.push_back(0x78);
+  zlib.push_back(0x01);
+  size_t off = 0;
+  while (off < raw.size()) {
+    uint16_t chunk = uint16_t(std::min<size_t>(65535, raw.size() - off));
+    bool last = (off + chunk == raw.size());
+    zlib.push_back(last ? 1 : 0);
+    zlib.push_back(chunk & 0xFF);
+    zlib.push_back((chunk >> 8) & 0xFF);
+    uint16_t nlen = ~chunk;
+    zlib.push_back(nlen & 0xFF);
+    zlib.push_back((nlen >> 8) & 0xFF);
+    zlib.insert(zlib.end(), raw.begin() + off, raw.begin() + off + chunk);
+    off += chunk;
+  }
+  put_be32(zlib, (s2 << 16) | s1);
+
+  std::vector<uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+  std::vector<uint8_t> ihdr;
+  put_be32(ihdr, w);
+  put_be32(ihdr, h);
+  ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});
+  add_chunk(png, "IHDR", ihdr);
+  add_chunk(png, "IDAT", zlib);
+  add_chunk(png, "IEND", {});
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char *>(png.data()), png.size());
+}
 } // namespace
 struct GfxBackend::Impl {
   VkInstance instance{};
@@ -106,8 +174,11 @@ struct GfxBackend::Impl {
   VkDescriptorPool descriptors{};
   VkDescriptorSet set{};
   VkPipelineLayout layout{};
-  Buffer staging, instances, readback;
+  Buffer staging, instances, readback, shot_buf;
+  size_t shot_cap{};
   int sample_x = -1, sample_y = -1;
+  bool readback_enabled{};
+  std::string pending_screenshot;
   VkPipelineLayout effect_layout{};
   VkDescriptorSetLayout effect_set_layout{};
   ShaderCache shaders;
@@ -443,7 +514,7 @@ struct GfxBackend::Impl {
     ci.imageExtent = swap.extent;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (sample_x >= 0) {
+    if (sample_x >= 0 || readback_enabled) {
       if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
         throw std::runtime_error("surface readback unsupported");
       ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -810,24 +881,42 @@ struct GfxBackend::Impl {
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     record_scene(scene, swap, index);
-    if (sample_x >= 0) {
-      if (!readback.handle)
+    bool take_shot = !pending_screenshot.empty();
+    size_t shot_bytes = size_t(swap.extent.width) * swap.extent.height * 4;
+    if (sample_x >= 0 || take_shot) {
+      if (sample_x >= 0 && !readback.handle)
         readback = buffer(4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+      if (take_shot && shot_cap < shot_bytes) {
+        if (shot_buf.handle)
+          vmaDestroyBuffer(allocator, shot_buf.handle, shot_buf.memory);
+        shot_buf = buffer(shot_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        shot_cap = shot_bytes;
+      }
       transition(
           cmd, swap.images[index], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
           VK_ACCESS_TRANSFER_READ_BIT);
-      VkBufferImageCopy copy{};
-      copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      copy.imageExtent = {1, 1, 1};
-      copy.imageOffset = {std::clamp(sample_x, 0, int(swap.extent.width) - 1),
-                          std::clamp(sample_y, 0, int(swap.extent.height) - 1),
-                          0};
-      vkCmdCopyImageToBuffer(cmd, swap.images[index],
-                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                             readback.handle, 1, &copy);
+      if (sample_x >= 0) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {1, 1, 1};
+        copy.imageOffset = {std::clamp(sample_x, 0, int(swap.extent.width) - 1),
+                            std::clamp(sample_y, 0, int(swap.extent.height) - 1),
+                            0};
+        vkCmdCopyImageToBuffer(cmd, swap.images[index],
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               readback.handle, 1, &copy);
+      }
+      if (take_shot) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {swap.extent.width, swap.extent.height, 1};
+        vkCmdCopyImageToBuffer(cmd, swap.images[index],
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               shot_buf.handle, 1, &copy);
+      }
       transition(
           cmd, swap.images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -863,12 +952,31 @@ struct GfxBackend::Impl {
       swap.stale = true;
     else
       VK_TRY(result);
-    if (sample_x >= 0) {
+    if (sample_x >= 0 || take_shot) {
       VK_TRY(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-      VK_TRY(vmaInvalidateAllocation(allocator, readback.memory, 0, 4));
-      auto *bytes = static_cast<unsigned char *>(readback.mapped);
-      std::printf("sample=%02x%02x%02x%02x\n", bytes[0], bytes[1], bytes[2],
-                  bytes[3]);
+      if (sample_x >= 0) {
+        VK_TRY(vmaInvalidateAllocation(allocator, readback.memory, 0, 4));
+        auto *bytes = static_cast<unsigned char *>(readback.mapped);
+        std::printf("sample=%02x%02x%02x%02x\n", bytes[0], bytes[1], bytes[2],
+                    bytes[3]);
+      }
+      if (take_shot) {
+        VK_TRY(
+            vmaInvalidateAllocation(allocator, shot_buf.memory, 0, shot_bytes));
+        auto *src = static_cast<const uint8_t *>(shot_buf.mapped);
+        bool is_bgra = (swap.format == VK_FORMAT_B8G8R8A8_UNORM ||
+                        swap.format == VK_FORMAT_B8G8R8A8_SRGB);
+        std::vector<uint8_t> rgba(shot_bytes);
+        for (size_t i = 0; i < shot_bytes; i += 4) {
+          rgba[i + 0] = is_bgra ? src[i + 2] : src[i + 0];
+          rgba[i + 1] = src[i + 1];
+          rgba[i + 2] = is_bgra ? src[i + 0] : src[i + 2];
+          rgba[i + 3] = 255;
+        }
+        write_png_rgba(pending_screenshot, swap.extent.width,
+                       swap.extent.height, rgba.data());
+        pending_screenshot.clear();
+      }
     }
     return true;
   }
@@ -900,6 +1008,7 @@ struct GfxBackend::Impl {
       vkDestroyImageView(dev, atlas_view, nullptr);
       if (allocator) {
         vmaDestroyImage(allocator, atlas, atlas_mem);
+        vmaDestroyBuffer(allocator, shot_buf.handle, shot_buf.memory);
         vmaDestroyBuffer(allocator, readback.handle, readback.memory);
         vmaDestroyBuffer(allocator, instances.handle, instances.memory);
         vmaDestroyBuffer(allocator, staging.handle, staging.memory);
@@ -947,6 +1056,11 @@ void GfxBackend::destroy_window(SDL_WindowID id) {
 void GfxBackend::sample_pixel(int x, int y) {
   impl->sample_x = x;
   impl->sample_y = y;
+}
+void GfxBackend::enable_readback() { impl->readback_enabled = true; }
+void GfxBackend::request_screenshot(std::string path) {
+  impl->readback_enabled = true;
+  impl->pending_screenshot = std::move(path);
 }
 void GfxBackend::resize(SDL_WindowID id) { impl->swaps.at(id).stale = true; }
 bool GfxBackend::present(SDL_WindowID id, Scene &s, Font &f) {

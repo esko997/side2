@@ -62,6 +62,7 @@ public:
   void remove(const std::string &id);
   bool select(const std::string &id);
   void reconnect(const std::string &id);
+  void notify_disconnect(const std::string &id, const std::string &reason);
   int tick(); // drains connected remotes & manages nonblocking reconnects
 
   Workspace &active();

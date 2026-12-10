@@ -85,8 +85,7 @@ return {
         s.box = {x = px, y = py, w = pw, h = ph}
 
         d.shadow(px, py, pw, ph, 10, 14, th.shadow)
-        d.rect(px, py, pw, ph, th.panel_bg, 10)
-        d.border(px, py, pw, ph, th.panel_border, 10, 1, 0)
+        T.panel({x = px, y = py, w = pw, h = ph}, th.panel_bg, th.panel_border, 10)
 
         T.input_draw("palette_input", s.input, {x = px + 10, y = py + 10, w = pw - 20, h = lh + 14}, {
             focused = true,
