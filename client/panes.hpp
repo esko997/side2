@@ -11,7 +11,23 @@ struct MountedView {
   Rect box;
 };
 struct Panes {
-  Workspace &ws;
+  Workspace *ws_ptr;
+  explicit Panes(Workspace &w) : ws_ptr(&w) {}
+  Workspace &ws() { return *ws_ptr; }
+  const Workspace &ws() const { return *ws_ptr; }
+  void rebind(Workspace &w) {
+    ws_ptr = &w;
+    mounted.clear();
+    editor_box = terminal_box = {};
+    highlight_top = -1;
+    highlight_count = 0;
+    selection_buffer = {};
+    selection_start = selection_end = 0;
+    dragging_editor = dragging_terminal = false;
+    term_sel_valid = false;
+    last_drawn_buffer = {};
+    navigated = false;
+  }
   Rect editor_box, terminal_box;
   std::vector<MountedView> mounted;
   int editor_top{}, editor_left{};

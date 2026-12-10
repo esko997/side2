@@ -10,7 +10,8 @@
 namespace side2::ui {
 class Workspace {
   Fd socket;
-  std::mutex mutex;
+  pid_t bridge_pid{-1};
+  mutable std::mutex mutex;
   std::condition_variable changed;
   std::deque<Packet> packets;
   std::string failure;
@@ -18,6 +19,7 @@ class Workspace {
   uint64_t serial{};
   std::function<void()> wake_ui;
   bool wake_pending{};
+  void init_connection();
   void read_loop();
   void apply(Message &);
   void frame(TerminalFrame);
@@ -45,7 +47,11 @@ public:
   bool refresh_buffer{};
   bool terminal_exited{};
   explicit Workspace(const std::string &path, std::function<void()> wake);
+  explicit Workspace(Fd connected_fd, std::function<void()> wake,
+                     pid_t child_pid = -1);
   ~Workspace();
+  bool healthy() const;
+  std::string error_text() const;
   Message request(Message);
   void drain();
   void refresh_workspace();

@@ -1,14 +1,21 @@
 #include "client/workspace.hpp"
 #include <algorithm>
+#include <csignal>
 #include <sys/socket.h>
+#include <sys/wait.h>
 namespace side2::ui {
-Workspace::Workspace(const std::string &path, std::function<void()> wake)
-    : socket(connect_local(path)), wake_ui(std::move(wake)) {
+void Workspace::init_connection() {
+  timeval hs{6, 0};
+  setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &hs, sizeof hs);
+  setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &hs, sizeof hs);
   send_packet(socket.fd, {{++serial}, Hello{protocol_version, "side2"}});
   auto p = receive_packet(socket.fd);
   if (p.request_id.value != serial ||
       !std::holds_alternative<Welcome>(p.message))
     throw std::runtime_error("daemon rejected handshake");
+  timeval none{0, 0};
+  setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+  setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof none);
   welcome = std::get<Welcome>(std::move(p.message));
   layout = welcome.layout;
   for (const auto &t : welcome.terminals)
@@ -17,6 +24,36 @@ Workspace::Workspace(const std::string &path, std::function<void()> wake)
   reader = std::thread(&Workspace::read_loop, this);
   space_state = std::get<WorkspaceState>(request(WorkspaceGet{}));
 }
+Workspace::Workspace(const std::string &path, std::function<void()> wake)
+    : socket(connect_local(path)), wake_ui(std::move(wake)) {
+  init_connection();
+}
+Workspace::Workspace(Fd connected_fd, std::function<void()> wake,
+                     pid_t child_pid)
+    : socket(std::move(connected_fd)), bridge_pid(child_pid),
+      wake_ui(std::move(wake)) {
+  try {
+    init_connection();
+  } catch (...) {
+    if (reader.joinable()) {
+      shutdown(socket.fd, SHUT_RDWR);
+      {
+        std::lock_guard lock(mutex);
+        failure = "closed";
+      }
+      changed.notify_all();
+      reader.join();
+    }
+    socket = Fd{};
+    if (bridge_pid > 0) {
+      kill(bridge_pid, SIGTERM);
+      while (waitpid(bridge_pid, nullptr, 0) < 0 && errno == EINTR) {
+      }
+      bridge_pid = -1;
+    }
+    throw;
+  }
+}
 Workspace::~Workspace() {
   shutdown(socket.fd, SHUT_RDWR);
   {
@@ -24,7 +61,23 @@ Workspace::~Workspace() {
     failure = "closed";
   }
   changed.notify_all();
-  reader.join();
+  if (reader.joinable())
+    reader.join();
+  socket = Fd{};
+  if (bridge_pid > 0) {
+    kill(bridge_pid, SIGTERM);
+    while (waitpid(bridge_pid, nullptr, 0) < 0 && errno == EINTR) {
+    }
+    bridge_pid = -1;
+  }
+}
+bool Workspace::healthy() const {
+  std::lock_guard lock(mutex);
+  return failure.empty();
+}
+std::string Workspace::error_text() const {
+  std::lock_guard lock(mutex);
+  return failure;
 }
 void Workspace::read_loop() {
   try {

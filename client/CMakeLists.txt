@@ -14,7 +14,7 @@ foreach(shader IN ITEMS quad.vert quad.frag effect.vert copy.frag)
     DEPENDS "${PROJECT_SOURCE_DIR}/shaders/${shader}" VERBATIM)
   list(APPEND shader_headers "${header}")
 endforeach()
-add_executable(side2 main.cpp windows.cpp workspace.cpp panes.cpp lua/ui.cpp gfx/font.cpp gfx/backend.cpp
+add_executable(side2 main.cpp windows.cpp workspace.cpp hosts.cpp panes.cpp lua/ui.cpp gfx/font.cpp gfx/backend.cpp
   gfx/shader_cache.cpp gfx/allocator.cpp "${volk_SOURCE_DIR}/volk.c" ${shader_headers})
 target_include_directories(side2 SYSTEM PRIVATE "${volk_SOURCE_DIR}" "${vma_SOURCE_DIR}/include"
   "${vkheaders_SOURCE_DIR}/include")
@@ -67,4 +67,5 @@ if(BUILD_TESTING)
   desktop_gate(syntax_render)
   desktop_gate(multi_view)
   desktop_gate(dogfood_shell)
+  desktop_gate(multi_host)
 endif()

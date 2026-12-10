@@ -94,6 +94,55 @@ def run_gate(name, desktop, daemon, root):
                     print("static idle CPU ticks/0.5s:",used)
                 finally:
                     idle.terminate();idle.wait(timeout=5)
+            elif name == "multi_host":
+                ctl = Path(daemon).with_name("side2ctl")
+                remote_sock = tmp / "remote/s"
+                remote_state = tmp / "remote_state"
+                remote_proc = subprocess.Popen([daemon, "--socket", remote_sock, "--state-dir", remote_state], env=env, cwd=tmp)
+                try:
+                    for _ in range(200):
+                        if remote_sock.exists():
+                            break
+                        time.sleep(.01)
+                    subprocess.run([ctl, "--socket", remote_sock, "space", "new", "remote-box", "--cwd", str(tmp)], check=True)
+                    from concurrent.futures import ThreadPoolExecutor
+                    def run_mh():
+                        res = subprocess.run(
+                            [desktop, "--socket", sock, "--ui", root / "tests/multi_host.lua", "--smoke-frames", "240"],
+                            timeout=20, capture_output=True, text=True,
+                            env=dict(env, SIDE2_REMOTE_SOCK=str(remote_sock), SIDE2_CTL=str(ctl)),
+                            cwd=root,
+                        )
+                        print(res.stdout, res.stderr, flush=True)
+                        res.check_returncode()
+                        return res
+                    with ThreadPoolExecutor(max_workers=1) as ex:
+                        fut = ex.submit(run_mh)
+                        # Wait for client to request killing the remote daemon
+                        for _ in range(400):
+                            if (tmp / "kill-remote").exists() or fut.done():
+                                break
+                            time.sleep(.01)
+                        assert (tmp / "kill-remote").exists(), "client never reached remote connected stage"
+                        remote_proc.terminate()
+                        remote_proc.wait(timeout=5)
+                        # Wait for client to observe disconnect and fall back to local
+                        for _ in range(400):
+                            if (tmp / "revive-remote").exists() or fut.done():
+                                break
+                            time.sleep(.01)
+                        assert (tmp / "revive-remote").exists(), "client never observed disconnect fallback"
+                        # Restart remote daemon so auto-reconnect succeeds
+                        remote_proc = subprocess.Popen([daemon, "--socket", remote_sock, "--state-dir", remote_state], env=env, cwd=tmp)
+                        for _ in range(200):
+                            if remote_sock.exists():
+                                break
+                            time.sleep(.01)
+                        assert "multi_host bridge, disconnect fallback, auto-reconnect and resume flags verified" in fut.result().stdout
+                finally:
+                    if remote_proc.poll() is None:
+                        remote_proc.terminate()
+                        remote_proc.wait(timeout=5)
             else:
                 result=run("verify", 10 if name=="modal_editor" else 5)
                 assert "verified" in result.stdout

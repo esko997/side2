@@ -20,13 +20,20 @@ struct DesktopWindow {
   DesktopWindow(Workspace &ws) : panes{ws} {}
 };
 class Windows {
-  Workspace &ws;
+  Workspace *ws;
 
 public:
   std::map<WindowId, DesktopWindow> all;
   std::unique_ptr<GfxBackend> gfx;
   WindowId active{};
-  explicit Windows(Workspace &workspace) : ws(workspace) {}
+  explicit Windows(Workspace &workspace) : ws(&workspace) {}
+  void rebind(Workspace &workspace) {
+    ws = &workspace;
+    for (auto &[id, w] : all) {
+      w.panes.rebind(workspace);
+      w.dirty = true;
+    }
+  }
   WindowId open(WindowOptions);
   void destroy(WindowId);
   void invalidate() {

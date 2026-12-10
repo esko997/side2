@@ -110,7 +110,13 @@ enum Op {
   TabSel,
   RegSession,
   ClearFlags,
-  TermStatus
+  TermStatus,
+  HostList,
+  HostAdd,
+  HostRemove,
+  HostSelect,
+  HostReconnect,
+  HostActiveLabel
 };
 std::vector<Label> read_labels(lua_State *l, int idx) {
   std::vector<Label> out;
@@ -347,7 +353,7 @@ int binding(lua_State *l) {
   // Unwind native exceptions before lua_error transfers control back to pcall.
   try {
     auto &u = ui(l);
-    auto &ws = u.panes->ws;
+    auto &ws = u.panes->ws();
     auto op = Op(lua_tointeger(l, lua_upvalueindex(2)));
     switch (op) {
     case VisibleLines: {
@@ -1144,6 +1150,98 @@ int binding(lua_State *l) {
       lua_setfield(l, -2, "exit_status");
       return 1;
     }
+    case HostList: {
+      lua_newtable(l);
+      if (!u.hosts) {
+        lua_newtable(l);
+        push(l, "local");
+        lua_setfield(l, -2, "id");
+        push(l, "Local");
+        lua_setfield(l, -2, "label");
+        push(l, "connected");
+        lua_setfield(l, -2, "status");
+        lua_pushboolean(l, true);
+        lua_setfield(l, -2, "active");
+        lua_rawseti(l, -2, 1);
+        return 1;
+      }
+      int idx = 0;
+      for (const auto &h : u.hosts->list()) {
+        lua_newtable(l);
+        push(l, h.id);
+        lua_setfield(l, -2, "id");
+        push(l, h.label);
+        lua_setfield(l, -2, "label");
+        push(l, h.ssh);
+        lua_setfield(l, -2, "ssh");
+        push(l, h.error);
+        lua_setfield(l, -2, "error");
+        const char *st = h.status == HostStatus::Connected      ? "connected"
+                         : h.status == HostStatus::Connecting   ? "connecting"
+                         : h.status == HostStatus::Reconnecting ? "reconnecting"
+                                                                : "disconnected";
+        push(l, st);
+        lua_setfield(l, -2, "status");
+        lua_pushboolean(l, h.active);
+        lua_setfield(l, -2, "active");
+        lua_pushinteger(l, int(h.spaces));
+        lua_setfield(l, -2, "spaces");
+        lua_rawseti(l, -2, ++idx);
+      }
+      return 1;
+    }
+    case HostAdd: {
+      if (!u.hosts)
+        return 0;
+      luaL_checktype(l, 1, LUA_TTABLE);
+      HostSpec spec;
+      lua_getfield(l, 1, "id");
+      spec.id = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "label");
+      if (lua_isstring(l, -1))
+        spec.label = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "ssh");
+      if (lua_isstring(l, -1))
+        spec.ssh = str(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "auto_connect");
+      if (!lua_isnil(l, -1))
+        spec.auto_connect = lua_toboolean(l, -1);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "cmd");
+      if (lua_istable(l, -1)) {
+        for (int j = 1; j <= int(lua_objlen(l, -1)); ++j) {
+          lua_rawgeti(l, -1, j);
+          if (lua_isstring(l, -1))
+            spec.cmd.push_back(str(l, -1));
+          lua_pop(l, 1);
+        }
+      }
+      lua_pop(l, 1);
+      u.hosts->add(std::move(spec));
+      return 0;
+    }
+    case HostRemove: {
+      if (u.hosts)
+        u.hosts->remove(str(l, 1));
+      return 0;
+    }
+    case HostSelect: {
+      bool ok = u.hosts ? u.hosts->select(str(l, 1)) : (str(l, 1) == "local");
+      lua_pushboolean(l, ok);
+      return 1;
+    }
+    case HostReconnect: {
+      if (u.hosts)
+        u.hosts->reconnect(str(l, 1));
+      return 0;
+    }
+    case HostActiveLabel: {
+      push(l, u.hosts ? u.hosts->active_label() : "Local");
+      return 1;
+    }
     case Sessions:
     case Buffers: {
       lua_newtable(l);
@@ -1239,8 +1337,8 @@ void table(lua_State *l, Ui *u, const char *name,
   lua_setfield(l, -2, name);
 }
 } // namespace
-Ui::Ui(Panes &p, Windows &win, std::string script)
-    : path(std::move(script)), panes(&p), windows(win) {
+Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
+    : path(std::move(script)), panes(&p), windows(win), hosts(h) {
   L = luaL_newstate();
   if (!L)
     throw std::runtime_error("Lua allocation failed");
@@ -1276,6 +1374,13 @@ Ui::Ui(Panes &p, Windows &win, std::string script)
          {"register_session", RegSession},
          {"clear_flags", ClearFlags},
          {"status", TermStatus}});
+  table(L, this, "hosts",
+        {{"list", HostList},
+         {"add", HostAdd},
+         {"remove", HostRemove},
+         {"select", HostSelect},
+         {"reconnect", HostReconnect},
+         {"active_label", HostActiveLabel}});
   table(L, this, "editor",
         {{"jump", Jump},
          {"is_file", RegularFile},

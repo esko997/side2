@@ -231,19 +231,25 @@ int run(const Options &o) {
     reload_ev = wake + 1;
   }
   auto start = std::chrono::steady_clock::now();
-  Workspace ws(o.socket, [wake] {
+  auto wake_fn = [wake] {
     if (wake) {
       SDL_Event e{};
       e.type = wake;
       SDL_PushEvent(&e);
     }
-  });
+  };
+  Workspace ws(o.socket, wake_fn);
   ws.prompts = std::get<PromptListing>(ws.request(PromptsRead{})).prompts;
   Panes panes{ws};
   Windows windows(ws);
+  HostManager hosts(ws, wake_fn, [&](Workspace &next_ws) {
+    panes.rebind(next_ws);
+    windows.rebind(next_ws);
+    windows.invalidate();
+  });
   if (!o.check)
     windows.open({});
-  Ui ui(panes, windows, o.ui);
+  Ui ui(panes, windows, o.ui, &hosts);
   double ms = std::chrono::duration<double, std::milli>(
                   std::chrono::steady_clock::now() - start)
                   .count();
@@ -271,6 +277,7 @@ int run(const Options &o) {
     }
     if (e.type == wake) {
       ws.drain();
+      hosts.tick();
       windows.invalidate();
       return;
     }
@@ -322,6 +329,7 @@ int run(const Options &o) {
                        y * h / std::max(1, lh) / scale};
     };
     try {
+      auto &active_ws = panes.ws();
       switch (e.type) {
       case SDL_EVENT_MOUSE_MOTION: {
         auto [x, y] = xy(e.motion.x, e.motion.y);
@@ -346,7 +354,7 @@ int run(const Options &o) {
           break;
         if (e.button.button == SDL_BUTTON_LEFT && font) {
           if (panes.pointer_down(x, y, e.button.clicks, *font))
-            ui.focus(ws.focus);
+            ui.focus(active_ws.focus);
         } else {
           if (panes.editor_box.contains(x, y))
             ui.focus("editor");
@@ -384,7 +392,7 @@ int run(const Options &o) {
         // Fallback chords for minimal scripts / default muscle memory.
         if (ctrl && shift && k.scancode == SDL_SCANCODE_M) {
           if (!k.repeat)
-            ws.request(DaemonReload{});
+            active_ws.request(DaemonReload{});
         } else if (ctrl && shift && k.scancode == SDL_SCANCODE_C) {
           if (!k.repeat) {
             if (!panes.copy_selection()) {
@@ -421,7 +429,7 @@ int run(const Options &o) {
           ui.base_font_px = 16;
           windows.invalidate();
         } else if (ctrl && k.scancode == SDL_SCANCODE_TAB) {
-          ui.focus(ws.focus == "editor" ? "terminal" : "editor");
+          ui.focus(active_ws.focus == "editor" ? "terminal" : "editor");
         } else if (alt && (k.scancode == SDL_SCANCODE_H ||
                            k.scancode == SDL_SCANCODE_L)) {
           ui.focus(k.scancode == SDL_SCANCODE_H ? "editor" : "terminal");
@@ -438,7 +446,7 @@ int run(const Options &o) {
         return;
       }
     } catch (const Problem &err) {
-      ws.notice = err.what();
+      panes.ws().notice = err.what();
     }
     win.dirty = true;
   };
@@ -454,12 +462,14 @@ int run(const Options &o) {
     if (windows.all.empty())
       break;
     ui.panes = &windows.all.begin()->second.panes;
-    if (ws.navigation) {
-      auto n = *ws.navigation;
-      ws.navigation.reset();
+    int hms = hosts.tick();
+    auto &cur_ws = hosts.active();
+    if (cur_ws.navigation) {
+      auto n = *cur_ws.navigation;
+      cur_ws.navigation.reset();
       try {
-        ws.open(n.buffer_id);
-        ws.focus = "editor";
+        cur_ws.open(n.buffer_id);
+        cur_ws.focus = "editor";
         auto active = windows.all.find(windows.active);
         if (active == windows.all.end())
           active = windows.all.begin();
@@ -471,7 +481,7 @@ int run(const Options &o) {
         p.follow = true;
         SDL_RaiseWindow(active->second.handle.get());
       } catch (const Problem &err) {
-        ws.notice = err.what();
+        cur_ws.notice = err.what();
       }
       windows.invalidate();
     }
@@ -492,6 +502,8 @@ int run(const Options &o) {
       windows.invalidate();
     }
     int delay = ui.tick_timers();
+    if (hms >= 0)
+      delay = delay < 0 ? hms : std::min(delay, hms);
     bool retry = false, done = o.frames > 0;
     for (auto &[id, win] : windows.all) {
       if (win.closing) {
@@ -515,16 +527,17 @@ int run(const Options &o) {
         if (windows.active == id) {
           cursors.apply(ui.cursor_shape);
           auto &p = win.panes;
-          bool selected = p.selection_buffer == ws.buffer.buffer_id;
+          auto &aws = p.ws();
+          bool selected = p.selection_buffer == aws.buffer.buffer_id;
           EditorContext context{id,
-                                ws.focus,
-                                ws.buffer.buffer_id,
-                                ws.screen.session_id,
+                                aws.focus,
+                                aws.buffer.buffer_id,
+                                aws.screen.session_id,
                                 selected ? p.selection_start : 0,
                                 selected ? p.selection_end : 0};
-          if (ws.last_context != context) {
-            ws.request(context);
-            ws.last_context = context;
+          if (aws.last_context != context) {
+            aws.request(context);
+            aws.last_context = context;
           }
         }
         auto scaled = [scale](Rect &r) {
@@ -555,8 +568,9 @@ int run(const Options &o) {
         win.dirty =
             !presented && !(SDL_GetWindowFlags(target) & SDL_WINDOW_MINIMIZED);
         if (scene.diagnostic != win.shader_error) {
-          if (ws.notice == win.shader_error || !scene.diagnostic.empty())
-            ws.notice = scene.diagnostic;
+          auto &aws = win.panes.ws();
+          if (aws.notice == win.shader_error || !scene.diagnostic.empty())
+            aws.notice = scene.diagnostic;
           win.shader_error = scene.diagnostic;
           win.dirty = true;
           if (!scene.diagnostic.empty())

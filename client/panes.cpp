@@ -183,6 +183,7 @@ bool word_char(unsigned char c) {
 }
 } // namespace
 void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
+  auto &ws = *ws_ptr;
   bool active = !id.value || id == ws.buffer.buffer_id;
   const BufferSnapshot *ptr = active ? &ws.buffer : ws.buffer_for(id);
   if (!ptr || !ptr->buffer_id.value)
@@ -352,6 +353,7 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   scene.pop();
 }
 void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
+  auto &ws = *ws_ptr;
   bool active = !id.value || id == ws.screen.session_id;
   const TerminalFrame *ptr = active ? &ws.screen : ws.screen_for(id);
   if (!ptr || !ptr->session_id.value)
@@ -454,6 +456,7 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
   scene.pop();
 }
 bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
+  auto &ws = *ws_ptr;
   dragging_editor = dragging_terminal = false;
   for (auto it = mounted.rbegin(); it != mounted.rend(); ++it) {
     if (!it->box.contains(x, y))
@@ -506,6 +509,7 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
   return false;
 }
 bool Panes::pointer_move(float x, float y, Font &f) {
+  auto &ws = *ws_ptr;
   if (dragging_editor) {
     size_t pos = editor_offset_at(ws.buffer, f, editor_box, editor_top,
                                   editor_left, x, y);
@@ -530,6 +534,7 @@ void Panes::pointer_up() {
   dragging_terminal = false;
 }
 bool Panes::copy_selection() {
+  auto &ws = *ws_ptr;
   if (ws.focus == "terminal" && term_sel_valid &&
       term_sel_session == ws.screen.session_id &&
       (term_sel_ax != term_sel_bx || term_sel_ay != term_sel_by)) {
@@ -581,6 +586,7 @@ bool Panes::copy_selection() {
   return false;
 }
 bool Panes::paste_clipboard() {
+  auto &ws = *ws_ptr;
   char *clip = SDL_GetClipboardText();
   if (!clip)
     return false;
@@ -610,6 +616,7 @@ bool Panes::paste_clipboard() {
   return true;
 }
 void Panes::text(std::string_view value) {
+  auto &ws = *ws_ptr;
   if (save_prompt) {
     filename += value;
     return;
@@ -623,6 +630,7 @@ void Panes::text(std::string_view value) {
   follow = true;
 }
 void Panes::key(const SDL_KeyboardEvent &k) {
+  auto &ws = *ws_ptr;
   auto code = k.scancode;
   auto ctrl = k.mod & SDL_KMOD_CTRL;
   if (save_prompt) {
@@ -710,6 +718,7 @@ void Panes::key(const SDL_KeyboardEvent &k) {
   follow = true;
 }
 void Panes::wheel(float x, float y, int lines) {
+  auto &ws = *ws_ptr;
   if (terminal_box.contains(x, y))
     ws.scroll_terminal(lines);
   else if (editor_box.contains(x, y)) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "client/hosts.hpp"
 #include "client/windows.hpp"
 #include <vector>
 struct lua_State;
@@ -17,6 +18,7 @@ public:
   std::vector<Timer> timers;
   Panes *panes;
   Windows &windows;
+  HostManager *hosts{};
   WindowId current{};
   Scene *scene{};
   Font *font{};
@@ -24,7 +26,8 @@ public:
   std::string cursor_shape{"default"};
   int reloads{};
   std::string error;
-  explicit Ui(Panes &, Windows &, std::string script);
+  explicit Ui(Panes &, Windows &, std::string script,
+              HostManager *hosts = nullptr);
   ~Ui();
   void reload();
   int tick_timers();

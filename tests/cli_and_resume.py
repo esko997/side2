@@ -1,0 +1,153 @@
+"""Verify side2ctl CLI parity, stdio connect bridge, and SIGKILL harness resume persistence."""
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def run_ctl(ctl, sock, *args):
+    r = subprocess.run(
+        [str(ctl), "--socket", str(sock), *[str(a) for a in args]],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"side2ctl {' '.join(map(str, args))} failed:\n{r.stdout}\n{r.stderr}")
+    return r.stdout.strip()
+
+
+def wait_sock(sock):
+    import socket as pysock
+    for _ in range(200):
+        try:
+            with pysock.socket(pysock.AF_UNIX) as s:
+                s.connect(str(sock))
+                return
+        except OSError:
+            time.sleep(0.01)
+    raise RuntimeError("daemon socket did not accept connections")
+
+
+def main(daemon_path):
+    daemon = Path(daemon_path).resolve()
+    ctl = daemon.with_name("side2ctl")
+    with tempfile.TemporaryDirectory(prefix="side2-cli-") as td:
+        tmp = Path(td)
+        sock = tmp / "run/side2.sock"
+        state = tmp / "state"
+
+        proc = subprocess.Popen([str(daemon), "--socket", str(sock), "--state-dir", str(state)], cwd=tmp)
+        try:
+            wait_sock(sock)
+            # 1. Space CRUD
+            sp1 = int(run_ctl(ctl, sock, "space", "new", "alpha", "--cwd", str(tmp)))
+            sp2 = int(run_ctl(ctl, sock, "space", "new", "beta", "--cwd", "/tmp"))
+            ls_out = run_ctl(ctl, sock, "space", "ls")
+            assert "alpha" in ls_out and "beta" in ls_out, ls_out
+
+            # 2. side2ctl run + read + send + interrupt + register-session
+            sid = int(
+                run_ctl(
+                    ctl,
+                    sock,
+                    "run",
+                    "--space",
+                    sp1,
+                    "--cwd",
+                    str(tmp),
+                    "--title",
+                    "Agent",
+                    "--keep",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "echo CLI_READY; read line; echo GOT:$line; sleep 30",
+                )
+            )
+            found_ready = False
+            for _ in range(100):
+                out = run_ctl(ctl, sock, "read", sid, "--lines", "10")
+                if "CLI_READY" in out:
+                    found_ready = True
+                    break
+                time.sleep(0.02)
+            assert found_ready, "side2ctl read did not see CLI_READY"
+
+            run_ctl(ctl, sock, "send", sid, "hello_side2\n")
+            found_got = False
+            for _ in range(100):
+                out = run_ctl(ctl, sock, "read", sid)
+                if "GOT:hello_side2" in out:
+                    found_got = True
+                    break
+                time.sleep(0.02)
+            assert found_got, "side2ctl send/read roundtrip failed"
+
+            run_ctl(
+                ctl,
+                sock,
+                "register-session",
+                sid,
+                "--harness",
+                "claude",
+                "--external-id",
+                "ext-claude-777",
+                "--cwd",
+                str(tmp),
+            )
+            run_ctl(ctl, sock, "interrupt", sid)
+
+            # 3. tab ls / new / close
+            tid = int(run_ctl(ctl, sock, "tab", "new", "--space", sp1, "--title", "Temp", "--cwd", str(tmp), "--cmd", "/bin/sh", "-c", "sleep 30"))
+            tabs_out = run_ctl(ctl, sock, "tab", "ls", "--space", sp1)
+            assert "Agent" in tabs_out and "Temp" in tabs_out, tabs_out
+            run_ctl(ctl, sock, "tab", "close", tid)
+            run_ctl(ctl, sock, "space", "rm", sp2)
+
+            # 4. Verify side2ctl connect stdio binary frame bridge handles real Hello/Welcome
+            bridge = subprocess.Popen(
+                [str(ctl), "--socket", str(sock), "connect"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            try:
+                # Wire format (big-endian): u32 payload_len, u16 opcode(0=Hello), u64 req_id(1), u16 version(1), u32 len("bridge"), "bridge"
+                import struct
+                payload = struct.pack(">HQHI", 0, 1, 1, 6) + b"bridge"
+                frame = struct.pack(">I", len(payload)) + payload
+                bridge.stdin.write(frame)
+                bridge.stdin.flush()
+                hdr = bridge.stdout.read(4)
+                assert len(hdr) == 4
+                (plen,) = struct.unpack(">I", hdr)
+                reply = bridge.stdout.read(plen)
+                opcode, req_id = struct.unpack(">HQ", reply[:10])
+                assert req_id == 1 and opcode == 1, (req_id, opcode)  # Welcome = opcode 1
+            finally:
+                bridge.stdin.close()
+                bridge.wait(timeout=5)
+
+            # 5. SIGKILL daemon and restart: Spaces + Agent tab must survive!
+            proc.send_signal(signal.SIGKILL)
+            proc.wait(timeout=5)
+            proc = subprocess.Popen([str(daemon), "--socket", str(sock), "--state-dir", str(state)], cwd=tmp)
+            wait_sock(sock)
+            ls_after = run_ctl(ctl, sock, "space", "ls")
+            tabs_after = run_ctl(ctl, sock, "tab", "ls", "--space", sp1)
+            assert "alpha" in ls_after and "beta" not in ls_after, ls_after
+            assert "Agent" in tabs_after, tabs_after
+            status_out = run_ctl(ctl, sock, "status")
+            assert "spaces 1" in status_out and "tabs 1" in status_out, status_out
+            print("cli_and_resume: side2ctl parity, connect bridge, and SIGKILL recovery verified")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

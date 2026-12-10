@@ -120,6 +120,18 @@ local function register_shell_commands(s)
             end
         end,
     })
+    C.register("hosts.add", {
+        title = "Add Remote SSH Host…",
+        category = "Hosts",
+        run = function()
+            s.sidebar_open = true
+            local sb = ui.state("sidebar")
+            if sb then
+                local mod = ui.load("panes/sidebar.lua")
+                mod.open_add_host(sb)
+            end
+        end,
+    })
     for i = 1, 9 do
         C.register("space.switch_" .. i, {
             title = "Switch to Space " .. i,
@@ -338,6 +350,25 @@ return {
         if layout == "" then persist_windows(s) end
         ensure_default_space(s)
         register_shell_commands(s)
+        if side2.hosts and not os.getenv("SIDE2_NO_USER_CONFIG") then
+            local home = os.getenv("HOME")
+            if home and home ~= "" then
+                local hp = home .. "/.config/side2/hosts.lua"
+                local f = io.open(hp, "r")
+                if f then
+                    f:close()
+                    local chunk = loadfile(hp)
+                    if chunk then
+                        local ok, list = pcall(chunk)
+                        if ok and type(list) == "table" then
+                            for _, h in ipairs(list) do
+                                if type(h) == "table" and h.id then side2.hosts.add(h) end
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end,
 
     on_new_window = function(s)

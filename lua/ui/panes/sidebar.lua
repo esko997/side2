@@ -45,18 +45,32 @@ return {
         }
     end,
 
+    open_add_host = function(s)
+        s.modal = {
+            mode = "add_host",
+            name_in = T.input_init("chungus2"),
+            cwd_in = T.input_init("swatson@chungus2"),
+            field = 1,
+        }
+    end,
+
     on_event = function(s, ev)
         if s.modal then
             local m = s.modal
             if ev.kind == "key" and ev.key == "Tab" then
-                if m.mode == "new" then m.field = (m.field == 1) and 2 or 1 end
+                if m.mode == "new" or m.mode == "add_host" then m.field = (m.field == 1) and 2 or 1 end
                 return true
             end
             local active = (m.field == 1) and m.name_in or m.cwd_in
             local submit = function()
                 local name = (m.name_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
-                if name == "" then name = "Space" end
-                if m.mode == "new" then
+                if name == "" then name = m.mode == "add_host" and "remote" or "Space" end
+                if m.mode == "add_host" then
+                    local ssh = (m.cwd_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if side2.hosts and ssh ~= "" then
+                        side2.hosts.add({id = name, label = name, ssh = ssh, auto_connect = true})
+                    end
+                elseif m.mode == "new" then
                     local cwd = (m.cwd_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
                     local sid = spaces.create(name, cwd, {}, "")
                     spaces.select(sid)
@@ -158,6 +172,14 @@ return {
                         side2.hosts.reconnect(host.id)
                     end
                     if side2.hosts.select then side2.hosts.select(host.id) end
+                end
+                if hhit.right_clicked and side2.hosts and host.id ~= "local" then
+                    local mx, my = ui.mouse()
+                    T.open_menu(mx, my, {
+                        {label = "Reconnect " .. (host.label or host.id), action = function() side2.hosts.reconnect(host.id) end},
+                        {sep = true},
+                        {label = "Remove Host", danger = true, action = function() side2.hosts.remove(host.id) end},
+                    })
                 end
                 y = y + host_h + 2
 
@@ -262,29 +284,33 @@ return {
         local _, lh = d.measure_text("M")
         d.rect(0, 0, w, h, 0x060a0ecc)
         local mw = math.min(440, w - 40)
-        local mh = s.modal.mode == "new" and (lh * 6 + 76) or (lh * 4 + 54)
+        local two_fields = s.modal.mode == "new" or s.modal.mode == "add_host"
+        local mh = two_fields and (lh * 6 + 76) or (lh * 4 + 54)
         local mx = math.floor((w - mw) / 2)
         local my = math.floor((h - mh) / 3)
         d.shadow(mx, my, mw, mh, 10, 12, th.shadow)
         d.rect(mx, my, mw, mh, th.panel_bg, 10)
         d.border(mx, my, mw, mh, th.panel_border, 10, 1, 0)
-        local title = s.modal.mode == "new" and "New Space" or "Rename Space"
+        local title = s.modal.mode == "add_host" and "Add Remote SSH Host"
+            or (s.modal.mode == "new" and "New Space" or "Rename Space")
         d.text(mx + 16, my + 14, title, th.ink)
         local y = my + lh + 26
-        d.text(mx + 16, y, "Name", th.muted)
+        d.text(mx + 16, y, s.modal.mode == "add_host" and "Host ID / Label" or "Name", th.muted)
         y = y + lh + 4
         local h1 = T.input_draw("modal_name", s.modal.name_in, {x = mx + 16, y = y, w = mw - 32, h = lh + 12}, {
             focused = s.modal.field == 1,
-            placeholder = "Space name",
+            placeholder = s.modal.mode == "add_host" and "chungus2" or "Space name",
         })
         if h1.clicked then s.modal.field = 1 end
         y = y + lh + 20
-        if s.modal.mode == "new" then
-            d.text(mx + 16, y, "Working Directory (Tab to switch field)", th.muted)
+        if two_fields then
+            d.text(mx + 16, y, s.modal.mode == "add_host"
+                and "SSH Target (Tab to switch field)"
+                or "Working Directory (Tab to switch field)", th.muted)
             y = y + lh + 4
             local h2 = T.input_draw("modal_cwd", s.modal.cwd_in, {x = mx + 16, y = y, w = mw - 32, h = lh + 12}, {
                 focused = s.modal.field == 2,
-                placeholder = "/path/to/project",
+                placeholder = s.modal.mode == "add_host" and "user@host" or "/path/to/project",
             })
             if h2.clicked then s.modal.field = 2 end
             y = y + lh + 22
@@ -292,16 +318,23 @@ return {
         local cancel_b = T.button("modal_cancel", {x = mx + mw - 176, y = my + mh - lh - 22, w = 74, h = lh + 10}, "Cancel", {
             bg = th.hover_bg,
         })
+        local ok_lbl = s.modal.mode == "add_host" and "Connect"
+            or (s.modal.mode == "new" and "Create" or "Save")
         local ok_b = T.button("modal_ok", {x = mx + mw - 94, y = my + mh - lh - 22, w = 78, h = lh + 10},
-            s.modal.mode == "new" and "Create" or "Save", {
+            ok_lbl, {
                 bg = th.accent_dim, fg = th.accent,
             })
         if cancel_b.clicked then s.modal = nil end
         if ok_b.clicked then
             local m = s.modal
             local name = (m.name_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
-            if name == "" then name = "Space" end
-            if m.mode == "new" then
+            if name == "" then name = m.mode == "add_host" and "remote" or "Space" end
+            if m.mode == "add_host" then
+                local ssh = (m.cwd_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                if side2.hosts and ssh ~= "" then
+                    side2.hosts.add({id = name, label = name, ssh = ssh, auto_connect = true})
+                end
+            elseif m.mode == "new" then
                 local cwd = (m.cwd_in.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
                 local sid = spaces.create(name, cwd, {}, "")
                 spaces.select(sid)
