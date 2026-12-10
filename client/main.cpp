@@ -212,7 +212,10 @@ struct AutoReloader {
               auto *ev = reinterpret_cast<const inotify_event *>(buf.data() + off);
               if (ev->len > 0) {
                 std::string_view name(ev->name);
-                if (name.ends_with(".lua") || name.ends_with(".frag"))
+                // Do not reload the entire Lua VM when Settings auto-saves settings.lua / keybinds.lua
+                if ((name.ends_with(".lua") || name.ends_with(".frag")) &&
+                    name != "settings.lua" && name != "keybinds.lua" &&
+                    !name.ends_with(".tmp"))
                   triggered = true;
               }
               off += sizeof(inotify_event) + ev->len;
@@ -546,9 +549,14 @@ int run(const Options &o) {
       max_dpr = std::max(max_dpr, win_dpr(win.handle.get()));
     FontKey want_font{ui.code_font_family, ui.ui_font_family, ui.base_font_px,
                       ui.ui_font_px, int(std::lround(max_dpr * 1000.f))};
-    if (!font || want_font != cur_font_key) {
+    if (!font) {
       font = std::make_unique<Font>(ui.code_font_family, ui.base_font_px,
                                     ui.ui_font_family, ui.ui_font_px, max_dpr);
+      cur_font_key = want_font;
+      windows.invalidate();
+    } else if (want_font != cur_font_key) {
+      font->reconfigure(ui.code_font_family, ui.base_font_px, ui.ui_font_family,
+                        ui.ui_font_px, max_dpr);
       cur_font_key = want_font;
       windows.invalidate();
     }

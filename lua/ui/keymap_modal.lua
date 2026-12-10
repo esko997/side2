@@ -694,6 +694,7 @@ return {
     end,
     draw = function(s, d, r)
         if s.buffer ~= api.info().buffer then normal(s, true); s.buffer = api.info().buffer end
+        side2._editor_mode = s.mode
         local pending = ""
         if s.mode ~= "COMMAND" and s.mode ~= "INSERT" then
             if s.op_count and s.op_count > 1 then pending = pending .. tostring(s.op_count) end

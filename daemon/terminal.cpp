@@ -490,7 +490,30 @@ void Terminal::key(const TerminalKeyEvent &k) {
   ghostty_key_event_set_key(event, static_cast<GhosttyKey>(k.key));
   ghostty_key_event_set_action(event, static_cast<GhosttyKeyAction>(k.action));
   ghostty_key_event_set_mods(event, k.mods);
-  ghostty_key_event_set_utf8(event, k.utf8.data(), k.utf8.size());
+  ghostty_key_event_set_consumed_mods(event, 0);
+  uint32_t unshifted = 0;
+  if (!k.utf8.empty()) {
+    unsigned char c0 = static_cast<unsigned char>(k.utf8[0]);
+    if (c0 < 0x80) {
+      unshifted = (c0 >= 'A' && c0 <= 'Z') ? uint32_t(c0 - 'A' + 'a') : c0;
+    } else if ((c0 & 0xE0) == 0xC0 && k.utf8.size() >= 2) {
+      unshifted = ((c0 & 0x1F) << 6) | (static_cast<unsigned char>(k.utf8[1]) & 0x3F);
+    } else if ((c0 & 0xF0) == 0xE0 && k.utf8.size() >= 3) {
+      unshifted = ((c0 & 0x0F) << 12) |
+                  ((static_cast<unsigned char>(k.utf8[1]) & 0x3F) << 6) |
+                  (static_cast<unsigned char>(k.utf8[2]) & 0x3F);
+    } else if ((c0 & 0xF8) == 0xF0 && k.utf8.size() >= 4) {
+      unshifted = ((c0 & 0x07) << 18) |
+                  ((static_cast<unsigned char>(k.utf8[1]) & 0x3F) << 12) |
+                  ((static_cast<unsigned char>(k.utf8[2]) & 0x3F) << 6) |
+                  (static_cast<unsigned char>(k.utf8[3]) & 0x3F);
+    }
+  } else if (k.key >= GHOSTTY_KEY_A && k.key <= GHOSTTY_KEY_Z) {
+    unshifted = uint32_t('a' + (k.key - GHOSTTY_KEY_A));
+  }
+  ghostty_key_event_set_unshifted_codepoint(event, unshifted);
+  ghostty_key_event_set_utf8(event, k.utf8.empty() ? nullptr : k.utf8.data(),
+                             k.utf8.size());
   size_t count{};
   char small[128];
   auto result =

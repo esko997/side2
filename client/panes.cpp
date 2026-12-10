@@ -250,19 +250,21 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
     for (int i = 0; i < top && offset < s.size(); ++i)
       offset = std::min(s.size(), line_end(s, offset) + 1);
   }
-  if (active && (highlights.buffer_id != b.buffer_id ||
-                 highlights.buffer_rev != b.buffer_rev ||
-                 highlight_top != top || highlight_count != visible + 1)) {
+  auto &hc = highlight_cache[b.buffer_id];
+  if (hc.data.buffer_id != b.buffer_id || hc.data.buffer_rev != b.buffer_rev ||
+      hc.top != top || hc.count != visible + 1) {
     auto requested = b.buffer_rev;
     auto result = std::get<BufferHighlights>(ws.request(BufferHighlightsRead{
         b.buffer_id, uint32_t(top), uint32_t(visible + 1)}));
-    if (result.buffer_rev != requested || requested != b.buffer_rev)
+    if (result.buffer_rev != requested ||
+        (active && requested != b.buffer_rev))
       return scene.pop();
-    highlights = std::move(result);
-    highlight_top = top;
-    highlight_count = visible + 1;
+    hc.data = std::move(result);
+    hc.top = top;
+    hc.count = visible + 1;
   }
-  auto span = active ? highlights.spans.begin() : highlights.spans.end();
+  const auto &highlights = hc.data;
+  auto span = highlights.spans.begin();
   int extra_rows = 0;
   for (int row = 0; row + extra_rows <= visible; ++row) {
     auto end = line_end(s, offset);
@@ -316,9 +318,17 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
     while (span != highlights.spans.end() && span->end_byte <= offset)
       ++span;
     if (span != highlights.spans.end() && span->start_byte < end) {
-      constexpr Tint palette[] = {0xc3a6dfff, 0x94dec3ff, 0x9bc4f0ff,
-                                  0xddc384ff, 0x84948fff, 0xe0a587ff,
-                                  0xa6bcd0ff, 0x9acfd1ff, 0xe4aed0ff};
+      constexpr Tint palette[] = {
+          0xc792eaff, // Keyword  (vivid violet)
+          0x4fd6beff, // Type     (crisp teal)
+          0x82aaffff, // Function (sky blue)
+          0xc3e88dff, // String   (fresh green)
+          0x697b8cff, // Comment  (slate)
+          0xff9e64ff, // Number   (warm orange)
+          0x89ddffff, // Operator (ice cyan)
+          0x7dcfffff, // Property (azure)
+          0xf7768eff  // Constant (coral)
+      };
       int col = 0;
       for (size_t i = offset; i < end;) {
         while (span != highlights.spans.end() && span->end_byte <= i)

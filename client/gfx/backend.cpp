@@ -852,8 +852,14 @@ struct GfxBackend::Impl {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VK_TRY(vkBeginCommandBuffer(cmd, &bi));
     if (font.dirty) {
-      std::memcpy(staging.mapped, font.pixels.data(), staging.size);
-      VK_TRY(vmaFlushAllocation(allocator, staging.memory, 0, staging.size));
+      int y0 = uploaded ? std::clamp(font.dirty_y_min, 0, Font::atlas_size - 1) : 0;
+      int y1 = uploaded ? std::clamp(font.dirty_y_max, y0 + 1, Font::atlas_size)
+                        : Font::atlas_size;
+      size_t row_off = size_t(y0) * Font::atlas_size;
+      size_t copy_bytes = size_t(y1 - y0) * Font::atlas_size;
+      std::memcpy(static_cast<uint8_t *>(staging.mapped) + row_off,
+                  font.pixels.data() + row_off, copy_bytes);
+      VK_TRY(vmaFlushAllocation(allocator, staging.memory, row_off, copy_bytes));
       transition(cmd, atlas,
                  uploaded ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                           : VK_IMAGE_LAYOUT_UNDEFINED,
@@ -863,8 +869,10 @@ struct GfxBackend::Impl {
                  uploaded ? VK_ACCESS_SHADER_READ_BIT : 0,
                  VK_ACCESS_TRANSFER_WRITE_BIT);
       VkBufferImageCopy copy{};
+      copy.bufferOffset = row_off;
       copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      copy.imageExtent = {Font::atlas_size, Font::atlas_size, 1};
+      copy.imageOffset = {0, y0, 0};
+      copy.imageExtent = {Font::atlas_size, uint32_t(y1 - y0), 1};
       vkCmdCopyBufferToImage(cmd, staging.handle, atlas,
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
       transition(cmd, atlas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -874,6 +882,8 @@ struct GfxBackend::Impl {
                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
       uploaded = true;
       font.dirty = false;
+      font.dirty_y_min = Font::atlas_size;
+      font.dirty_y_max = 0;
     }
     transition(cmd, swap.images[index], VK_IMAGE_LAYOUT_UNDEFINED,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,

@@ -82,6 +82,9 @@ struct Glyph {
 } // namespace
 
 std::vector<FontFamily> list_font_families() {
+  static std::vector<FontFamily> cached;
+  if (!cached.empty())
+    return cached;
   std::map<std::string, bool> by_name;
   FcPattern *pat = FcPatternCreate();
   FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_SPACING, nullptr);
@@ -112,15 +115,18 @@ std::vector<FontFamily> list_font_families() {
   out.reserve(by_name.size());
   for (auto &[name, mono] : by_name)
     out.push_back({name, mono});
-  return out;
+  cached = out;
+  return cached;
 }
 
 struct Font::Impl {
   FT_Library ft{};
-  int x = 1, y = 1, shelf{};
+  int x = 1, y = 1, shelf{}, high_water_y{0};
   bool full{};
   float dpr{1.0f};
   std::string code_family{"monospace"}, ui_family{"sans-serif"};
+  std::map<std::pair<std::string, std::string>, std::string> resolved_paths;
+  std::map<std::pair<std::string, uint32_t>, std::string> fallback_paths;
   std::map<std::pair<std::string, int>, Face> faces;
   std::map<std::pair<Face *, uint32_t>, Face *> fallbacks;
   std::map<std::pair<Face *, unsigned>, Glyph> glyphs;
@@ -137,7 +143,27 @@ struct Font::Impl {
     faces.clear();
     FT_Done_FreeType(ft);
   }
+  const std::string &resolve_cached(const std::string &spec,
+                                    const std::string &fallback) {
+    auto key = std::make_pair(spec, fallback);
+    auto [it, fresh] = resolved_paths.try_emplace(key);
+    if (fresh)
+      it->second = resolve_spec(spec, fallback);
+    return it->second;
+  }
   Face &load(const std::string &path, int px_size) {
+    if (faces.size() > 48) {
+      // Prune stale sizes not currently active
+      for (auto it = faces.begin(); it != faces.end();) {
+        if (&it->second != code_base && &it->second != ui_base)
+          it = faces.erase(it);
+        else
+          ++it;
+      }
+      fallbacks.clear();
+      glyphs.clear();
+      runs.clear();
+    }
     auto key = std::make_pair(path, px_size);
     auto [it, fresh] = faces.try_emplace(key);
     auto &f = it->second;
@@ -161,9 +187,12 @@ struct Font::Impl {
     auto key = std::make_pair(base_face, cp);
     auto [it, fresh] = fallbacks.try_emplace(key, base_face);
     if (fresh) {
-      auto path = match_font(fam, cp);
-      if (!path.empty())
-        it->second = &load(path, px_size);
+      auto fp_key = std::make_pair(fam, cp);
+      auto [fit, fp_fresh] = fallback_paths.try_emplace(fp_key);
+      if (fp_fresh)
+        fit->second = match_font(fam, cp);
+      if (!fit->second.empty())
+        it->second = &load(fit->second, px_size);
     }
     return it->second;
   }
@@ -203,9 +232,13 @@ struct Font::Impl {
       }
     x += w + 1;
     shelf = std::max(shelf, h);
+    high_water_y = std::max(high_water_y, y + h + 1);
     glyphs[key] = g;
-    if (w && h)
+    if (w && h) {
       font.dirty = true;
+      font.dirty_y_min = std::min(font.dirty_y_min, y);
+      font.dirty_y_max = std::max(font.dirty_y_max, y + h);
+    }
     return g;
   }
   float draw_run(Font &font, Face *base_face, const std::string &fam,
@@ -265,11 +298,22 @@ Font::Font(std::string code_spec, int code_px, std::string ui_spec, int ui_px,
            float scale_dpr)
     : dpr(std::max(0.5f, scale_dpr)), pixels(atlas_size * atlas_size),
       impl(std::make_unique<Impl>()) {
+  reconfigure(std::move(code_spec), code_px, std::move(ui_spec), ui_px,
+              scale_dpr);
+  dirty = true;
+  dirty_y_min = 0;
+  dirty_y_max = atlas_size;
+}
+
+void Font::reconfigure(std::string code_spec, int code_px, std::string ui_spec,
+                       int ui_px, float scale_dpr) {
+  dpr = std::max(0.5f, scale_dpr);
   impl->dpr = dpr;
   impl->code_family = code_spec.empty() ? "monospace" : code_spec;
   impl->ui_family = ui_spec.empty() ? "sans-serif" : ui_spec;
   int phys_code = std::max(8, int(std::lround(code_px * dpr)));
-  auto &cf = impl->load(resolve_spec(code_spec, "monospace"), phys_code);
+  const auto &cpath = impl->resolve_cached(code_spec, "monospace");
+  auto &cf = impl->load(cpath, phys_code);
   impl->code_base = &cf;
   FT_Load_Char(cf.ft, 'M', FT_LOAD_DEFAULT);
   float phys_cell = std::max(1.f, float(cf.ft->glyph->advance.x + 32) / 64.f);
@@ -283,7 +327,8 @@ Font::Font(std::string code_spec, int code_px, std::string ui_spec, int ui_px,
 
   if (ui_px > 0) {
     int phys_ui = std::max(8, int(std::lround(ui_px * dpr)));
-    auto &uf = impl->load(resolve_spec(ui_spec, "sans-serif"), phys_ui);
+    const auto &upath = impl->resolve_cached(ui_spec, "sans-serif");
+    auto &uf = impl->load(upath, phys_ui);
     impl->ui_base = &uf;
     float phys_u_asc = float(uf.ft->size->metrics.ascender + 63) / 64.f;
     float phys_u_line =
@@ -297,6 +342,22 @@ Font::Font(std::string code_spec, int code_px, std::string ui_spec, int ui_px,
     ui_ascent = ascent;
     ui_line = line;
   }
+
+  // Fast incremental reset: clear only the previously occupied top rows!
+  int clear_rows = std::min(atlas_size, std::max(impl->high_water_y, 1));
+  if (clear_rows > 0) {
+    std::fill_n(pixels.begin(), size_t(clear_rows) * atlas_size, uint8_t(0));
+    dirty_y_min = 0;
+    dirty_y_max = std::max(dirty_y_max, clear_rows);
+    dirty = true;
+  }
+  impl->glyphs.clear();
+  impl->runs.clear();
+  impl->x = 1;
+  impl->y = 1;
+  impl->shelf = 0;
+  impl->high_water_y = 0;
+  impl->full = false;
 }
 
 Font::~Font() = default;
@@ -306,9 +367,12 @@ void Font::begin_frame() {
     impl->glyphs.clear();
     impl->x = impl->y = 1;
     impl->shelf = 0;
+    impl->high_water_y = 0;
     impl->full = false;
     std::fill(pixels.begin(), pixels.end(), 0);
     dirty = true;
+    dirty_y_min = 0;
+    dirty_y_max = atlas_size;
   }
 }
 

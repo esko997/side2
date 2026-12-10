@@ -33,11 +33,20 @@ local function load_settings()
     end
 end
 
+local save_gen = 0
 local function apply_font(patch)
     local cur = side2.system.get_font()
     for k, v in pairs(patch) do cur[k] = v end
     side2.system.set_font(cur)
-    save_settings()
+    save_gen = save_gen + 1
+    local gen = save_gen
+    if side2.ui and side2.ui.after then
+        side2.ui.after(0.35, function()
+            if gen == save_gen then save_settings() end
+        end)
+    else
+        save_settings()
+    end
 end
 
 return {
@@ -75,13 +84,15 @@ return {
         if not s.open then return false end
         if s.capturing_cmd then
             if ev.kind == "key" then
+                s.capture_seq = s.capture_seq or {}
                 if ev.key == "Escape" then
                     s.capturing_cmd = nil
+                    s.capture_seq = nil
                     s.notice = "Rebind cancelled"
                     return true
                 end
-                local chord = side2.keys.format_event(ev)
-                if chord then
+                if (ev.key == "Return" or ev.key == "Keypad Enter") and #s.capture_seq > 0 then
+                    local chord = table.concat(s.capture_seq, " ")
                     local conflict = side2.commands.rebind(s.capturing_cmd, chord)
                     if conflict then
                         s.notice = ("Bound %s (unbound %s)"):format(chord, conflict)
@@ -89,6 +100,17 @@ return {
                         s.notice = ("Bound %s → %s"):format(chord, s.capturing_cmd)
                     end
                     s.capturing_cmd = nil
+                    s.capture_seq = nil
+                    return true
+                end
+                if ev.key == "Backspace" and #s.capture_seq > 0 and not ev.ctrl and not ev.alt then
+                    table.remove(s.capture_seq)
+                    return true
+                end
+                local step = side2.keys.format_event(ev)
+                if step and #s.capture_seq < 5 then
+                    s.capture_seq[#s.capture_seq + 1] = step
+                    s.notice = ("Recording: %s  (press more keys for Emacs chord, or Return to save)"):format(table.concat(s.capture_seq, " "))
                 end
                 return true
             end
@@ -338,15 +360,27 @@ return {
                     d.text(list_r.x + 14 + cw, ty, T.truncate(cmd.title, title_w), th.ink)
 
                     local sc_x = list_r.x + list_r.w - right_area
-                    local sc_lbl = capturing and "Press keys… (Esc)" or ((cmd.shortcut and cmd.shortcut ~= "") and cmd.shortcut or "(unbound)")
+                    local rec_str = (capturing and s.capture_seq and #s.capture_seq > 0)
+                        and (table.concat(s.capture_seq, " ") .. " [Ret]")
+                        or "Press keys… (Ret)"
+                    local sc_lbl = capturing and rec_str or ((cmd.shortcut and cmd.shortcut ~= "") and cmd.shortcut or "(unbound)")
                     local sc_w = 140
                     d.rect(sc_x, ry + 3, sc_w, row_h - 6, capturing and th.panel_bg or 0x1a222cff, 4)
                     d.text(sc_x + 8, ty, T.truncate(sc_lbl, sc_w - 12), capturing and th.attention or ((cmd.shortcut ~= "") and th.ink or th.dim))
 
                     local rb = T.button("kb_rb_" .. i, {x = sc_x + sc_w + 6, y = ry + 3, w = 60, h = row_h - 6},
-                        capturing and "Cancel" or "Rebind", {bg = th.hover_bg, fg = th.accent})
+                        capturing and "Save" or "Rebind", {bg = th.hover_bg, fg = th.accent})
                     if rb.clicked then
-                        s.capturing_cmd = capturing and nil or cmd.id
+                        if capturing and s.capture_seq and #s.capture_seq > 0 then
+                            local chord = table.concat(s.capture_seq, " ")
+                            side2.commands.rebind(cmd.id, chord)
+                            s.notice = ("Bound %s → %s"):format(chord, cmd.id)
+                            s.capturing_cmd = nil
+                            s.capture_seq = nil
+                        else
+                            s.capturing_cmd = capturing and nil or cmd.id
+                            s.capture_seq = {}
+                        end
                     end
                     local customized = (cmd.shortcut or "") ~= (cmd.default_shortcut or "")
                     local rst = T.button("kb_rst_" .. i, {x = sc_x + sc_w + 70, y = ry + 3, w = 50, h = row_h - 6},

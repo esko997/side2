@@ -19,8 +19,7 @@ struct Panes {
     ws_ptr = &w;
     mounted.clear();
     editor_box = terminal_box = {};
-    highlight_top = -1;
-    highlight_count = 0;
+    highlight_cache.clear();
     selection_buffer = {};
     selection_start = selection_end = 0;
     dragging_editor = dragging_terminal = false;
@@ -31,8 +30,11 @@ struct Panes {
   Rect editor_box, terminal_box;
   std::vector<MountedView> mounted;
   int editor_top{}, editor_left{};
-  BufferHighlights highlights;
-  int highlight_top{-1}, highlight_count{};
+  struct CachedHighlights {
+    BufferHighlights data;
+    int top{-1}, count{};
+  };
+  std::map<BufferId, CachedHighlights> highlight_cache;
   bool drives_size = true;
   bool follow = true, save_prompt{};
   std::string filename;

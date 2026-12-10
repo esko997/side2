@@ -207,6 +207,7 @@ function side2_wrap(root)
     root.draw = function(s, w, h, id)
         current = window(id)
         current.w, current.h = w, h
+        current.swallow_text = false
         current.hits = {}
         current.order = {}
         current.hovered_pane = nil
@@ -265,6 +266,31 @@ function side2_wrap(root)
                 if handled then return true end
             end
         end
+        -- Swallow companion SDL_EVENT_TEXT_INPUT for keys consumed by multi-step Emacs chords!
+        if ev.kind == "text" and (current.swallow_text or (side2.keys and side2.keys.is_pending and side2.keys.is_pending())) then
+            current.swallow_text = false
+            return true
+        end
+        if ev.kind == "key" then
+            current.swallow_text = false
+            -- When a modal overlay (settings/palette/picker/inbox/etc.) is NOT open, let active
+            -- multi-step chord prefixes (e.g. `Space f e`, `Space f Ctrl+c`, `Alt+Space ...`) fire first!
+            if side2.keys and not root.disable_key_dispatch and side2.keys.should_intercept_prefix then
+                local modal_open = false
+                for _, oname in ipairs({"settings", "palette", "picker", "inbox", "overview", "task_review"}) do
+                    local os = current.panes[oname] and current.panes[oname].state
+                    if os and (os.open or os.mode) then modal_open = true; break end
+                end
+                if not modal_open and side2.keys.should_intercept_prefix(ev) then
+                    if side2.keys.dispatch(ev, s) then
+                        if not ev.ctrl and not ev.alt and not ev.super then
+                            current.swallow_text = true
+                        end
+                        return true
+                    end
+                end
+            end
+        end
         for i = #(current.order or {}), 1, -1 do
             local p = current.order[i]
             if p.rect and (not pointer or inside(p.rect, ev.x, ev.y)) and invoke(p, "on_event", ev) then
@@ -273,7 +299,12 @@ function side2_wrap(root)
         end
         if event and event(s, ev) then return true end
         if ev.kind == "key" and side2.keys and side2.keys.dispatch and not root.disable_key_dispatch then
-            if side2.keys.dispatch(ev, s) then return true end
+            if side2.keys.dispatch(ev, s) then
+                if not ev.ctrl and not ev.alt and not ev.super then
+                    current.swallow_text = true
+                end
+                return true
+            end
         end
         return false
     end

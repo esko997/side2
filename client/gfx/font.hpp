@@ -21,6 +21,9 @@ struct Font {
   float dpr{1.0f};
   std::vector<uint8_t> pixels;
   bool dirty = true;
+  int dirty_y_min{0}, dirty_y_max{atlas_size};
+  void reconfigure(std::string code_spec, int code_px,
+                   std::string ui_spec = {}, int ui_px = 0, float dpr = 1.0f);
   void begin_frame();
   float text(Scene *, float x, float y, std::string_view, Tint,
              bool bold = false, bool italic = false, float max_width = 0,

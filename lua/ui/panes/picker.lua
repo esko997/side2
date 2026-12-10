@@ -44,7 +44,7 @@ end
 
 return {
     on_event = function(s, e)
-        if e.kind == "key" and e.ctrl and (e.key == "P" and not s.mode or e.shift and (e.key == "F" or e.key == "O")) then
+        if e.kind == "key" and e.ctrl and (e.key == "P" and not e.shift and not e.alt and not s.mode or e.shift and not e.alt and (e.key == "F" or e.key == "O")) then
             s.mode = e.key == "P" and "files" or e.key == "F" and "grep" or "context"
             s.query = ""
             refresh(s)

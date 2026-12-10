@@ -75,18 +75,59 @@ local function register_shell_commands(s)
         title = "Toggle Spaces Sidebar",
         category = "View",
         shortcut = "Ctrl+B",
+        when = "editor",
+        chords = {"Space b s", "Alt+Space b s"},
         run = function() s.sidebar_open = not s.sidebar_open end,
     })
     C.register("view.explorer_toggle", {
         title = "Toggle Space File Explorer",
         category = "View",
         shortcut = "Ctrl+E",
+        when = "editor",
+        chords = {"Space f e", "Alt+Space f e"},
         run = function() s.explorer_open = not s.explorer_open end,
+    })
+    C.register("picker.files", {
+        title = "Find Files in Space",
+        category = "Navigation",
+        chords = {"Space f f", "Alt+Space f f"},
+        run = function()
+            local pk = ui.state("picker")
+            if pk then
+                pk.mode = "files"
+                pk.query = ""
+                pk.items = api.search("files", "", ".", false)
+                pk.index = 1
+            end
+        end,
+    })
+    C.register("picker.grep", {
+        title = "Grep in Space",
+        category = "Navigation",
+        chords = {"Space f g", "Alt+Space f g"},
+        run = function()
+            local pk = ui.state("picker")
+            if pk then
+                pk.mode = "grep"
+                pk.query = ""
+                pk.items = {}
+                pk.index = 1
+            end
+        end,
+    })
+    C.register("editor.save", {
+        title = "Save Active Buffer",
+        category = "Edit",
+        chords = {"Space f s", "Alt+Space f s", "Ctrl+X Ctrl+S"},
+        run = function()
+            pcall(side2.editor.save, "")
+        end,
     })
     C.register("palette.open", {
         title = "Command Palette",
         category = "General",
         shortcut = "Ctrl+Shift+P",
+        chords = {"Space p p", "Alt+Space p p"},
         run = function()
             local pal = ui.state("palette")
             if pal then
@@ -99,6 +140,7 @@ local function register_shell_commands(s)
         title = "Open Settings (Fonts & Keybinds)",
         category = "General",
         shortcut = "Ctrl+,",
+        chords = {"Space ,", "Alt+Space ,"},
         run = function()
             local st = ui.state("settings")
             if st then
@@ -134,6 +176,7 @@ local function register_shell_commands(s)
         title = "Toggle Cross-Host Attention Inbox",
         category = "Agents",
         shortcut = "Alt+I",
+        chords = {"Space a i", "Alt+Space a i"},
         run = function()
             local ib = ui.state("inbox")
             if ib then
@@ -146,6 +189,7 @@ local function register_shell_commands(s)
         title = "Toggle Live UI Inspector",
         category = "View",
         shortcut = "Ctrl+Shift+I",
+        chords = {"Space u i", "Alt+Space u i"},
         run = function()
             local insp = ui.state("inspector")
             if insp then
@@ -158,6 +202,7 @@ local function register_shell_commands(s)
         title = "Toggle Project Results Panel",
         category = "View",
         shortcut = "Alt+R",
+        chords = {"Space r r", "Alt+Space r r"},
         run = function() s.results_open = not s.results_open end,
     })
     C.register("view.results_open", {
@@ -189,6 +234,7 @@ local function register_shell_commands(s)
         title = "Toggle Agent Task Review Workspace",
         category = "Agents",
         shortcut = "Alt+T",
+        chords = {"Space a r", "Alt+Space a r"},
         run = function()
             local tr = ui.state("task_review")
             if tr then
@@ -239,6 +285,8 @@ local function register_shell_commands(s)
             title = "New Tab: " .. tpl.title,
             category = "Tabs",
             shortcut = tpl.id == "shell" and "Ctrl+T" or nil,
+            when = tpl.id == "shell" and "editor" or nil,
+            chords = tpl.id == "shell" and {"Space t n", "Alt+Space t n"} or nil,
             run = function()
                 local _, sp = active_space_and_tab()
                 if sp then templates.spawn_tab(tpl.id, sp) end
@@ -612,6 +660,33 @@ return {
             h = math.max(1, body_h - tabbar_h - results_h),
         }
         local _, active_sp, active_tab = active_space_and_tab()
+        local cur_bid = info.buffer
+        if cur_bid and cur_bid > 0 and cur_bid ~= s.last_active_buf then
+            s.last_active_buf = cur_bid
+            s.buf = cur_bid
+            if active_tab and active_tab.nodes then
+                local target_idx = nil
+                if active_tab.active_leaf and active_tab.nodes[active_tab.active_leaf]
+                    and not active_tab.nodes[active_tab.active_leaf].is_split
+                    and active_tab.nodes[active_tab.active_leaf].kind == "editor" then
+                    target_idx = active_tab.active_leaf
+                else
+                    for i, n in ipairs(active_tab.nodes) do
+                        if not n.is_split and n.kind == "editor" then target_idx = i; break end
+                    end
+                end
+                if target_idx and active_tab.nodes[target_idx].buffer_id ~= cur_bid then
+                    local nodes = templates.copy_nodes(active_tab.nodes)
+                    nodes[target_idx].buffer_id = cur_bid
+                    spaces.tab_update(active_tab.id, {
+                        title = active_tab.title, pinned = active_tab.pinned,
+                        active_leaf = target_idx, nodes = nodes,
+                        labels = active_tab.labels, meta = active_tab.meta,
+                    })
+                    _, active_sp, active_tab = active_space_and_tab()
+                end
+            end
+        end
         local alive_set = {}
         for _, sum in ipairs(api.summaries() or {}) do
             if sum.alive then alive_set[sum.id] = true end
@@ -685,6 +760,7 @@ return {
         ui.mount("settings", {x = 0, y = 0, w = w, h = h})
         ui.mount("question", {x = 0, y = 0, w = w, h = h})
         ui.mount("inspector", {x = 0, y = 0, w = w, h = h})
+        ui.mount("whichkey", {x = 0, y = 0, w = w, h = h})
 
         local sb = ui.state("sidebar")
         if sb and sb.modal then

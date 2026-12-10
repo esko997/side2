@@ -977,6 +977,62 @@ void agent_status(Fixture &f) {
     second_content = ss.str();
   }
   check(first_content == second_content, "hook-install is strictly idempotent");
+
+  // 3. Kitty Keyboard Protocol Ctrl+O encoding test (Claude Code / Codex TUI!)
+  {
+    auto ksid = c.call<TerminalCreated>(
+                     TerminalCreate{
+                         80,
+                         10,
+                         f.root,
+                         {"/bin/sh", "-c",
+                          "stty raw -echo; printf '\\033[>1uKITTY_READY\\r\\n'; "
+                          "dd bs=1 count=8 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\r\\n'; sleep 5"}})
+                    .session_id;
+    see(c, "KITTY_READY");
+    c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_O, 1, GHOSTTY_MODS_CTRL, "o"});
+    // Kitty protocol CSI 111 ; 5 u = 1b 5b 31 31 31 3b 35 75
+    see(c, "1b5b3131313b3575");
+  }
+
+  // 4. Fallback syntax highlighting for non-Tree-sitter languages (.py)
+  {
+    std::string py_path = f.root + "/demo.py";
+    {
+      std::ofstream out(py_path);
+      out << "def greet(name):\n    # comment\n    return \"hello\"\n";
+    }
+    auto pyb = c.call<BufferSnapshot>(BufferOpen{py_path});
+    auto hl = c.call<BufferHighlights>(BufferHighlightsRead{pyb.buffer_id, 0, 10});
+    bool has_kw = false, has_fn = false, has_cm = false, has_str = false;
+    for (const auto &sp : hl.spans) {
+      if (sp.kind == HighlightKind::Keyword) has_kw = true;
+      if (sp.kind == HighlightKind::Function) has_fn = true;
+      if (sp.kind == HighlightKind::Comment) has_cm = true;
+      if (sp.kind == HighlightKind::String) has_str = true;
+    }
+    check(has_kw && has_fn && has_cm && has_str,
+          "fallback lexer highlights Python keywords/functions/comments/strings");
+  }
+
+  // 5. mcp-install idempotency for claude and codex
+  {
+    std::string m_claude = f.root + "/claude.json";
+    std::string m_codex = f.root + "/codex.toml";
+    check(run_cmd("\"" + f.daemon + "\" ctl mcp-install claude --config-path \"" +
+                  m_claude + "\" >/dev/null 2>&1") == 0,
+          "mcp-install claude");
+    check(run_cmd("\"" + f.daemon + "\" ctl mcp-install codex --config-path \"" +
+                  m_codex + "\" >/dev/null 2>&1") == 0,
+          "mcp-install codex");
+    std::ifstream in_c(m_claude), in_x(m_codex);
+    std::ostringstream sc, sx;
+    sc << in_c.rdbuf();
+    sx << in_x.rdbuf();
+    check(sc.str().find("\"side2\"") != std::string::npos &&
+              sx.str().find("[mcp_servers.side2]") != std::string::npos,
+          "mcp-install wrote valid claude & codex entries");
+  }
 }
 
 void holder_survives_restart(Fixture &f) {

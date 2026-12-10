@@ -142,7 +142,98 @@ void usage() {
       "  report-agent <session_id|env> --state <working|idle|blocked|unknown|exited> [--source S] [--detail D] [--harness H] [--seq N]\n"
       "  wait <session_id> [--timeout SEC]\n"
       "  hook-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
+      "  mcp-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
       "  register-session <session_id> --harness <name> --external-id <id> [--cwd DIR]");
+}
+
+int install_mcp_config(const std::string &harness, bool dry_run,
+                       std::string config_path) {
+  const char *home = getenv("HOME");
+  std::string h = home ? home : ".";
+  std::string bin = "side2ctl";
+  if (std::filesystem::exists(h + "/.local/bin/side2ctl"))
+    bin = h + "/.local/bin/side2ctl";
+  if (harness == "codex") {
+    if (config_path.empty())
+      config_path = h + "/.codex/config.toml";
+    std::string raw;
+    if (std::filesystem::exists(config_path)) {
+      std::ifstream in(config_path);
+      raw.assign((std::istreambuf_iterator<char>(in)), {});
+    }
+    if (raw.find("[mcp_servers.side2]") == std::string::npos) {
+      if (!raw.empty() && raw.back() != '\n')
+        raw.push_back('\n');
+      raw += "\n[mcp_servers.side2]\ncommand = \"" + bin +
+             "\"\nargs = [\"mcp\"]\n";
+    }
+    if (dry_run) {
+      std::cout << "# dry-run target: " << config_path << "\n" << raw;
+      return 0;
+    }
+    std::filesystem::path p(config_path);
+    if (p.has_parent_path())
+      std::filesystem::create_directories(p.parent_path());
+    std::string tmp = config_path + ".side2tmp";
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      out << raw;
+      if (!out)
+        throw std::runtime_error("failed writing " + tmp);
+    }
+    std::filesystem::rename(tmp, config_path);
+    std::cout << "installed SIDE2 MCP server for codex -> " << config_path
+              << "\n";
+    return 0;
+  }
+  if (config_path.empty()) {
+    if (harness == "claude")
+      config_path = h + "/.claude.json";
+    else if (harness == "agy")
+      config_path = h + "/.gemini/antigravity/mcp_config.json";
+    else
+      throw std::runtime_error("unknown harness (expected claude|codex|agy): " +
+                               harness);
+  }
+  nlohmann::json root = nlohmann::json::object();
+  if (std::filesystem::exists(config_path)) {
+    std::ifstream in(config_path);
+    std::string raw((std::istreambuf_iterator<char>(in)), {});
+    if (!raw.empty())
+      root = nlohmann::json::parse(raw);
+    if (!root.is_object())
+      throw std::runtime_error("existing config is not a JSON object: " +
+                               config_path);
+  }
+  if (!root.contains("mcpServers") || !root["mcpServers"].is_object())
+    root["mcpServers"] = nlohmann::json::object();
+  nlohmann::json entry{
+      {"command", bin},
+      {"args", nlohmann::json::array({"mcp"})},
+  };
+  if (harness == "claude")
+    entry["type"] = "stdio";
+  root["mcpServers"]["side2"] = std::move(entry);
+
+  std::string out_str = root.dump(2) + "\n";
+  if (dry_run) {
+    std::cout << "# dry-run target: " << config_path << "\n" << out_str;
+    return 0;
+  }
+  std::filesystem::path p(config_path);
+  if (p.has_parent_path())
+    std::filesystem::create_directories(p.parent_path());
+  std::string tmp = config_path + ".side2tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << out_str;
+    if (!out)
+      throw std::runtime_error("failed writing " + tmp);
+  }
+  std::filesystem::rename(tmp, config_path);
+  std::cout << "installed SIDE2 MCP server for " << harness << " -> "
+            << config_path << "\n";
+  return 0;
 }
 
 int install_harness_hooks(const std::string &harness, bool dry_run,
@@ -272,6 +363,23 @@ int main(int argc, char **argv) {
           throw std::runtime_error("unknown option: " + a);
       }
       return install_harness_hooks(harness, dry_run, std::move(cfg));
+    }
+    if (cmd == "mcp-install") {
+      if (i >= argc)
+        throw std::runtime_error("mcp-install requires <claude|codex|agy>");
+      std::string harness = argv[i++];
+      bool dry_run = false;
+      std::string cfg;
+      while (i < argc) {
+        std::string a = argv[i++];
+        if (a == "--dry-run")
+          dry_run = true;
+        else if (a == "--config-path" && i < argc)
+          cfg = argv[i++];
+        else
+          throw std::runtime_error("unknown option: " + a);
+      }
+      return install_mcp_config(harness, dry_run, std::move(cfg));
     }
     auto sock = connect_local(path);
     if (cmd == "connect")

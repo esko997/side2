@@ -1,31 +1,69 @@
 local cmds = {}
 local order = {}
-local bindings = {}
+local bindings = {}        -- flat: single-step norm -> list of {target, when, chord}
+local seq_bindings = {}    -- list of {steps = {...}, target, when, chord, id}
 local user_overrides = {}
 
 local commands = {}
 local keys = {}
 
-local function normalize_chord(chord)
-    if not chord or chord == "" then return "" end
-    local parts = {}
+local pending_steps = {}
+local pending_when = nil
+
+local function normalize_step(step)
+    if not step or step == "" then return "" end
     local ctrl, shift, alt, super = false, false, false, false
     local main = ""
-    for tok in tostring(chord):gmatch("[^+]+") do
+    -- Support both "+" and "-" inside a single chord step (e.g. "Ctrl+C", "Ctrl-c", "C-x")
+    -- while preserving bare "-" as the minus key.
+    local s = tostring(step):gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "-" then return "-" end
+    if s == "+" then return "=" end
+    -- Replace modifier-dash prefixes like "C-", "M-", "S-", "Ctrl-", "Alt-", "Shift-"
+    s = s:gsub("^[Cc]%-", "ctrl+"):gsub("^[Mm]%-", "alt+"):gsub("^[Ss]%-", "shift+")
+    s = s:gsub("[Cc][Tt][Rr][Ll]%-", "ctrl+"):gsub("[Aa][Ll][Tt]%-", "alt+")
+    s = s:gsub("[Ss][Hh][Ii][Ff][Tt]%-", "shift+"):gsub("[Ss][Uu][Pp][Ee][Rr]%-", "super+")
+    for tok in s:gmatch("[^+]+") do
         local lo = tok:lower():gsub("^%s+", ""):gsub("%s+$", "")
         if lo == "ctrl" or lo == "control" then ctrl = true
         elseif lo == "shift" then shift = true
         elseif lo == "alt" or lo == "meta" then alt = true
         elseif lo == "super" or lo == "gui" or lo == "cmd" then super = true
+        elseif lo == "spc" or lo == "space" then main = "space"
+        elseif lo == "esc" or lo == "escape" then main = "escape"
+        elseif lo == "ret" or lo == "enter" or lo == "return" then main = "return"
         else main = lo end
     end
     if main == "" then return "" end
+    local parts = {}
     if ctrl then parts[#parts + 1] = "ctrl" end
     if shift then parts[#parts + 1] = "shift" end
     if alt then parts[#parts + 1] = "alt" end
     if super then parts[#parts + 1] = "super" end
     parts[#parts + 1] = main
     return table.concat(parts, "+")
+end
+
+local function split_sequence(chord)
+    local steps = {}
+    if not chord or chord == "" then return steps end
+    for tok in tostring(chord):gmatch("%S+") do
+        -- Also allow Spacemacs-style "Space-f" when leading token is Space-X
+        local sp_rest = tok:match("^[Ss][Pp][Aa][Cc][Ee]%-(.+)$")
+        if sp_rest then
+            steps[#steps + 1] = "space"
+            local n = normalize_step(sp_rest)
+            if n ~= "" then steps[#steps + 1] = n end
+        else
+            local n = normalize_step(tok)
+            if n ~= "" then steps[#steps + 1] = n end
+        end
+    end
+    return steps
+end
+
+local function normalize_chord(chord)
+    return table.concat(split_sequence(chord), " ")
 end
 
 local function is_modifier_key(k)
@@ -49,7 +87,8 @@ function keys.format_event(ev)
     return table.concat(parts, "+")
 end
 
-local function event_chord(ev)
+local function event_step(ev)
+    if not ev or ev.kind ~= "key" or is_modifier_key(ev.key) then return nil end
     local parts = {}
     if ev.ctrl then parts[#parts + 1] = "ctrl" end
     if ev.shift then parts[#parts + 1] = "shift" end
@@ -58,6 +97,7 @@ local function event_chord(ev)
     local k = (ev.key or ""):lower()
     if k == "=" or k == "keypad +" then k = "=" end
     if k == "-" or k == "keypad -" then k = "-" end
+    if k == " " then k = "space" end
     parts[#parts + 1] = k
     return table.concat(parts, "+")
 end
@@ -65,11 +105,14 @@ end
 local function unbind_target(target_id)
     for norm, list in pairs(bindings) do
         for i = #list, 1, -1 do
-            if list[i].target == target_id then
-                table.remove(list, i)
-            end
+            if list[i].target == target_id then table.remove(list, i) end
         end
         if #list == 0 then bindings[norm] = nil end
+    end
+    for i = #seq_bindings, 1, -1 do
+        if seq_bindings[i].target == target_id then
+            table.remove(seq_bindings, i)
+        end
     end
 end
 
@@ -102,6 +145,11 @@ function commands.register(id, spec)
     if effective ~= "" then
         keys.bind(effective, id, {when = spec.when})
     end
+    if spec.chords then
+        for _, ch in ipairs(spec.chords) do
+            keys.bind(ch, id, {when = spec.when})
+        end
+    end
     return spec
 end
 
@@ -111,10 +159,22 @@ function commands.rebind(id, new_chord)
     local chord = (new_chord or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local norm = normalize_chord(chord)
     local conflict = nil
-    if norm ~= "" and bindings[norm] then
-        for _, b in ipairs(bindings[norm]) do
-            if type(b.target) == "string" and b.target ~= id and (b.when == (c.when or "global")) then
-                conflict = b.target
+    if norm ~= "" then
+        if bindings[norm] then
+            for _, b in ipairs(bindings[norm]) do
+                if type(b.target) == "string" and b.target ~= id and (b.when == (c.when or "global")) then
+                    conflict = b.target
+                    if cmds[conflict] then
+                        cmds[conflict].shortcut = ""
+                        user_overrides[conflict] = ""
+                    end
+                end
+            end
+        end
+        for _, sb in ipairs(seq_bindings) do
+            if table.concat(sb.steps, " ") == norm and type(sb.target) == "string" and sb.target ~= id
+                and (sb.when == (c.when or "global")) then
+                conflict = sb.target
                 if cmds[conflict] then
                     cmds[conflict].shortcut = ""
                     user_overrides[conflict] = ""
@@ -152,6 +212,11 @@ function commands.reset_all_bindings()
             if c.shortcut ~= "" then
                 keys.bind(c.shortcut, id, {when = c.when})
             end
+            if c.chords then
+                for _, ch in ipairs(c.chords) do
+                    keys.bind(ch, id, {when = c.when})
+                end
+            end
         end
     end
     save_user_keybinds()
@@ -170,23 +235,43 @@ function commands.load_user_keybinds()
     for id, chord in pairs(tbl) do
         if type(id) == "string" and type(chord) == "string" then
             user_overrides[id] = chord
-            if cmds[id] then
+            local c = cmds[id]
+            if c then
                 unbind_target(id)
-                cmds[id].shortcut = chord
-                if chord ~= "" then keys.bind(chord, id, {when = cmds[id].when}) end
+                c.shortcut = chord
+                if chord ~= "" then
+                    keys.bind(chord, id, {when = c.when})
+                end
             end
         end
     end
 end
 
-function commands.get(id) return cmds[id] end
-
-function commands.list()
+function commands.list(query)
+    local q = (query or ""):lower()
     local out = {}
     for _, id in ipairs(order) do
-        if cmds[id] then out[#out + 1] = cmds[id] end
+        local c = cmds[id]
+        if c then
+            if q == "" then
+                out[#out + 1] = c
+            else
+                local hay = (c.id .. " " .. c.title .. " " .. c.category .. " " .. (c.shortcut or "")):lower()
+                local pos, matched = 1, true
+                for i = 1, #q do
+                    local f = hay:find(q:sub(i, i), pos, true)
+                    if not f then matched = false; break end
+                    pos = f + 1
+                end
+                if matched then out[#out + 1] = c end
+            end
+        end
     end
     return out
+end
+
+function commands.get(id)
+    return cmds[id]
 end
 
 function commands.run(id, ctx)
@@ -199,42 +284,188 @@ end
 
 function keys.bind(chord, target, opts)
     opts = opts or {}
-    local norm = normalize_chord(chord)
-    if norm == "" then return end
-    bindings[norm] = bindings[norm] or {}
+    local steps = split_sequence(chord)
+    if #steps == 0 then return end
     local scope = opts.when or "global"
-    for i, b in ipairs(bindings[norm]) do
-        if b.when == scope then
-            bindings[norm][i] = {target = target, when = scope, chord = chord}
-            return
+    if #steps == 1 then
+        local norm = steps[1]
+        bindings[norm] = bindings[norm] or {}
+        for i, b in ipairs(bindings[norm]) do
+            if b.when == scope and b.target == target then
+                bindings[norm][i] = {target = target, when = scope, chord = chord}
+                return
+            end
         end
+        bindings[norm][#bindings[norm] + 1] = {target = target, when = scope, chord = chord}
+    else
+        local full = table.concat(steps, " ")
+        for i, sb in ipairs(seq_bindings) do
+            if table.concat(sb.steps, " ") == full and sb.when == scope then
+                seq_bindings[i] = {steps = steps, target = target, when = scope, chord = chord}
+                return
+            end
+        end
+        seq_bindings[#seq_bindings + 1] = {steps = steps, target = target, when = scope, chord = chord}
     end
-    bindings[norm][#bindings[norm] + 1] = {target = target, when = scope, chord = chord}
 end
 
 function keys.unbind(chord, scope)
-    local norm = normalize_chord(chord)
-    if not scope then bindings[norm] = nil; return end
-    local list = bindings[norm]
-    if not list then return end
-    for i = #list, 1, -1 do
-        if list[i].when == scope then table.remove(list, i) end
+    local steps = split_sequence(chord)
+    if #steps == 0 then return end
+    if #steps == 1 then
+        local norm = steps[1]
+        if not scope then bindings[norm] = nil; return end
+        local list = bindings[norm]
+        if not list then return end
+        for i = #list, 1, -1 do
+            if list[i].when == scope then table.remove(list, i) end
+        end
+    else
+        local full = table.concat(steps, " ")
+        for i = #seq_bindings, 1, -1 do
+            if table.concat(seq_bindings[i].steps, " ") == full and (not scope or seq_bindings[i].when == scope) then
+                table.remove(seq_bindings, i)
+            end
+        end
     end
 end
 
-function keys.dispatch(ev, root_state)
-    local norm = event_chord(ev)
-    local pretty = keys.format_event(ev) or norm
+local function scope_matches(when, focus)
+    if when == "global" then return true end
+    if when == focus then return true end
+    if when == "normal" then return focus == "editor" and (side2._editor_mode or "NORMAL") == "NORMAL" end
+    return false
+end
+
+local function bare_space_allowed(focus)
+    return focus == "editor" and (side2._editor_mode or "NORMAL") == "NORMAL"
+end
+
+local function query_sequences(prefix, focus)
+    local exact = nil
+    local next_map = {}
+    local has_more = false
+    for _, sb in ipairs(seq_bindings) do
+        if scope_matches(sb.when, focus) then
+            -- Bare "space" leader never hijacks terminal or INSERT/COMMAND mode
+            if sb.steps[1] == "space" and not bare_space_allowed(focus) then
+                -- skip
+            elseif #sb.steps >= #prefix then
+                local ok = true
+                for i = 1, #prefix do
+                    if sb.steps[i] ~= prefix[i] then ok = false; break end
+                end
+                if ok then
+                    if #sb.steps == #prefix then
+                        exact = sb
+                    else
+                        has_more = true
+                        local nxt = sb.steps[#prefix + 1]
+                        if not next_map[nxt] then
+                            local is_group = (#sb.steps > #prefix + 1)
+                            local title = is_group and ("+" .. nxt .. " prefix")
+                                or (type(sb.target) == "string" and cmds[sb.target] and cmds[sb.target].title or tostring(sb.target))
+                            next_map[nxt] = {key = nxt, title = title, is_group = is_group, count = 1}
+                        else
+                            next_map[nxt].is_group = true
+                            next_map[nxt].count = next_map[nxt].count + 1
+                            next_map[nxt].title = ("+%d commands"):format(next_map[nxt].count)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return exact, has_more, next_map
+end
+
+function keys.is_pending()
+    return #pending_steps > 0
+end
+
+function keys.cancel_pending()
+    pending_steps = {}
+    pending_when = nil
+end
+
+function keys.pending_info()
+    if #pending_steps == 0 then return nil end
+    local focus = pending_when or (side2.state and side2.state.focus() or "editor")
+    local _, _, next_map = query_sequences(pending_steps, focus)
+    local items = {}
+    for _, v in pairs(next_map) do items[#items + 1] = v end
+    table.sort(items, function(a, b) return a.key < b.key end)
+    return {
+        prefix = table.concat(pending_steps, " "),
+        items = items,
+    }
+end
+
+function keys.should_intercept_prefix(ev)
+    if #pending_steps > 0 then return true end
+    local step = event_step(ev)
+    if not step then return false end
     local focus = side2.state and side2.state.focus() or "editor"
-    local list = bindings[norm]
+    local _, has_more = query_sequences({step}, focus)
+    return has_more
+end
+
+function keys.dispatch(ev, root_state)
+    local step = event_step(ev)
+    if not step then return false end
+    local pretty = keys.format_event(ev) or step
+    local focus = side2.state and side2.state.focus() or "editor"
+
+    -- 1. If a multi-step Emacs chord is already pending, advance or cancel it
+    if #pending_steps > 0 then
+        if step == "escape" or step == "ctrl+g" then
+            keys.cancel_pending()
+            keys.last_dispatch = {chord = pretty, command = "(chord cancelled)", when = focus, handled = true}
+            return true
+        end
+        local trial = {}
+        for i = 1, #pending_steps do trial[i] = pending_steps[i] end
+        trial[#trial + 1] = step
+        local exact, has_more = query_sequences(trial, pending_when or focus)
+        if exact and not has_more then
+            keys.cancel_pending()
+            local seq_str = table.concat(trial, " ")
+            local ok = type(exact.target) == "function"
+                and (exact.target(root_state, ev) ~= false)
+                or (type(exact.target) == "string" and commands.run(exact.target, root_state))
+            keys.last_dispatch = {chord = seq_str, command = tostring(exact.target), when = exact.when, handled = ok}
+            return true
+        elseif has_more then
+            pending_steps = trial
+            keys.last_dispatch = {chord = table.concat(trial, " ") .. " …", command = "(prefix)", when = focus, handled = true}
+            return true
+        else
+            local bad = table.concat(trial, " ")
+            keys.cancel_pending()
+            keys.last_dispatch = {chord = bad, command = "(unbound chord)", when = focus, handled = true}
+            return true
+        end
+    end
+
+    -- 2. Check if this key starts a multi-step Emacs sequence
+    local _, has_more = query_sequences({step}, focus)
+    if has_more then
+        pending_steps = {step}
+        pending_when = focus
+        keys.last_dispatch = {chord = step .. " …", command = "(prefix)", when = focus, handled = true}
+        return true
+    end
+
+    -- 3. Single-step binding lookup
+    local list = bindings[step]
     if not list then
         keys.last_dispatch = {chord = pretty, command = "(unbound)", when = focus, handled = false}
         return false
     end
-    for _, want in ipairs({focus, "global"}) do
+    for _, want in ipairs({focus, "normal", "global"}) do
         for i = #list, 1, -1 do
             local b = list[i]
-            if b.when == want then
+            if b.when == want and scope_matches(b.when, focus) then
                 if type(b.target) == "function" then
                     if b.target(root_state, ev) ~= false then
                         keys.last_dispatch = {chord = pretty, command = "<fn>", when = want, handled = true}
