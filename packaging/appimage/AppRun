@@ -62,12 +62,18 @@ if ! "$BIN/side2ctl" --socket "$SOCK" status >/dev/null 2>&1; then
   else
     nohup "$STAGE/bin/side2d" --socket "$SOCK" </dev/null >>"$LOG" 2>&1 &
   fi
+  READY=0
   for _ in $(seq 1 50); do
     if "$BIN/side2ctl" --socket "$SOCK" status >/dev/null 2>&1; then
+      READY=1
       break
     fi
     sleep 0.05
   done
+  if [[ "$READY" != "1" ]]; then
+    echo "side2: failed to reach a compatible side2d on $SOCK (an older side2d may still be running; stop it with 'pkill side2d' and retry). Log: $LOG" >&2
+    exit 1
+  fi
 fi
 
 exec "$BIN/side2" "$@"

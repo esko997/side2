@@ -5,35 +5,32 @@
 #include <sys/wait.h>
 namespace side2::ui {
 void Workspace::init_connection() {
-  timeval hs{6, 0};
-  setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &hs, sizeof hs);
-  setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &hs, sizeof hs);
-  send_packet(socket.fd, {{++serial}, Hello{protocol_version, "side2"}});
-  auto p = receive_packet(socket.fd);
-  if (p.request_id.value != serial ||
-      !std::holds_alternative<Welcome>(p.message))
-    throw std::runtime_error("daemon rejected handshake");
-  timeval none{0, 0};
-  setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
-  setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof none);
-  welcome = std::get<Welcome>(std::move(p.message));
-  layout = welcome.layout;
-  for (const auto &t : welcome.terminals)
-    statuses[t.session_id] = {t.session_id, false, false, t.alive,
-                              t.exit_status};
-  reader = std::thread(&Workspace::read_loop, this);
-  space_state = std::get<WorkspaceState>(request(WorkspaceGet{}));
-}
-Workspace::Workspace(const std::string &path, std::function<void()> wake)
-    : socket(connect_local(path)), wake_ui(std::move(wake)) {
-  init_connection();
-}
-Workspace::Workspace(Fd connected_fd, std::function<void()> wake,
-                     pid_t child_pid)
-    : socket(std::move(connected_fd)), bridge_pid(child_pid),
-      wake_ui(std::move(wake)) {
   try {
-    init_connection();
+    timeval hs{6, 0};
+    setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &hs, sizeof hs);
+    setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &hs, sizeof hs);
+    send_packet(socket.fd, {{++serial}, Hello{protocol_version, "side2"}});
+    auto p = receive_packet(socket.fd);
+    if (p.request_id.value != serial ||
+        !std::holds_alternative<Welcome>(p.message))
+      throw std::runtime_error("daemon rejected handshake");
+    timeval none{0, 0};
+    setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+    setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof none);
+    welcome = std::get<Welcome>(std::move(p.message));
+    layout = welcome.layout;
+    for (const auto &t : welcome.terminals)
+      statuses[t.session_id] = {t.session_id, false, false, t.alive,
+                                t.exit_status};
+    reader = std::thread(&Workspace::read_loop, this);
+    try {
+      space_state = std::get<WorkspaceState>(request(WorkspaceGet{}));
+    } catch (const std::exception &e) {
+      throw std::runtime_error(
+          std::string("daemon does not support Spaces/Tabs (older side2d still "
+                      "running? restart side2d): ") +
+          e.what());
+    }
   } catch (...) {
     if (reader.joinable()) {
       shutdown(socket.fd, SHUT_RDWR);
@@ -53,6 +50,16 @@ Workspace::Workspace(Fd connected_fd, std::function<void()> wake,
     }
     throw;
   }
+}
+Workspace::Workspace(const std::string &path, std::function<void()> wake)
+    : socket(connect_local(path)), wake_ui(std::move(wake)) {
+  init_connection();
+}
+Workspace::Workspace(Fd connected_fd, std::function<void()> wake,
+                     pid_t child_pid)
+    : socket(std::move(connected_fd)), bridge_pid(child_pid),
+      wake_ui(std::move(wake)) {
+  init_connection();
 }
 Workspace::~Workspace() {
   shutdown(socket.fd, SHUT_RDWR);
