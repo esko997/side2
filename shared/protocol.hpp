@@ -687,6 +687,43 @@ struct TerminalClearFlags {
   SessionId session_id;
   FIELDS(session_id)
 };
+struct BufferSetCursor {
+  BufferId buffer_id;
+  uint64_t cursor_byte_offset{};
+  FIELDS(buffer_id, cursor_byte_offset)
+};
+struct TerminalPaste {
+  SessionId session_id;
+  std::string utf8;
+  FIELDS(session_id, utf8)
+};
+enum class AgentState : uint8_t {
+  Unknown = 0,
+  Idle = 1,
+  Working = 2,
+  Blocked = 3,
+  Exited = 4
+};
+struct AgentReport {
+  SessionId session_id;
+  AgentState state{AgentState::Unknown};
+  std::string source;
+  std::string detail;
+  std::string harness;
+  std::string external_session_id;
+  uint64_t seq{};
+  FIELDS(session_id, state, source, detail, harness, external_session_id, seq)
+};
+struct AgentStatusUpdate {
+  SessionId session_id;
+  AgentState state{AgentState::Unknown};
+  std::string source;
+  std::string detail;
+  std::string harness;
+  std::string external_session_id;
+  uint64_t seq{};
+  FIELDS(session_id, state, source, detail, harness, external_session_id, seq)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -709,7 +746,8 @@ using Message = std::variant<
     PromptResult, WorkspaceState, WorkspaceGet, WorkspaceStateUpdated,
     SpaceCreate, SpaceUpdate, SpaceDelete, SpaceSelect, TabCreate, TabUpdate,
     TabReorder, TabClose, TabSelect, TerminalSessionRegister,
-    TerminalStatusUpdate, TerminalClearFlags, SpaceState, TabState>;
+    TerminalStatusUpdate, TerminalClearFlags, SpaceState, TabState,
+    BufferSetCursor, TerminalPaste, AgentReport, AgentStatusUpdate>;
 struct Packet {
   RequestId request_id;
   Message message;

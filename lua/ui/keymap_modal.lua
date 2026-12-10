@@ -65,7 +65,10 @@ local function motion(t,p,k)
     end
 end
 local function move(old,new)
-    if old~=new then editor.replace(old,old,"",new) end
+    if old~=new then
+        if editor.set_cursor then editor.set_cursor(new)
+        else editor.replace(old,old,"",new) end
+    end
 end
 local function normal(s,buffer_changed)
     s.mode="NORMAL";s.pending=nil;s.anchor=nil;s.command=""

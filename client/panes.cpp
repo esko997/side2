@@ -183,6 +183,19 @@ bool word_char(unsigned char c) {
   return std::isalnum(c) || c == '_' || c >= 128;
 }
 } // namespace
+void Panes::ensure_line_index(const BufferSnapshot &b) {
+  if (line_idx_buffer == b.buffer_id && line_idx_rev == b.buffer_rev &&
+      !line_starts.empty())
+    return;
+  line_starts.clear();
+  line_starts.push_back(0);
+  const auto &t = b.text;
+  for (size_t i = 0; i < t.size(); ++i)
+    if (t[i] == '\n')
+      line_starts.push_back(i + 1);
+  line_idx_buffer = b.buffer_id;
+  line_idx_rev = b.buffer_rev;
+}
 void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   auto &ws = *ws_ptr;
   bool active = !id.value || id == ws.buffer.buffer_id;
@@ -202,11 +215,21 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   }
   auto s = std::string_view(b.text);
   size_t cursor = std::min<size_t>(b.cursor_byte_offset, s.size());
-  int caret_line = std::count(s.begin(), s.begin() + cursor, '\n');
-  int total_lines = 1 + int(std::count(s.begin(), s.end(), '\n'));
+  int caret_line = 0, total_lines = 1;
+  size_t offset = 0;
   int visible = std::max(1, int(box.h / std::max(1.f, f.line)));
-  int top = active ? editor_top : std::max(0, caret_line - visible / 2);
-  int left_px = active ? editor_left : 0;
+  int top = 0, left_px = active ? editor_left : 0;
+  if (active) {
+    ensure_line_index(b);
+    total_lines = int(line_starts.size());
+    auto it = std::upper_bound(line_starts.begin(), line_starts.end(), cursor);
+    caret_line = std::max(0, int(it - line_starts.begin()) - 1);
+    top = editor_top;
+  } else {
+    caret_line = int(std::count(s.begin(), s.begin() + cursor, '\n'));
+    total_lines = 1 + int(std::count(s.begin(), s.end(), '\n'));
+    top = std::max(0, caret_line - visible / 2);
+  }
   float cx = f.text(
       nullptr, 0, 0,
       expand(s.substr(line_start(s, cursor), cursor - line_start(s, cursor))),
@@ -220,9 +243,13 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
     top = editor_top;
     left_px = editor_left;
   }
-  size_t offset = 0;
-  for (int i = 0; i < top && offset < s.size(); ++i)
-    offset = std::min(s.size(), line_end(s, offset) + 1);
+  if (active) {
+    int idx = std::clamp(top, 0, std::max(0, int(line_starts.size()) - 1));
+    offset = line_starts[idx];
+  } else {
+    for (int i = 0; i < top && offset < s.size(); ++i)
+      offset = std::min(s.size(), line_end(s, offset) + 1);
+  }
   if (active && (highlights.buffer_id != b.buffer_id ||
                  highlights.buffer_rev != b.buffer_rev ||
                  highlight_top != top || highlight_count != visible + 1)) {
@@ -481,13 +508,13 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
         selection_start = a;
         selection_end = b;
         if (b != ws.buffer.cursor_byte_offset)
-          ws.edit(b, b, {}, b);
+          ws.set_cursor(b);
       } else {
         selection_buffer = ws.buffer.buffer_id;
         selection_start = selection_end = drag_anchor = pos;
         dragging_editor = true;
         if (pos != ws.buffer.cursor_byte_offset)
-          ws.edit(pos, pos, {}, pos);
+          ws.set_cursor(pos);
       }
       term_sel_valid = false;
       follow = true;
@@ -520,7 +547,7 @@ bool Panes::pointer_move(float x, float y, Font &f) {
     selection_start = std::min(drag_anchor, pos);
     selection_end = std::max(drag_anchor, pos);
     if (pos != ws.buffer.cursor_byte_offset)
-      ws.edit(pos, pos, {}, pos);
+      ws.set_cursor(pos);
     return true;
   }
   if (dragging_terminal) {
@@ -599,7 +626,7 @@ bool Panes::paste_clipboard() {
     return false;
   if (ws.focus == "terminal") {
     if (!ws.terminal_exited && ws.screen.session_id.value)
-      ws.request(TerminalInputBytes{ws.screen.session_id, data});
+      ws.paste_terminal(ws.screen.session_id, data);
     return true;
   }
   if (save_prompt) {

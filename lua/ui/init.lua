@@ -47,7 +47,7 @@ local function ensure_default_space(s)
     if #(ws.spaces or {}) > 0 then return end
     local cwd = ui.cwd and ui.cwd() or ""
     local name = cwd:match("[^/]+$") or "Workspace"
-    local sid = spaces.create(name, cwd, {}, "")
+    local sid = spaces.create(name, "", {}, "")
     spaces.select(sid)
     local tid = spaces.tab_create(sid, {
         title = "Dev Split",
@@ -59,7 +59,7 @@ local function ensure_default_space(s)
                 is_split = false,
                 kind = "terminal",
                 session_id = s.term or 1,
-                keep = {enabled = true, template = "shell", cwd = cwd, argv = {}},
+                keep = {enabled = true, template = "shell", cwd = "", argv = {}},
             },
         },
         labels = {template = "dev-split"},

@@ -1,9 +1,11 @@
 #include "daemon/store.hpp"
 #include <algorithm>
+#include <chrono>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <sys/stat.h>
 
 namespace side2 {
@@ -315,36 +317,110 @@ BufferOffset Store::position(const BufferPosition &req) const {
 Store::Store(std::string directory) : dir(std::move(directory)) {
   private_directory(dir);
   lock = lock_file(dir + "/state.lock");
-  auto journal =
+  auto quarantine = [&](const std::string &path, const char *what,
+                        const std::string &err) {
+    auto ts = std::chrono::duration_cast<std::chrono::seconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count();
+    std::string dest = path + ".corrupt-" + std::to_string(ts);
+    std::error_code ec;
+    std::filesystem::rename(path, dest, ec);
+    std::cerr << "side2d: quarantined corrupt " << what << " (" << err
+              << ") -> " << dest << "\n";
+  };
+  open_journal_fd();
+  sync_directory(dir);
+  try {
+    recover(journal_fd.fd);
+  } catch (const std::exception &e) {
+    journal_fd = Fd{};
+    buffers.clear();
+    histories.clear();
+    trees.clear();
+    next_id = 1;
+    quarantine(dir + "/buffers.journal", "journal", e.what());
+    open_journal_fd();
+    sync_directory(dir);
+  }
+  try {
+    std::ifstream file(dir + "/layout", std::ios::binary);
+    if (file) {
+      uint8_t prefix[4];
+      if (!file.read((char *)prefix, 4))
+        throw Problem(ErrorCode::Io, "invalid stored layout");
+      Bytes data(payload_size(prefix));
+      if (!file.read((char *)data.data(), data.size()) || file.peek() != EOF)
+        throw Problem(ErrorCode::Io, "truncated stored layout");
+      layout_ = std::get<LayoutSnapshot>(decode(data).message);
+    }
+  } catch (const std::exception &e) {
+    layout_ = {};
+    quarantine(dir + "/layout", "layout", e.what());
+  }
+  try {
+    std::ifstream ws_file(dir + "/workspace", std::ios::binary);
+    if (ws_file) {
+      uint8_t prefix[4];
+      if (!ws_file.read((char *)prefix, 4))
+        throw Problem(ErrorCode::Io, "invalid stored workspace");
+      Bytes data(payload_size(prefix));
+      if (!ws_file.read((char *)data.data(), data.size()) ||
+          ws_file.peek() != EOF)
+        throw Problem(ErrorCode::Io, "truncated stored workspace");
+      workspace_ = std::get<WorkspaceState>(decode(data).message);
+      for (const auto &s : workspace_.spaces)
+        next_space = std::max(next_space, s.space_id.value + 1);
+      for (const auto &t : workspace_.tabs)
+        next_tab = std::max(next_tab, t.tab_id.value + 1);
+    }
+  } catch (const std::exception &e) {
+    workspace_ = {};
+    quarantine(dir + "/workspace", "workspace", e.what());
+  }
+  start_journal_worker();
+}
+Store::~Store() {
+  {
+    std::lock_guard g(journal_mu);
+    journal_stop = true;
+  }
+  journal_cv.notify_all();
+  if (journal_worker.joinable())
+    journal_worker.join();
+  if (journal_fd.fd >= 0)
+    (void)fdatasync(journal_fd.fd);
+}
+void Store::open_journal_fd() {
+  journal_fd =
       Fd(::open((dir + "/buffers.journal").c_str(),
                 O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600));
-  sys_check(journal.fd >= 0, "open journal");
-  sync_directory(dir);
-  recover(journal.fd);
-  std::ifstream file(dir + "/layout", std::ios::binary);
-  if (file) {
-    uint8_t prefix[4];
-    if (!file.read((char *)prefix, 4))
-      throw Problem(ErrorCode::Io, "invalid stored layout");
-    Bytes data(payload_size(prefix));
-    if (!file.read((char *)data.data(), data.size()) || file.peek() != EOF)
-      throw Problem(ErrorCode::Io, "truncated stored layout");
-    layout_ = std::get<LayoutSnapshot>(decode(data).message);
-  }
-  std::ifstream ws_file(dir + "/workspace", std::ios::binary);
-  if (ws_file) {
-    uint8_t prefix[4];
-    if (!ws_file.read((char *)prefix, 4))
-      throw Problem(ErrorCode::Io, "invalid stored workspace");
-    Bytes data(payload_size(prefix));
-    if (!ws_file.read((char *)data.data(), data.size()) ||
-        ws_file.peek() != EOF)
-      throw Problem(ErrorCode::Io, "truncated stored workspace");
-    workspace_ = std::get<WorkspaceState>(decode(data).message);
-    for (const auto &s : workspace_.spaces)
-      next_space = std::max(next_space, s.space_id.value + 1);
-    for (const auto &t : workspace_.tabs)
-      next_tab = std::max(next_tab, t.tab_id.value + 1);
+  sys_check(journal_fd.fd >= 0, "open journal");
+}
+void Store::start_journal_worker() {
+  journal_worker = std::thread([this] {
+    std::unique_lock g(journal_mu);
+    while (!journal_stop) {
+      journal_cv.wait(g, [&] { return journal_stop || journal_dirty; });
+      if (journal_stop)
+        break;
+      g.unlock();
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      g.lock();
+      if (journal_dirty && journal_fd.fd >= 0) {
+        int fd = journal_fd.fd;
+        journal_dirty = false;
+        g.unlock();
+        (void)fdatasync(fd);
+        g.lock();
+      }
+    }
+  });
+}
+void Store::flush_journal() {
+  std::lock_guard g(journal_mu);
+  if (journal_fd.fd >= 0) {
+    (void)fdatasync(journal_fd.fd);
+    journal_dirty = false;
   }
 }
 void Store::recover(int journal_fd) {
@@ -414,21 +490,26 @@ void Store::recover(int journal_fd) {
 }
 void Store::append(const Message &msg) {
   auto bytes = encode({{}, msg});
-  Fd journal(::open((dir + "/buffers.journal").c_str(),
-                    O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW));
-  sys_check(journal.fd >= 0, "open journal for append");
-  off_t start = lseek(journal.fd, 0, SEEK_END);
-  sys_check(start >= 0, "seek journal");
-  try {
-    write_all(journal.fd, bytes);
-    sys_check(fdatasync(journal.fd) == 0, "sync journal");
-  } catch (...) {
-    if (ftruncate(journal.fd, start) || fdatasync(journal.fd))
-      std::terminate();
-    throw;
+  {
+    std::lock_guard g(journal_mu);
+    off_t start = lseek(journal_fd.fd, 0, SEEK_END);
+    sys_check(start >= 0, "seek journal");
+    try {
+      write_all(journal_fd.fd, bytes);
+    } catch (...) {
+      if (ftruncate(journal_fd.fd, start))
+        std::terminate();
+      throw;
+    }
+    journal_dirty = true;
+    journal_bytes_since_compact += bytes.size();
   }
+  journal_cv.notify_one();
+  if (journal_bytes_since_compact >= 2 * 1024 * 1024)
+    compact();
 }
 void Store::compact() {
+  std::lock_guard g(journal_mu);
   atomic_file(dir + "/buffers.journal", [&](int fd) {
     for (auto &[id, b] : buffers) {
       write_all(fd, encode({{}, b}));
@@ -439,6 +520,9 @@ void Store::compact() {
           write_all(fd, encode({{}, d}));
     }
   });
+  open_journal_fd();
+  journal_dirty = false;
+  journal_bytes_since_compact = 0;
 }
 const BufferSnapshot &Store::open_buffer(const std::string &path) {
   auto canonical = path.empty() ? std::string{} : checked_path(path);
@@ -477,6 +561,17 @@ BufferEditResult Store::edit(const BufferEdit &e) {
   auto rev = b.buffer_rev;
   apply_edit(e, std::move(b));
   return {true, rev};
+}
+BufferOffset Store::set_cursor(const BufferSetCursor &req) {
+  auto it = buffers.find(req.buffer_id);
+  if (it == buffers.end())
+    throw Problem(ErrorCode::Missing, "unknown buffer");
+  auto &b = it->second;
+  uint64_t pos = std::min<uint64_t>(req.cursor_byte_offset, b.text.size());
+  while (pos > 0 && !boundary(b.text, pos))
+    --pos;
+  b.cursor_byte_offset = pos;
+  return {b.buffer_rev, pos};
 }
 const BufferSnapshot &Store::save(const BufferSave &req) {
   auto b = get(req.buffer_id);

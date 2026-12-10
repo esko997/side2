@@ -790,6 +790,58 @@ void spaces(Fixture &f) {
   check(ws_closed.spaces.size() == 1 && ws_closed.tabs.size() == 1,
         "tab close and space delete");
 }
+void pass_a(Fixture &f) {
+  // 1. Codex's acceptance test: agent reads a buffer, user moves cursor 50 times,
+  //    buffer_rev MUST NOT change and agent's proposal against original rev succeeds!
+  {
+    Client c(f.socket);
+    std::string file_path = f.root + "/sample.txt";
+    {
+      std::ofstream out(file_path);
+      out << "int alpha() { return 1; }\nint beta() { return 2; }\n";
+    }
+    auto b = c.call<BufferSnapshot>(BufferOpen{file_path});
+    auto initial_rev = b.buffer_rev;
+    for (uint64_t pos = 0; pos < 50; ++pos) {
+      auto off = c.call<BufferOffset>(BufferSetCursor{b.buffer_id, pos % b.text.size()});
+      check(off.buffer_rev == initial_rev, "BufferSetCursor must not advance buffer_rev");
+    }
+    auto prop = c.call<ProposalCreated>(BufferProposeDiff{
+        b.buffer_id, initial_rev, "agent-edit", {{0, 3, "void"}}});
+    check(prop.hunks.size() == 1, "agent proposal survives user cursor navigation");
+
+    // 2. Bracketed paste mode test: enable mode 2004 in shell, verify \x1b[200~...\x1b[201~ framing
+    auto sid = c.call<TerminalCreated>(
+                    TerminalCreate{
+                        80,
+                        10,
+                        f.root,
+                        {"/bin/sh", "-c",
+                         "stty raw -echo; printf '\\033[?2004hREADY\\r\\n'; "
+                         "dd bs=1 count=20 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\r\\n'; sleep 5"}})
+                   .session_id;
+    see(c, "READY");
+    c.call<Ack>(TerminalPaste{sid, "hi\nthere"});
+    // Expected: \x1b[200~ (1b5b3230307e) + hi\nthere (68690a7468657265) + \x1b[201~ (1b5b3230317e)
+    see(c, "1b5b3230307e68690a74686572651b5b3230317e");
+  }
+
+  // 3. Corrupt journal quarantine on daemon restart (must NOT crash side2d!)
+  f.stop();
+  {
+    std::ofstream bad(f.root + "/state/buffers.journal", std::ios::binary | std::ios::trunc);
+    bad << "CORRUPT_GARBAGE_BYTES_NOT_A_VALID_PACKET";
+  }
+  f.start();
+  Client c2(f.socket);
+  check(c2.call<BufferListing>(BufferList{}).buffers.empty(),
+        "daemon recovered cleanly from quarantined corrupt journal");
+  bool found_quarantine = false;
+  for (auto &entry : fs::directory_iterator(f.root + "/state"))
+    if (entry.path().filename().string().starts_with("buffers.journal.corrupt-"))
+      found_quarantine = true;
+  check(found_quarantine, "corrupt journal quarantined on disk");
+}
 int pty_fixture(const char *expected_cwd) {
   if (fs::current_path() != expected_cwd || !getenv("SIDE2_SESSION_ID") ||
       !getenv("SIDE2_DAEMON_ID") || !getenv("SIDE2_SOCKET") ||
@@ -866,6 +918,8 @@ int main(int argc, char **argv) {
       lag(f);
     else if (suite == "spaces")
       spaces(f);
+    else if (suite == "pass_a")
+      pass_a(f);
     else
       throw std::runtime_error("unknown suite");
     auto pid = std::to_string(f.pid);

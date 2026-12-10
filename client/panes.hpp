@@ -47,6 +47,10 @@ struct Panes {
   // Only retain a previous buffer's selection when navigating to it explicitly.
   BufferId last_drawn_buffer{};
   bool navigated{};
+  BufferId line_idx_buffer{};
+  BufferRev line_idx_rev{};
+  std::vector<size_t> line_starts;
+  void ensure_line_index(const BufferSnapshot &);
   void editor(Scene &, Font &, Rect, BufferId id = {});
   void terminal(Scene &, Font &, Rect, SessionId id = {});
   bool pointer_down(float x, float y, int clicks, Font &);

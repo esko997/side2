@@ -195,6 +195,8 @@ void Workspace::apply(Message &m) {
       attention.insert(st->session_id);
     else if (!st->attention)
       attention.erase(st->session_id);
+  } else if (auto a = std::get_if<AgentStatusUpdate>(&m)) {
+    agent_statuses[a->session_id] = *a;
   } else if (auto p = std::get_if<PromptOpened>(&m))
     prompts.push_back(*p);
   else if (auto p = std::get_if<PromptResult>(&m))
@@ -268,22 +270,22 @@ void Workspace::refresh_workspace() {
   space_state = std::get<WorkspaceState>(request(WorkspaceGet{}));
 }
 std::vector<TerminalSummary> Workspace::sessions() {
-  auto list = std::get<TerminalListing>(request(TerminalList{})).terminals;
-  for (auto &t : list) {
-    auto &st = statuses[t.session_id];
-    st.session_id = t.session_id;
-    st.alive = t.alive;
-    st.exit_status = t.exit_status;
-    if (!subscribed.contains(t.session_id)) {
-      auto f = std::get<TerminalFrame>(request(TerminalAttach{t.session_id, {}}));
-      auto cur = screen.session_id;
-      frame(std::move(f));
-      if (cur.value && screens.contains(cur))
-        screen = screens[cur];
-      subscribed.insert(t.session_id);
+  // Zero-IPC snapshot served directly from daemon pushes & Welcome state!
+  std::vector<TerminalSummary> out;
+  out.reserve(statuses.size());
+  for (const auto &[sid, st] : statuses) {
+    TerminalSummary s{};
+    s.session_id = sid;
+    s.alive = st.alive;
+    s.exit_status = st.exit_status;
+    if (auto it = screens.find(sid); it != screens.end()) {
+      s.cols = it->second.cols;
+      s.rows = it->second.rows;
+      s.generation = it->second.generation;
     }
+    out.push_back(s);
   }
-  return list;
+  return out;
 }
 void Workspace::terminal(SessionId id) {
   TerminalFrame f;
@@ -297,6 +299,12 @@ void Workspace::terminal(SessionId id) {
   unread.erase(screen.session_id);
   attention.erase(screen.session_id);
   auto listing = std::get<TerminalListing>(request(TerminalList{}));
+  for (const auto &t : listing.terminals) {
+    auto &st = statuses[t.session_id];
+    st.session_id = t.session_id;
+    st.alive = t.alive;
+    st.exit_status = t.exit_status;
+  }
   terminal_exited = std::none_of(
       listing.terminals.begin(), listing.terminals.end(), [&](const auto &t) {
         return t.session_id == screen.session_id && t.alive;
@@ -391,6 +399,17 @@ void Workspace::edit(size_t start, size_t end, std::string text,
   if (!result.ok) {
     notice = "Buffer changed elsewhere. Edit again.";
   }
+}
+void Workspace::set_cursor(size_t cursor) {
+  auto pos = std::get<BufferOffset>(
+      request(BufferSetCursor{buffer.buffer_id, cursor}));
+  buffer.cursor_byte_offset = pos.offset;
+  buffers[buffer.buffer_id].cursor_byte_offset = pos.offset;
+}
+void Workspace::paste_terminal(SessionId sid, std::string utf8) {
+  if (!sid.value || utf8.empty())
+    return;
+  request(TerminalPaste{sid, std::move(utf8)});
 }
 void Workspace::save(std::string path) {
   buffer = std::get<BufferSnapshot>(

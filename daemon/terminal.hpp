@@ -9,6 +9,7 @@ class Terminal {
   GhosttyTerminal vt{};
   GhosttyRenderState render{};
   GhosttyRenderStateRowIterator iter{};
+  GhosttyRenderStateRowCells row_cells{};
   GhosttyKeyEncoder encoder{};
   GhosttyKeyEvent event{};
   TerminalFrame screen;
@@ -27,6 +28,7 @@ class Terminal {
   std::string input;
   std::vector<TerminalSignal> signals;
   Row read_row(uint32_t y, GhosttyPointTag tag) const;
+  Row read_render_row(uint32_t y);
   void add_signal(SignalKind kind, std::optional<int32_t> status = {},
                   std::string title = {}, std::string body = {});
 
@@ -47,7 +49,9 @@ public:
   ScrollbackRows history(const TerminalScrollbackRead &) const;
   void resize(const TerminalResize &);
   void queue(std::string_view bytes);
+  void paste(std::string text);
   void key(const TerminalKeyEvent &);
+  const TerminalFrame &current_screen() const { return screen; }
   bool wants_write() const { return !input.empty(); }
   void flush();
   void send_signal(int sig);

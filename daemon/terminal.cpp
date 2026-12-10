@@ -56,6 +56,7 @@ Terminal::Terminal(SessionId id, const TerminalCreate &args, DaemonId daemon,
     ok(ghostty_terminal_new(nullptr, &vt, args.cols, args.rows));
     ok(ghostty_render_state_new(nullptr, &render));
     ok(ghostty_render_state_row_iterator_new(nullptr, &iter));
+    ok(ghostty_render_state_row_cells_new(nullptr, &row_cells));
     ok(ghostty_key_encoder_new(nullptr, &encoder));
     ok(ghostty_key_event_new(nullptr, &event));
     ok(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_USERDATA, this));
@@ -138,6 +139,7 @@ Terminal::Terminal(SessionId id, const TerminalCreate &args, DaemonId daemon,
     }
     ghostty_key_event_free(event);
     ghostty_key_encoder_free(encoder);
+    ghostty_render_state_row_cells_free(row_cells);
     ghostty_render_state_row_iterator_free(iter);
     ghostty_render_state_free(render);
     ghostty_terminal_free(vt);
@@ -152,6 +154,7 @@ Terminal::~Terminal() {
   }
   ghostty_key_event_free(event);
   ghostty_key_encoder_free(encoder);
+  ghostty_render_state_row_cells_free(row_cells);
   ghostty_render_state_row_iterator_free(iter);
   ghostty_render_state_free(render);
   ghostty_terminal_free(vt);
@@ -280,6 +283,58 @@ Row Terminal::read_row(uint32_t y, GhosttyPointTag tag) const {
   }
   return row;
 }
+Row Terminal::read_render_row(uint32_t y) {
+  Row row{y, {}};
+  row.cells.reserve(summary.cols);
+  ok(ghostty_render_state_row_get(iter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                  &row_cells));
+  while (ghostty_render_state_row_cells_next(row_cells)) {
+    GhosttyCell raw{};
+    ok(ghostty_render_state_row_cells_get(
+        row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw));
+    GhosttyCellWide wide{};
+    ok(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide));
+    Cell c;
+    c.wide = wide;
+    bool has_styling = false;
+    ok(ghostty_render_state_row_cells_get(
+        row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
+        &has_styling));
+    if (has_styling) {
+      GhosttyStyle style = GHOSTTY_INIT_SIZED(GhosttyStyle);
+      ok(ghostty_render_state_row_cells_get(
+          row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style));
+      c.fg = color(style.fg_color);
+      c.bg = color(style.bg_color);
+      c.underline = style.underline;
+      c.attrs = (style.bold ? Bold : 0) | (style.italic ? Italic : 0) |
+                (style.inverse ? Inverse : 0) |
+                (style.strikethrough ? Strike : 0) | (style.faint ? Faint : 0);
+    }
+    GhosttyCellContentTag content{};
+    ok(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_CONTENT_TAG, &content));
+    if (content == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
+      GhosttyColorPaletteIndex idx{};
+      ok(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_PALETTE, &idx));
+      c.bg = {ColorTag::Palette, idx};
+    } else if (content == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
+      GhosttyColorRgb rgb{};
+      ok(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_RGB, &rgb));
+      c.bg = {ColorTag::RGB, 0, rgb.r, rgb.g, rgb.b};
+    }
+    uint32_t glen = 0;
+    ok(ghostty_render_state_row_cells_get(
+        row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &glen));
+    if (glen > 0) {
+      c.grapheme.resize(glen);
+      ok(ghostty_render_state_row_cells_get(
+          row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+          c.grapheme.data()));
+    }
+    row.cells.push_back(std::move(c));
+  }
+  return row;
+}
 void Terminal::feed(std::span<const uint8_t> bytes) {
   ghostty_terminal_vt_write(vt, bytes.data(), bytes.size());
 }
@@ -314,19 +369,25 @@ std::optional<TerminalFrame> Terminal::capture() {
   screen.is_full_snapshot = true;
   screen.changed = std::move(prior);
   screen.changed.resize(summary.rows);
+  ok(ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                              &iter));
   if (full) {
     delta.changed.reserve(summary.rows);
-    for (uint16_t y = 0; y < summary.rows; ++y) {
-      auto row = read_row(y, GHOSTTY_POINT_TAG_VIEWPORT);
+    uint16_t y = 0;
+    while (ghostty_render_state_row_iterator_next(iter)) {
+      if (y >= summary.rows)
+        break;
+      auto row = read_render_row(y);
       screen.changed.at(y) = row;
       delta.changed.push_back(std::move(row));
+      ++y;
     }
   } else {
-    ok(ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                                &iter));
     uint16_t y;
     while (ghostty_render_state_row_iterator_next_dirty(iter, &y)) {
-      auto row = read_row(y, GHOSTTY_POINT_TAG_VIEWPORT);
+      if (y >= summary.rows)
+        continue;
+      auto row = read_render_row(y);
       screen.changed.at(y) = row;
       delta.changed.push_back(std::move(row));
     }
@@ -426,5 +487,31 @@ void Terminal::key(const TerminalKeyEvent &k) {
     ok(result);
     queue({small, count});
   }
+}
+void Terminal::paste(std::string text) {
+  if (text.empty())
+    return;
+  if (text.size() > 1024 * 1024 || !valid_utf8(text))
+    throw Problem(ErrorCode::Invalid, "invalid paste text");
+  const GhosttyString mime{reinterpret_cast<const uint8_t *>("text/plain"), 10};
+  GhosttyPaste gp = GHOSTTY_INIT_SIZED(GhosttyPaste);
+  gp.location = GHOSTTY_CLIPBOARD_LOCATION_STANDARD;
+  gp.source = GHOSTTY_PASTE_SOURCE_TEXT;
+  gp.mimes = &mime;
+  gp.mimes_len = 1;
+  gp.reader = {
+      [](void *ud, GhosttyString, GhosttyWriter writer) -> bool {
+        auto *s = static_cast<const std::string *>(ud);
+        if (s->empty())
+          return true;
+        return writer.write(writer.userdata,
+                            reinterpret_cast<const uint8_t *>(s->data()),
+                            s->size());
+      },
+      &text,
+  };
+  gp.allow_unsafe = true;
+  bool written = false;
+  ok(ghostty_terminal_paste(vt, &gp, &written));
 }
 } // namespace side2

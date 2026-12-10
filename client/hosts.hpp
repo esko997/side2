@@ -66,6 +66,7 @@ public:
   int tick(); // drains connected remotes & manages nonblocking reconnects
 
   Workspace &active();
+  Workspace *workspace_for(const std::string &id);
   const std::string &active_id() const { return current_id; }
   std::string active_label() const;
   std::vector<HostInfo> list() const;

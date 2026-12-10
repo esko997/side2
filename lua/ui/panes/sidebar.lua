@@ -3,17 +3,17 @@ local T = ui.load("toolkit.lua")
 local templates = ui.load("templates.lua")
 local spaces = side2.spaces
 
-local function space_status(sp, tabs_by_id, alive_set)
+local function space_status_from(sp, tabs_by_id, statuses_map)
     local running, attention, unread, exited = 0, false, false, false
     for _, tid in ipairs(sp.tab_order or {}) do
         local tab = tabs_by_id[tid]
         if tab then
             for _, node in ipairs(tab.nodes or {}) do
                 if not node.is_split and node.kind == "terminal" and node.session_id and node.session_id > 0 then
-                    local st = spaces.status(node.session_id)
+                    local st = statuses_map[node.session_id] or {}
                     if st.attention then attention = true end
                     if st.unread then unread = true end
-                    if alive_set[node.session_id] then running = running + 1
+                    if st.alive then running = running + 1
                     elseif st.exit_status and st.exit_status >= 0 then exited = true end
                 end
             end
@@ -141,19 +141,25 @@ return {
         local list_r = {x = r.x, y = r.y + header_h, w = r.w - 1, h = math.max(1, r.h - header_h - footer_h)}
         s.list_rect = list_r
 
-        -- Compute hosts list (Stage 2 defaults to Local; Stage 3 populates side2.hosts.list())
-        local host_list = (side2.hosts and side2.hosts.list and side2.hosts.list()) or {
-            {id = "local", label = "Local", status = "connected", active = true},
+        -- Combined multi-host Spaces & live status across ALL connected hosts!
+        local host_list = (side2.hosts and side2.hosts.all_spaces and side2.hosts.all_spaces()) or {
+            {id = "local", label = "Local", status = "connected", active = true, workspace = ws_state, statuses = {}},
         }
+        local total_spaces = 0
+        for _, host in ipairs(host_list) do
+            if host.workspace and host.workspace.spaces then
+                total_spaces = total_spaces + #host.workspace.spaces
+            end
+        end
 
         local row_h = lh * 2 + 12
         local host_h = lh + 10
-        local total_h = 8 + #host_list * host_h + #(ws_state.spaces or {}) * (row_h + 4) + 12
+        local total_h = 8 + #host_list * (host_h + 2) + total_spaces * (row_h + 4) + 12
         s.content_h = total_h
 
         T.scroll_area("spaces_scroll", s, list_r, total_h, function(scroll)
             local y = list_r.y + 6 - scroll
-            for hi, host in ipairs(host_list) do
+            for _, host in ipairs(host_list) do
                 local hhit = ui.hit("host_" .. host.id, list_r.x + 6, y, list_r.w - 12, host_h)
                 if hhit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
                 if host.active then
@@ -183,12 +189,15 @@ return {
                 end
                 y = y + host_h + 2
 
-                -- Render spaces under active host (or all hosts if host.spaces provided)
-                if host.active then
-                    for i, sp in ipairs(ws_state.spaces or {}) do
-                        local active = sp.id == ws_state.active_space_id
+                local hws = host.workspace
+                if hws and hws.spaces then
+                    local htabs = {}
+                    for _, t in ipairs(hws.tabs or {}) do htabs[t.id] = t end
+                    local hst = host.statuses or {}
+                    for i, sp in ipairs(hws.spaces) do
+                        local active = host.active and sp.id == hws.active_space_id
                         local box = {x = list_r.x + 8, y = y, w = list_r.w - 16, h = row_h}
-                        local hit = ui.hit("space_" .. sp.id, box.x, box.y, box.w, box.h)
+                        local hit = ui.hit("space_" .. host.id .. "_" .. sp.id, box.x, box.y, box.w, box.h)
                         if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
                         if active then
                             d.rect(box.x, box.y, box.w, box.h, th.active_bg, 6)
@@ -196,9 +205,9 @@ return {
                         elseif hit.hovered then
                             d.rect(box.x, box.y, box.w, box.h, th.hover_bg, 6)
                         end
-                        local dot, running = space_status(sp, tabs_by_id, alive_set)
+                        local dot, running = space_status_from(sp, htabs, hst)
                         T.status_dot(box.x + 14, box.y + math.floor(lh / 2) + 5, 4, dot)
-                        local idx_str = i <= 9 and tostring(i) or ""
+                        local idx_str = (host.active and i <= 9) and tostring(i) or ""
                         local name_max = box.w - 50
                         d.text(box.x + 24, box.y + 5, T.truncate(sp.name, name_max), active and th.ink or 0xcbd5dcff)
                         if running > 0 then
@@ -213,9 +222,11 @@ return {
                         d.text(box.x + 24, box.y + lh + 7, T.truncate(sub, box.w - 30), th.dim)
 
                         if hit.clicked then
+                            if not host.active and side2.hosts and side2.hosts.select then
+                                side2.hosts.select(host.id)
+                            end
                             spaces.select(sp.id)
-                            -- Clear attention/unread for active tab's terminals
-                            local active_tab = tabs_by_id[sp.active_tab_id]
+                            local active_tab = htabs[sp.active_tab_id]
                             if active_tab then
                                 for _, n in ipairs(active_tab.nodes or {}) do
                                     if not n.is_split and n.kind == "terminal" and n.session_id > 0 then
@@ -227,11 +238,21 @@ return {
                         if hit.right_clicked then
                             local mx, my = ui.mouse()
                             T.open_menu(mx, my, {
-                                {label = "New Shell Tab", action = function() templates.spawn_tab("shell", sp) end},
-                                {label = "New Claude Tab", action = function() templates.spawn_tab("claude", sp) end},
-                                {label = "New Dev Split", action = function() templates.spawn_tab("dev-split", sp) end},
+                                {label = "New Shell Tab", action = function()
+                                    if not host.active and side2.hosts then side2.hosts.select(host.id) end
+                                    templates.spawn_tab("shell", sp)
+                                end},
+                                {label = "New Claude Tab", action = function()
+                                    if not host.active and side2.hosts then side2.hosts.select(host.id) end
+                                    templates.spawn_tab("claude", sp)
+                                end},
+                                {label = "New Dev Split", action = function()
+                                    if not host.active and side2.hosts then side2.hosts.select(host.id) end
+                                    templates.spawn_tab("dev-split", sp)
+                                end},
                                 {sep = true},
                                 {label = "Rename Space", action = function()
+                                    if not host.active and side2.hosts then side2.hosts.select(host.id) end
                                     s.modal = {
                                         mode = "rename",
                                         space = sp,
@@ -245,7 +266,8 @@ return {
                                 end},
                                 {sep = true},
                                 {label = "Delete Space", danger = true, action = function()
-                                    if #(ws_state.spaces or {}) > 1 then spaces.delete(sp.id) end
+                                    if not host.active and side2.hosts then side2.hosts.select(host.id) end
+                                    if #(hws.spaces or {}) > 1 then spaces.delete(sp.id) end
                                 end},
                             })
                         end

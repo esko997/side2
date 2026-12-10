@@ -1,8 +1,11 @@
 #pragma once
 #include "daemon/syntax.hpp"
 #include "shared/io.hpp"
+#include <condition_variable>
 #include <deque>
 #include <map>
+#include <mutex>
+#include <thread>
 
 namespace side2 {
 class Store {
@@ -30,11 +33,22 @@ class Store {
   void shift(const BufferEdit &);
   void save_workspace();
 
+  Fd journal_fd;
+  std::mutex journal_mu;
+  std::condition_variable journal_cv;
+  bool journal_dirty{};
+  bool journal_stop{};
+  size_t journal_bytes_since_compact{};
+  std::thread journal_worker;
+  void open_journal_fd();
+  void start_journal_worker();
+  void flush_journal();
   void append(const Message &);
   void recover(int journal_fd);
   void compact();
 
 public:
+  ~Store();
   const Syntax &syntax(BufferId id) const {
     get(id);
     return trees.at(id);
@@ -54,6 +68,7 @@ public:
   const BufferSnapshot &get(BufferId) const;
   std::vector<BufferSummary> list() const;
   BufferEditResult edit(const BufferEdit &);
+  BufferOffset set_cursor(const BufferSetCursor &);
   const BufferSnapshot &step(BufferId, BufferRev, bool redo,
                              bool persist = true);
   BufferOffset position(const BufferPosition &) const;

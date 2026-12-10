@@ -304,6 +304,14 @@ Workspace &HostManager::active() {
   return local_ws;
 }
 
+Workspace *HostManager::workspace_for(const std::string &id) {
+  if (id == "local")
+    return &local_ws;
+  if (auto *r = find(id); r && r->status == HostStatus::Connected && r->ws)
+    return r->ws.get();
+  return nullptr;
+}
+
 std::string HostManager::active_label() const {
   if (current_id == "local")
     return "Local";

@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 namespace side2::ui {
 namespace {
+void ui_budget_hook(lua_State *l, lua_Debug *) {
+  luaL_error(l, "Lua UI instruction budget exceeded");
+}
 Ui &ui(lua_State *l) {
   return *static_cast<Ui *>(lua_touserdata(l, lua_upvalueindex(1)));
 }
@@ -130,7 +133,9 @@ enum Op {
   SetFont,
   ConfigDir,
   ConfigRead,
-  ConfigWrite
+  ConfigWrite,
+  SetCursorPos,
+  HostAllSpaces
 };
 std::vector<Label> read_labels(lua_State *l, int idx) {
   std::vector<Label> out;
@@ -604,7 +609,7 @@ int binding(lua_State *l) {
       auto p = std::get<BufferOffset>(
           ws.request(BufferAstMove{b.buffer_id, b.cursor_byte_offset, op}));
       if (p.buffer_rev == b.buffer_rev && p.offset != b.cursor_byte_offset)
-        ws.edit(0, 0, {}, p.offset);
+        ws.set_cursor(p.offset);
       u.panes->follow = true;
       return 0;
     }
@@ -665,10 +670,66 @@ int binding(lua_State *l) {
       if (pos.buffer_rev != ws.buffer.buffer_rev)
         throw Problem(ErrorCode::RevisionConflict,
                       "buffer changed during jump");
-      ws.edit(pos.offset, pos.offset, {}, pos.offset);
+      ws.set_cursor(pos.offset);
       u.panes->follow = true;
       ws.focus = "editor";
       lua_pushnumber(l, ws.buffer.buffer_id.value);
+      return 1;
+    }
+    case SetCursorPos: {
+      size_t offset = size_t(std::max<lua_Integer>(0, luaL_checkinteger(l, 1)));
+      ws.set_cursor(offset);
+      u.panes->follow = true;
+      return 0;
+    }
+    case HostAllSpaces: {
+      lua_newtable(l);
+      auto push_host_entry = [&](int idx, const std::string &id,
+                                 const std::string &label,
+                                 const char *status_str, bool active,
+                                 Workspace *wptr) {
+        lua_newtable(l);
+        push(l, id);
+        lua_setfield(l, -2, "id");
+        push(l, label);
+        lua_setfield(l, -2, "label");
+        push(l, status_str);
+        lua_setfield(l, -2, "status");
+        lua_pushboolean(l, active);
+        lua_setfield(l, -2, "active");
+        if (wptr) {
+          push_workspace(l, wptr->space_state);
+          lua_setfield(l, -2, "workspace");
+          lua_newtable(l);
+          for (const auto &[sid, st] : wptr->statuses) {
+            lua_newtable(l);
+            lua_pushboolean(l, st.alive);
+            lua_setfield(l, -2, "alive");
+            lua_pushboolean(l, st.attention || wptr->attention.contains(sid));
+            lua_setfield(l, -2, "attention");
+            lua_pushboolean(l, st.unread || wptr->unread.contains(sid));
+            lua_setfield(l, -2, "unread");
+            lua_pushinteger(l, st.exit_status);
+            lua_setfield(l, -2, "exit_status");
+            lua_rawseti(l, -2, int(sid.value));
+          }
+          lua_setfield(l, -2, "statuses");
+        }
+        lua_rawseti(l, -2, idx);
+      };
+      if (!u.hosts) {
+        push_host_entry(1, "local", "Local", "connected", true, &ws);
+        return 1;
+      }
+      int idx = 0;
+      for (const auto &h : u.hosts->list()) {
+        const char *st = h.status == HostStatus::Connected      ? "connected"
+                         : h.status == HostStatus::Connecting   ? "connecting"
+                         : h.status == HostStatus::Reconnecting ? "reconnecting"
+                                                                : "disconnected";
+        push_host_entry(++idx, h.id, h.label, st, h.active,
+                        u.hosts->workspace_for(h.id));
+      }
       return 1;
     }
     case WinOpen: {
@@ -1527,7 +1588,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"remove", HostRemove},
          {"select", HostSelect},
          {"reconnect", HostReconnect},
-         {"active_label", HostActiveLabel}});
+         {"active_label", HostActiveLabel},
+         {"all_spaces", HostAllSpaces}});
   table(L, this, "editor",
         {{"jump", Jump},
          {"is_file", RegularFile},
@@ -1540,6 +1602,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"ast_move", AstMove},
          {"snapshot", BufferText},
          {"replace", Replace},
+         {"set_cursor", SetCursorPos},
          {"select", Select},
          {"undo", Undo},
          {"redo", Redo},
@@ -1669,7 +1732,10 @@ bool Ui::call(int ref, const char *name, int args, bool *handled) {
   lua_insert(L, base + 1);
   lua_rawgeti(L, LUA_REGISTRYINDEX, state);
   lua_insert(L, base + 2);
-  if (!lua_pcall(L, args + 1, handled ? 1 : 0, 0)) {
+  lua_sethook(L, ui_budget_hook, LUA_MASKCOUNT, 3000000);
+  int rc = lua_pcall(L, args + 1, handled ? 1 : 0, 0);
+  lua_sethook(L, nullptr, 0, 0);
+  if (!rc) {
     if (handled) {
       *handled = lua_toboolean(L, -1);
       lua_pop(L, 1);
@@ -1682,7 +1748,16 @@ bool Ui::call(int ref, const char *name, int args, bool *handled) {
   return false;
 }
 void Ui::reload() {
-  if (luaL_loadfile(L, path.c_str()) || lua_pcall(L, 0, 1, 0)) {
+  if (luaL_loadfile(L, path.c_str())) {
+    error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "Lua load failed";
+    lua_pop(L, 1);
+    std::fprintf(stderr, "Lua: %s\n", error.c_str());
+    return;
+  }
+  lua_sethook(L, ui_budget_hook, LUA_MASKCOUNT, 3000000);
+  int rc = lua_pcall(L, 0, 1, 0);
+  lua_sethook(L, nullptr, 0, 0);
+  if (rc) {
     error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "Lua load failed";
     lua_pop(L, 1);
     std::fprintf(stderr, "Lua: %s\n", error.c_str());

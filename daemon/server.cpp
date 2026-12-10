@@ -6,6 +6,7 @@
 #include "daemon/watcher.hpp"
 #include "shared/embedded_assets.hpp"
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -32,6 +33,9 @@ struct Client {
   std::deque<std::shared_ptr<const Bytes>> outgoing;
   size_t offset{}, queued{};
   std::set<SessionId> attached;
+  std::map<SessionId, Generation> last_sent;
+  std::set<SessionId> pending_frames;
+  uint64_t last_frame_ms{};
 };
 class Server {
   Store store;
@@ -104,10 +108,51 @@ class Server {
     if (t.master.fd >= 0)
       watch(t.master.fd, EPOLLIN | (t.wants_write() ? EPOLLOUT : 0u));
   }
+  static uint64_t now_ms() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+  }
+  void flush_client_frames(Client &c, bool force = false) {
+    if (c.pending_frames.empty() || c.drop || c.closing || !c.ready)
+      return;
+    // Never overflow a slow client with terminal frames: hold pending until
+    // its send queue drains below 1 MiB, then catch up with a coalesced diff/snapshot!
+    if (c.queued >= 1024 * 1024)
+      return;
+    uint64_t now = now_ms();
+    if (!force && c.queued > 0 && now - c.last_frame_ms < 16)
+      return;
+    auto todo = std::exchange(c.pending_frames, {});
+    for (auto it_sid = todo.begin(); it_sid != todo.end(); ++it_sid) {
+      if (c.queued >= 1024 * 1024) {
+        c.pending_frames.insert(it_sid, todo.end());
+        break;
+      }
+      auto sid = *it_sid;
+      auto it = terminals.find(sid);
+      if (it == terminals.end() || !c.attached.contains(sid))
+        continue;
+      auto seen = c.last_sent.contains(sid) ? c.last_sent[sid] : Generation{0};
+      if (seen == it->second->summary.generation)
+        continue;
+      auto frame = it->second->attach(seen);
+      c.last_sent[sid] = frame.generation;
+      enqueue(c, std::make_shared<const Bytes>(encode({{}, std::move(frame)})));
+    }
+    c.last_frame_ms = now;
+  }
   void publish(Terminal &t) {
     bool status_changed = false;
     if (auto frame = t.capture()) {
-      emit(*frame, t.summary.session_id);
+      auto sid = t.summary.session_id;
+      for (auto &[fd, c] : clients) {
+        if (c.ready && !c.drop && !c.bridge && c.attached.contains(sid)) {
+          c.pending_frames.insert(sid);
+          if (c.queued == 0)
+            flush_client_frames(c, true);
+        }
+      }
       if (!t.unread) {
         t.unread = true;
         status_changed = true;
@@ -195,8 +240,11 @@ class Server {
             watch(t.master.fd, EPOLLIN, EPOLL_CTL_ADD);
             masters.emplace(t.master.fd, sid);
             terminals.emplace(sid, std::move(obj));
+            auto initial = t.attach({});
             c.attached.insert(sid);
-            return TerminalCreated{sid, t.attach({})};
+            c.last_sent[sid] = initial.generation;
+            emit(TerminalStatusUpdate{sid, false, false, true, -1});
+            return TerminalCreated{sid, std::move(initial)};
           } else if constexpr (std::is_same_v<T, TerminalBlocksRead>)
             return term(m.session_id).blocks(m.max_blocks);
           else if constexpr (std::is_same_v<T, TerminalList>)
@@ -204,15 +252,22 @@ class Server {
           else if constexpr (std::is_same_v<T, TerminalAttach>) {
             auto frame = term(m.session_id).attach(m.last_seen_generation);
             c.attached.insert(m.session_id);
+            c.last_sent[m.session_id] = frame.generation;
+            c.pending_frames.erase(m.session_id);
             return frame;
           } else if constexpr (std::is_same_v<T, TerminalDetach>) {
             c.attached.erase(m.session_id);
+            c.last_sent.erase(m.session_id);
+            c.pending_frames.erase(m.session_id);
             return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalInputBytes> ||
-                               std::is_same_v<T, TerminalKeyEvent>) {
+                               std::is_same_v<T, TerminalKeyEvent> ||
+                               std::is_same_v<T, TerminalPaste>) {
             auto &t = term(m.session_id);
             if constexpr (std::is_same_v<T, TerminalKeyEvent>)
               t.key(m);
+            else if constexpr (std::is_same_v<T, TerminalPaste>)
+              t.paste(m.utf8);
             else
               t.queue(m.bytes);
             t.flush();
@@ -262,6 +317,8 @@ class Server {
             return store.get(m.buffer_id);
           else if constexpr (std::is_same_v<T, BufferList>)
             return BufferListing{store.list()};
+          else if constexpr (std::is_same_v<T, BufferSetCursor>)
+            return store.set_cursor(m);
           else if constexpr (std::is_same_v<T, BufferEdit>) {
             bool had = store.has_proposals(m.buffer_id);
             auto result = store.edit(m);
@@ -459,8 +516,11 @@ class Server {
     }
     if (c.closing && c.outgoing.empty())
       c.drop = true;
-    else
+    else {
+      if (!c.pending_frames.empty() && c.queued < 1024 * 1024)
+        flush_client_frames(c);
       arm(c);
+    }
   }
   void accept_client() {
     Fd s(accept4(listener.fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
@@ -596,7 +656,18 @@ public:
   void run() {
     std::array<epoll_event, 64> events;
     while (running) {
-      int n = epoll_wait(loop.fd, events.data(), events.size(), lsp->timeout());
+      bool any_pending = false;
+      for (auto &[fd, c] : clients) {
+        if (!c.pending_frames.empty() && !c.drop && !c.closing) {
+          flush_client_frames(c);
+          if (!c.pending_frames.empty())
+            any_pending = true;
+        }
+      }
+      int timeout = lsp->timeout();
+      if (any_pending)
+        timeout = timeout < 0 ? 16 : std::min(timeout, 16);
+      int n = epoll_wait(loop.fd, events.data(), events.size(), timeout);
       if (n < 0 && errno == EINTR)
         continue;
       sys_check(n >= 0, "epoll_wait");
@@ -689,6 +760,12 @@ int main(int argc, char **argv) {
       else
         throw std::runtime_error("unknown option " + opt);
     }
+    sigset_t boot_mask;
+    sigemptyset(&boot_mask);
+    for (int sig : {SIGTERM, SIGINT, SIGCHLD, SIGPIPE})
+      sigaddset(&boot_mask, sig);
+    side2::sys_check(sigprocmask(SIG_BLOCK, &boot_mask, nullptr) == 0,
+                     "mask signals");
     side2::Server server(std::filesystem::absolute(path),
                          std::filesystem::absolute(state), std::move(commands),
                          allow, script);

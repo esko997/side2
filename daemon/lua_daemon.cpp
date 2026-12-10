@@ -4,6 +4,9 @@
 #include <map>
 namespace side2 {
 namespace {
+void lua_budget_hook(lua_State *l, lua_Debug *) {
+  luaL_error(l, "Lua instruction budget exceeded");
+}
 void push(lua_State *l, const Json &v, int depth = 0) {
   if (depth > 24)
     throw std::runtime_error("Lua value nesting limit");
@@ -148,7 +151,10 @@ struct DaemonLua::Vm {
     try {
       lua_rawgeti(l, LUA_REGISTRYINDEX, ref);
       push(l, args);
-      if (lua_pcall(l, 1, 1, 0))
+      lua_sethook(l, lua_budget_hook, LUA_MASKCOUNT, 2000000);
+      int rc = lua_pcall(l, 1, 1, 0);
+      lua_sethook(l, nullptr, 0, 0);
+      if (rc)
         throw std::runtime_error(lua_tostring(l, -1) ? lua_tostring(l, -1)
                                                      : "Lua handler failed");
       int budget = 20000;
@@ -156,6 +162,7 @@ struct DaemonLua::Vm {
       lua_settop(l, top);
       return result;
     } catch (...) {
+      lua_sethook(l, nullptr, 0, 0);
       lua_settop(l, top);
       throw;
     }
@@ -167,7 +174,13 @@ DaemonLua::~DaemonLua() = default;
 void DaemonLua::reload() {
   auto candidate = std::make_unique<Vm>(access);
   auto l = candidate->l;
-  if (luaL_loadfile(l, path.c_str()) || lua_pcall(l, 0, 0, 0))
+  if (luaL_loadfile(l, path.c_str()))
+    throw std::runtime_error(lua_tostring(l, -1) ? lua_tostring(l, -1)
+                                                 : "failed to load daemon UI");
+  lua_sethook(l, lua_budget_hook, LUA_MASKCOUNT, 2000000);
+  int rc = lua_pcall(l, 0, 0, 0);
+  lua_sethook(l, nullptr, 0, 0);
+  if (rc)
     throw std::runtime_error(lua_tostring(l, -1) ? lua_tostring(l, -1)
                                                  : "failed to load daemon UI");
   vm = std::move(candidate);

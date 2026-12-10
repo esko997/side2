@@ -28,6 +28,7 @@ public:
   std::set<SessionId> subscribed, unread, attention;
   std::map<SessionId, TerminalFrame> screens;
   std::map<SessionId, TerminalStatusUpdate> statuses;
+  std::map<SessionId, AgentStatusUpdate> agent_statuses;
   std::map<BufferId, BufferSnapshot> buffers;
   WorkspaceState space_state;
   std::vector<TerminalSummary> sessions();
@@ -64,6 +65,8 @@ public:
   void clear_flags(SessionId);
   void open(BufferId, const std::string &path = {});
   void edit(size_t start, size_t end, std::string replacement, size_t cursor);
+  void set_cursor(size_t cursor);
+  void paste_terminal(SessionId, std::string utf8);
   void save(std::string path);
   void scroll_terminal(int lines);
   void resize(int cols, int rows, int cw, int ch);
