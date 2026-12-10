@@ -1,5 +1,7 @@
 .tools/
 build/
+build-appimage/
+dist/
 cmake-build-*/
 spikes/*/build/
 spikes/*/.zig-cache/
