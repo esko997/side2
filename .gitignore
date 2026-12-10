@@ -1,5 +1,7 @@
 .tools/
 build/
+build-daemon/
+build-static/
 build-appimage/
 dist/
 cmake-build-*/
