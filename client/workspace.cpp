@@ -1,17 +1,58 @@
 #include "client/workspace.hpp"
 #include <algorithm>
+#include <csignal>
 #include <sys/socket.h>
+#include <sys/wait.h>
 namespace side2::ui {
-Workspace::Workspace(const std::string &path, std::function<void()> wake)
-    : socket(connect_local(path)), wake_ui(std::move(wake)) {
+void Workspace::init_connection() {
+  timeval hs{6, 0};
+  setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &hs, sizeof hs);
+  setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &hs, sizeof hs);
   send_packet(socket.fd, {{++serial}, Hello{protocol_version, "side2"}});
   auto p = receive_packet(socket.fd);
   if (p.request_id.value != serial ||
       !std::holds_alternative<Welcome>(p.message))
     throw std::runtime_error("daemon rejected handshake");
+  timeval none{0, 0};
+  setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+  setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof none);
   welcome = std::get<Welcome>(std::move(p.message));
   layout = welcome.layout;
+  for (const auto &t : welcome.terminals)
+    statuses[t.session_id] = {t.session_id, false, false, t.alive,
+                              t.exit_status};
   reader = std::thread(&Workspace::read_loop, this);
+  space_state = std::get<WorkspaceState>(request(WorkspaceGet{}));
+}
+Workspace::Workspace(const std::string &path, std::function<void()> wake)
+    : socket(connect_local(path)), wake_ui(std::move(wake)) {
+  init_connection();
+}
+Workspace::Workspace(Fd connected_fd, std::function<void()> wake,
+                     pid_t child_pid)
+    : socket(std::move(connected_fd)), bridge_pid(child_pid),
+      wake_ui(std::move(wake)) {
+  try {
+    init_connection();
+  } catch (...) {
+    if (reader.joinable()) {
+      shutdown(socket.fd, SHUT_RDWR);
+      {
+        std::lock_guard lock(mutex);
+        failure = "closed";
+      }
+      changed.notify_all();
+      reader.join();
+    }
+    socket = Fd{};
+    if (bridge_pid > 0) {
+      kill(bridge_pid, SIGTERM);
+      while (waitpid(bridge_pid, nullptr, 0) < 0 && errno == EINTR) {
+      }
+      bridge_pid = -1;
+    }
+    throw;
+  }
 }
 Workspace::~Workspace() {
   shutdown(socket.fd, SHUT_RDWR);
@@ -20,7 +61,23 @@ Workspace::~Workspace() {
     failure = "closed";
   }
   changed.notify_all();
-  reader.join();
+  if (reader.joinable())
+    reader.join();
+  socket = Fd{};
+  if (bridge_pid > 0) {
+    kill(bridge_pid, SIGTERM);
+    while (waitpid(bridge_pid, nullptr, 0) < 0 && errno == EINTR) {
+    }
+    bridge_pid = -1;
+  }
+}
+bool Workspace::healthy() const {
+  std::lock_guard lock(mutex);
+  return failure.empty();
+}
+std::string Workspace::error_text() const {
+  std::lock_guard lock(mutex);
+  return failure;
 }
 void Workspace::read_loop() {
   try {
@@ -103,21 +160,35 @@ void Workspace::drain() {
   }
 }
 void Workspace::frame(TerminalFrame f) {
-  if (f.is_full_snapshot) {
-    screen = std::move(f);
-    return;
+  auto sid = f.session_id;
+  auto &slot = screens[sid];
+  if (f.is_full_snapshot || slot.session_id != sid) {
+    slot = std::move(f);
+  } else if (f.generation > slot.generation) {
+    slot.cursor = f.cursor;
+    slot.active_screen = f.active_screen;
+    slot.generation = f.generation;
+    for (auto &row : f.changed)
+      if (row.y < slot.changed.size())
+        slot.changed[row.y] = std::move(row);
   }
-  if (screen.session_id != f.session_id || f.generation <= screen.generation)
-    return;
-  screen.cursor = f.cursor;
-  screen.active_screen = f.active_screen;
-  screen.generation = f.generation;
-  for (auto &row : f.changed)
-    if (row.y < screen.changed.size())
-      screen.changed[row.y] = std::move(row);
+  if (sid == screen.session_id || !screen.session_id.value)
+    screen = slot;
 }
 void Workspace::apply(Message &m) {
-  if (auto p = std::get_if<PromptOpened>(&m))
+  if (auto ws_up = std::get_if<WorkspaceStateUpdated>(&m))
+    space_state = std::move(ws_up->state);
+  else if (auto st = std::get_if<TerminalStatusUpdate>(&m)) {
+    statuses[st->session_id] = *st;
+    if (st->unread && st->session_id != screen.session_id)
+      unread.insert(st->session_id);
+    else if (!st->unread)
+      unread.erase(st->session_id);
+    if (st->attention && st->session_id != screen.session_id)
+      attention.insert(st->session_id);
+    else if (!st->attention)
+      attention.erase(st->session_id);
+  } else if (auto p = std::get_if<PromptOpened>(&m))
     prompts.push_back(*p);
   else if (auto p = std::get_if<PromptResult>(&m))
     std::erase_if(prompts, [&](auto &v) {
@@ -135,14 +206,27 @@ void Workspace::apply(Message &m) {
     if (p->listing.buffer_id == buffer.buffer_id)
       proposals = std::move(p->listing);
   } else if (auto f = std::get_if<TerminalFrame>(&m)) {
-    if (f->session_id == screen.session_id)
-      frame(std::move(*f));
-    else
-      unread.insert(f->session_id);
+    auto sid = f->session_id;
+    frame(std::move(*f));
+    if (sid != screen.session_id)
+      unread.insert(sid);
   } else if (auto s = std::get_if<TerminalSignal>(&m)) {
-    if (s->session_id != screen.session_id)
+    if (s->session_id != screen.session_id) {
       unread.insert(s->session_id);
+      if (s->kind == SignalKind::Notification || s->kind == SignalKind::Bell)
+        attention.insert(s->session_id);
+    }
   } else if (auto u = std::get_if<BufferUpdated>(&m)) {
+    if (auto it = buffers.find(u->buffer_id);
+        it != buffers.end() && u->buffer_rev > it->second.buffer_rev &&
+        u->buffer_rev.value == it->second.buffer_rev.value + 1 &&
+        u->end_byte <= it->second.text.size() && u->start_byte <= u->end_byte) {
+      it->second.text.replace(u->start_byte, u->end_byte - u->start_byte,
+                              u->replacement_utf8);
+      it->second.buffer_rev = u->buffer_rev;
+      it->second.cursor_byte_offset = u->cursor_byte_offset;
+      it->second.dirty = u->dirty;
+    }
     if (u->buffer_id != buffer.buffer_id || u->buffer_rev <= buffer.buffer_rev)
       return;
     if (refresh_buffer || u->buffer_rev.value != buffer.buffer_rev.value + 1 ||
@@ -155,6 +239,7 @@ void Workspace::apply(Message &m) {
     buffer.buffer_rev = u->buffer_rev;
     buffer.cursor_byte_offset = u->cursor_byte_offset;
     buffer.dirty = u->dirty;
+    buffers[buffer.buffer_id] = buffer;
     // A save push omits the new path. Its empty range can also represent
     // a cursor move at byte zero. Apply the revision now for queued input.
     if (!u->dirty && !u->start_byte && !u->end_byte &&
@@ -163,40 +248,124 @@ void Workspace::apply(Message &m) {
   } else if (auto l = std::get_if<LayoutUpdated>(&m))
     layout = l->layout;
   else if (auto e = std::get_if<TerminalExited>(&m)) {
+    statuses[e->session_id].alive = false;
+    statuses[e->session_id].exit_status =
+        e->term_signal ? 128 + e->term_signal : e->exit_code;
     if (e->session_id == screen.session_id) {
       terminal_exited = true;
       notice = "Terminal exited (" + std::to_string(e->exit_code) + ")";
     }
   }
 }
+void Workspace::refresh_workspace() {
+  space_state = std::get<WorkspaceState>(request(WorkspaceGet{}));
+}
 std::vector<TerminalSummary> Workspace::sessions() {
   auto list = std::get<TerminalListing>(request(TerminalList{})).terminals;
-  for (auto &t : list)
+  for (auto &t : list) {
+    auto &st = statuses[t.session_id];
+    st.session_id = t.session_id;
+    st.alive = t.alive;
+    st.exit_status = t.exit_status;
     if (!subscribed.contains(t.session_id)) {
-      request(TerminalAttach{t.session_id, t.generation});
+      auto f = std::get<TerminalFrame>(request(TerminalAttach{t.session_id, {}}));
+      auto cur = screen.session_id;
+      frame(std::move(f));
+      if (cur.value && screens.contains(cur))
+        screen = screens[cur];
       subscribed.insert(t.session_id);
     }
+  }
   return list;
 }
 void Workspace::terminal(SessionId id) {
-
+  TerminalFrame f;
   if (id.value)
-    frame(std::get<TerminalFrame>(request(TerminalAttach{id, {}})));
+    f = std::get<TerminalFrame>(request(TerminalAttach{id, {}}));
   else
-    frame(std::get<TerminalCreated>(request(TerminalCreate{})).frame);
+    f = std::get<TerminalCreated>(request(TerminalCreate{})).frame;
+  screen.session_id = f.session_id;
+  frame(std::move(f));
   subscribed.insert(screen.session_id);
   unread.erase(screen.session_id);
+  attention.erase(screen.session_id);
   auto listing = std::get<TerminalListing>(request(TerminalList{}));
   terminal_exited = std::none_of(
       listing.terminals.begin(), listing.terminals.end(), [&](const auto &t) {
         return t.session_id == screen.session_id && t.alive;
       });
+  if (!terminal_exited)
+    try {
+      request(TerminalClearFlags{screen.session_id});
+    } catch (...) {
+    }
   history.clear();
   scroll = last_cw = last_ch = 0;
+}
+SessionId Workspace::terminal_create(const std::string &cwd,
+                                     const std::vector<std::string> &argv,
+                                     uint16_t cols, uint16_t rows) {
+  auto created = std::get<TerminalCreated>(
+      request(TerminalCreate{cols, rows, cwd, argv}));
+  auto sid = created.session_id;
+  screen.session_id = sid;
+  frame(std::move(created.frame));
+  subscribed.insert(sid);
+  unread.erase(sid);
+  attention.erase(sid);
+  statuses[sid] = {sid, false, false, true, -1};
+  terminal_exited = false;
+  history.clear();
+  scroll = last_cw = last_ch = 0;
+  return sid;
+}
+const TerminalFrame *Workspace::screen_for(SessionId id) {
+  if (!id.value)
+    return nullptr;
+  auto it = screens.find(id);
+  if (it != screens.end())
+    return &it->second;
+  try {
+    auto f = std::get<TerminalFrame>(request(TerminalAttach{id, {}}));
+    auto cur = screen.session_id;
+    frame(std::move(f));
+    if (cur.value && screens.contains(cur))
+      screen = screens[cur];
+    subscribed.insert(id);
+    return &screens.at(id);
+  } catch (...) {
+    return nullptr;
+  }
+}
+const BufferSnapshot *Workspace::buffer_for(BufferId id) {
+  if (!id.value)
+    return nullptr;
+  auto it = buffers.find(id);
+  if (it != buffers.end())
+    return &it->second;
+  try {
+    auto b = std::get<BufferSnapshot>(request(BufferGet{id}));
+    return &buffers.emplace(id, std::move(b)).first->second;
+  } catch (...) {
+    return nullptr;
+  }
+}
+void Workspace::clear_flags(SessionId id) {
+  unread.erase(id);
+  attention.erase(id);
+  if (statuses.contains(id)) {
+    statuses[id].unread = false;
+    statuses[id].attention = false;
+  }
+  try {
+    request(TerminalClearFlags{id});
+  } catch (...) {
+  }
 }
 void Workspace::open(BufferId id, const std::string &path) {
   buffer = std::get<BufferSnapshot>(id.value ? request(BufferGet{id})
                                              : request(BufferOpen{path}));
+  buffers[buffer.buffer_id] = buffer;
   annotations =
       std::get<AnnotationsUpdated>(request(AnnotationsRead{buffer.buffer_id}));
   diagnostics =
@@ -219,26 +388,38 @@ void Workspace::edit(size_t start, size_t end, std::string text,
 void Workspace::save(std::string path) {
   buffer = std::get<BufferSnapshot>(
       request(BufferSave{buffer.buffer_id, std::move(path)}));
+  buffers[buffer.buffer_id] = buffer;
   refresh_buffer = false;
 }
 void Workspace::resize(int cols, int rows, int cw, int ch) {
-  if (terminal_exited)
+  resize_session(screen.session_id, cols, rows, cw, ch);
+}
+void Workspace::resize_session(SessionId id, int cols, int rows, int cw,
+                               int ch) {
+  if (!id.value)
+    return;
+  if (id == screen.session_id && terminal_exited)
+    return;
+  if (auto st = statuses.find(id); st != statuses.end() && !st->second.alive)
     return;
   cols = std::clamp(cols, 1, 512);
   rows = std::clamp(rows, 1, std::min(512, 32768 / cols));
-  if (screen.cols == cols && screen.rows == rows && last_cw == cw &&
-      last_ch == ch)
+  auto *sc = screen_for(id);
+  auto prev_px = last_cell_px[id];
+  if (sc && sc->cols == cols && sc->rows == rows && prev_px.first == cw &&
+      prev_px.second == ch)
     return;
   try {
-    request(TerminalResize{screen.session_id, uint16_t(cols), uint16_t(rows),
-                           uint16_t(cw), uint16_t(ch)});
-  } catch (const Problem &e) {
-    if (terminal_exited)
-      return;
-    throw;
+    request(TerminalResize{id, uint16_t(cols), uint16_t(rows), uint16_t(cw),
+                           uint16_t(ch)});
+  } catch (const Problem &) {
+    return;
   }
-  last_cw = cw;
-  last_ch = ch;
+  last_cell_px[id] = {uint16_t(cw), uint16_t(ch)};
+  if (id == screen.session_id) {
+    last_cw = cw;
+    last_ch = ch;
+  }
 }
 void Workspace::scroll_terminal(int lines) {
   auto id = screen.session_id;

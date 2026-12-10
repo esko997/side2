@@ -170,7 +170,7 @@ local function event(s,ev)
             s.hover=nil;s.completions=nil
             if k=="Escape" or k=="Return" then return true end
         end
-        if ev.ctrl and k=="Space" then s.completions=editor.complete();s.choice=1;return true end
+        if ev.ctrl and not ev.shift and not ev.alt and k=="Space" then s.completions=editor.complete();s.choice=1;return true end
         if k=="Escape" then
             if s.mode=="INSERT" then
                 local t,p=editor.snapshot()
@@ -178,10 +178,10 @@ local function event(s,ev)
             end
             normal(s);return true
         end
-        if ev.ctrl and k=="S" then return false end
+        if ev.ctrl and not ev.shift and not ev.alt and k=="R" and s.mode=="NORMAL" then editor.redo();return true end
+        if ev.ctrl or ev.alt or ev.super then return false end
         if s.mode=="INSERT" then return false end
-        if ev.ctrl and k=="R" and s.mode=="NORMAL" then editor.redo()
-        elseif s.mode=="COMMAND" then
+        if s.mode=="COMMAND" then
             if k=="Backspace" then s.command=s.command:sub(1,previous(s.command,#s.command))
             elseif k=="Return" or k=="Keypad Enter" then
                 local cmd,arg=s.command:match("^%s*(%S+)%s*(.-)%s*$")

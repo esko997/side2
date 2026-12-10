@@ -331,6 +331,21 @@ Store::Store(std::string directory) : dir(std::move(directory)) {
       throw Problem(ErrorCode::Io, "truncated stored layout");
     layout_ = std::get<LayoutSnapshot>(decode(data).message);
   }
+  std::ifstream ws_file(dir + "/workspace", std::ios::binary);
+  if (ws_file) {
+    uint8_t prefix[4];
+    if (!ws_file.read((char *)prefix, 4))
+      throw Problem(ErrorCode::Io, "invalid stored workspace");
+    Bytes data(payload_size(prefix));
+    if (!ws_file.read((char *)data.data(), data.size()) ||
+        ws_file.peek() != EOF)
+      throw Problem(ErrorCode::Io, "truncated stored workspace");
+    workspace_ = std::get<WorkspaceState>(decode(data).message);
+    for (const auto &s : workspace_.spaces)
+      next_space = std::max(next_space, s.space_id.value + 1);
+    for (const auto &t : workspace_.tabs)
+      next_tab = std::max(next_tab, t.tab_id.value + 1);
+  }
 }
 void Store::recover(int journal_fd) {
   std::ifstream in(dir + "/buffers.journal", std::ios::binary);
@@ -495,5 +510,233 @@ void Store::layout_set(const std::string &blob) {
   auto bytes = encode({{}, next});
   atomic_file(dir + "/layout", [&](int fd) { write_all(fd, bytes); });
   layout_ = std::move(next);
+}
+namespace {
+void check_labels(const std::vector<Label> &labels) {
+  if (labels.size() > 64)
+    throw Problem(ErrorCode::Limit, "too many labels");
+  for (const auto &l : labels) {
+    if (l.key.empty() || l.key.size() > 128 || l.value.size() > 1024 ||
+        !valid_utf8(l.key) || !valid_utf8(l.value))
+      throw Problem(ErrorCode::Invalid, "invalid label");
+  }
+}
+void check_nodes(const std::vector<SplitNode> &nodes) {
+  if (nodes.empty() || nodes.size() > 64)
+    throw Problem(ErrorCode::Invalid, "tab must contain 1..64 layout nodes");
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto &n = nodes[i];
+    if (n.is_split) {
+      if (n.first >= nodes.size() || n.second >= nodes.size() ||
+          n.first == i || n.second == i || n.first == n.second ||
+          n.ratio_milli < 50 || n.ratio_milli > 950)
+        throw Problem(ErrorCode::Invalid, "invalid split node");
+    } else {
+      if (!valid_utf8(n.pane_name) || !valid_utf8(n.keep.template_name) ||
+          !valid_utf8(n.keep.cwd) || !valid_utf8(n.keep.harness) ||
+          !valid_utf8(n.keep.external_session_id))
+        throw Problem(ErrorCode::Invalid, "invalid leaf metadata");
+    }
+  }
+}
+void check_meta(const std::string &meta) {
+  if (meta.size() > 65536 || !valid_utf8(meta))
+    throw Problem(ErrorCode::Invalid, "invalid UTF-8 metadata");
+}
+} // namespace
+void Store::save_workspace() {
+  ++workspace_.workspace_rev;
+  auto bytes = encode({{}, workspace_});
+  atomic_file(dir + "/workspace", [&](int fd) { write_all(fd, bytes); });
+}
+SpaceState Store::space_create(const SpaceCreate &req) {
+  if (req.name.empty() || req.name.size() > 256 || !valid_utf8(req.name) ||
+      req.cwd.size() > 4096 || !valid_utf8(req.cwd))
+    throw Problem(ErrorCode::Invalid, "invalid space name or cwd");
+  if (workspace_.spaces.size() >= 64)
+    throw Problem(ErrorCode::Limit, "too many spaces");
+  check_labels(req.labels);
+  check_meta(req.meta_json);
+  SpaceState s{{next_space++}, req.name, req.cwd, {}, {}, req.labels,
+               req.meta_json};
+  workspace_.spaces.push_back(s);
+  if (!workspace_.active_space_id.value)
+    workspace_.active_space_id = s.space_id;
+  save_workspace();
+  return s;
+}
+SpaceState Store::space_update(const SpaceUpdate &req) {
+  if (req.name.empty() || req.name.size() > 256 || !valid_utf8(req.name) ||
+      req.cwd.size() > 4096 || !valid_utf8(req.cwd))
+    throw Problem(ErrorCode::Invalid, "invalid space update");
+  check_labels(req.labels);
+  check_meta(req.meta_json);
+  for (auto &s : workspace_.spaces) {
+    if (s.space_id == req.space_id) {
+      s.name = req.name;
+      s.cwd = req.cwd;
+      if (req.active_tab_id.value)
+        s.active_tab_id = req.active_tab_id;
+      s.labels = req.labels;
+      s.meta_json = req.meta_json;
+      auto copy = s;
+      save_workspace();
+      return copy;
+    }
+  }
+  throw Problem(ErrorCode::Missing, "unknown space");
+}
+void Store::space_delete(SpaceId id) {
+  auto it = std::find_if(workspace_.spaces.begin(), workspace_.spaces.end(),
+                         [&](const auto &s) { return s.space_id == id; });
+  if (it == workspace_.spaces.end())
+    throw Problem(ErrorCode::Missing, "unknown space");
+  workspace_.spaces.erase(it);
+  std::erase_if(workspace_.tabs,
+                [&](const auto &t) { return t.space_id == id; });
+  if (workspace_.active_space_id == id)
+    workspace_.active_space_id =
+        workspace_.spaces.empty() ? SpaceId{} : workspace_.spaces.front().space_id;
+  save_workspace();
+}
+const WorkspaceState &Store::space_select(SpaceId id) {
+  auto it = std::find_if(workspace_.spaces.begin(), workspace_.spaces.end(),
+                         [&](const auto &s) { return s.space_id == id; });
+  if (it == workspace_.spaces.end())
+    throw Problem(ErrorCode::Missing, "unknown space");
+  workspace_.active_space_id = id;
+  save_workspace();
+  return workspace_;
+}
+TabState Store::tab_create(const TabCreate &req) {
+  if (req.title.empty() || req.title.size() > 256 || !valid_utf8(req.title))
+    throw Problem(ErrorCode::Invalid, "invalid tab title");
+  if (workspace_.tabs.size() >= 512)
+    throw Problem(ErrorCode::Limit, "too many tabs");
+  check_nodes(req.nodes);
+  check_labels(req.labels);
+  check_meta(req.meta_json);
+  SpaceState *space = nullptr;
+  for (auto &s : workspace_.spaces)
+    if (s.space_id == req.space_id)
+      space = &s;
+  if (!space)
+    throw Problem(ErrorCode::Missing, "unknown space");
+  uint32_t leaf = 0;
+  for (uint32_t i = 0; i < req.nodes.size(); ++i)
+    if (!req.nodes[i].is_split) {
+      leaf = i;
+      break;
+    }
+  TabState t{{next_tab++}, req.space_id, req.title, req.pinned, leaf,
+             req.nodes,    req.labels,   req.meta_json};
+  workspace_.tabs.push_back(t);
+  space->tab_order.push_back(t.tab_id);
+  space->active_tab_id = t.tab_id;
+  workspace_.active_space_id = space->space_id;
+  save_workspace();
+  return t;
+}
+TabState Store::tab_update(const TabUpdate &req) {
+  if (req.title.empty() || req.title.size() > 256 || !valid_utf8(req.title))
+    throw Problem(ErrorCode::Invalid, "invalid tab title");
+  check_nodes(req.nodes);
+  check_labels(req.labels);
+  check_meta(req.meta_json);
+  for (auto &t : workspace_.tabs) {
+    if (t.tab_id == req.tab_id) {
+      t.title = req.title;
+      t.pinned = req.pinned;
+      t.active_leaf =
+          req.active_leaf < req.nodes.size() ? req.active_leaf : 0;
+      t.nodes = req.nodes;
+      t.labels = req.labels;
+      t.meta_json = req.meta_json;
+      auto copy = t;
+      save_workspace();
+      return copy;
+    }
+  }
+  throw Problem(ErrorCode::Missing, "unknown tab");
+}
+SpaceState Store::tab_reorder(const TabReorder &req) {
+  for (auto &s : workspace_.spaces) {
+    if (s.space_id == req.space_id) {
+      if (req.tab_order.size() != s.tab_order.size())
+        throw Problem(ErrorCode::Invalid, "tab order size mismatch");
+      auto a = s.tab_order, b = req.tab_order;
+      std::sort(a.begin(), a.end());
+      std::sort(b.begin(), b.end());
+      if (a != b)
+        throw Problem(ErrorCode::Invalid, "tab order must be a permutation");
+      s.tab_order = req.tab_order;
+      auto copy = s;
+      save_workspace();
+      return copy;
+    }
+  }
+  throw Problem(ErrorCode::Missing, "unknown space");
+}
+void Store::tab_close(TabId id) {
+  auto it = std::find_if(workspace_.tabs.begin(), workspace_.tabs.end(),
+                         [&](const auto &t) { return t.tab_id == id; });
+  if (it == workspace_.tabs.end())
+    throw Problem(ErrorCode::Missing, "unknown tab");
+  auto sid = it->space_id;
+  workspace_.tabs.erase(it);
+  for (auto &s : workspace_.spaces) {
+    if (s.space_id == sid) {
+      auto pos = std::find(s.tab_order.begin(), s.tab_order.end(), id);
+      size_t idx = pos == s.tab_order.end() ? 0 : size_t(pos - s.tab_order.begin());
+      if (pos != s.tab_order.end())
+        s.tab_order.erase(pos);
+      if (s.active_tab_id == id) {
+        if (s.tab_order.empty())
+          s.active_tab_id = {};
+        else
+          s.active_tab_id = s.tab_order[std::min(idx, s.tab_order.size() - 1)];
+      }
+      break;
+    }
+  }
+  save_workspace();
+}
+SpaceState Store::tab_select(const TabSelect &req) {
+  SpaceState *space = nullptr;
+  for (auto &s : workspace_.spaces)
+    if (s.space_id == req.space_id)
+      space = &s;
+  if (!space)
+    throw Problem(ErrorCode::Missing, "unknown space");
+  if (std::find(space->tab_order.begin(), space->tab_order.end(), req.tab_id) ==
+      space->tab_order.end())
+    throw Problem(ErrorCode::Missing, "tab not in space");
+  space->active_tab_id = req.tab_id;
+  workspace_.active_space_id = space->space_id;
+  auto copy = *space;
+  save_workspace();
+  return copy;
+}
+bool Store::register_terminal_session(const TerminalSessionRegister &req) {
+  if (!valid_utf8(req.harness) || !valid_utf8(req.external_session_id) ||
+      !valid_utf8(req.cwd) || req.harness.size() > 64 ||
+      req.external_session_id.size() > 256 || req.cwd.size() > 4096)
+    throw Problem(ErrorCode::Invalid, "invalid session registration");
+  bool updated = false;
+  for (auto &t : workspace_.tabs) {
+    for (auto &n : t.nodes) {
+      if (!n.is_split && n.kind == PaneKind::Terminal &&
+          n.session_id == req.session_id) {
+        n.keep.harness = req.harness;
+        n.keep.external_session_id = req.external_session_id;
+        if (!req.cwd.empty())
+          n.keep.cwd = req.cwd;
+        updated = true;
+      }
+    }
+  }
+  if (updated)
+    save_workspace();
+  return updated;
 }
 } // namespace side2

@@ -104,10 +104,25 @@ class Server {
       watch(t.master.fd, EPOLLIN | (t.wants_write() ? EPOLLOUT : 0u));
   }
   void publish(Terminal &t) {
-    if (auto frame = t.capture())
+    bool status_changed = false;
+    if (auto frame = t.capture()) {
       emit(*frame, t.summary.session_id);
-    for (auto &s : t.take_signals())
+      if (!t.unread) {
+        t.unread = true;
+        status_changed = true;
+      }
+    }
+    for (auto &s : t.take_signals()) {
       emit(s, t.summary.session_id);
+      if ((s.kind == SignalKind::Notification || s.kind == SignalKind::Bell) &&
+          !t.attention) {
+        t.attention = true;
+        status_changed = true;
+      }
+    }
+    if (status_changed)
+      emit(TerminalStatusUpdate{t.summary.session_id, t.attention, t.unread,
+                                t.summary.alive, t.summary.exit_status});
   }
   void publish_proposals(BufferId id) {
     emit(ProposalsUpdated{store.listing(id)});
@@ -306,6 +321,58 @@ class Server {
             store.layout_set(m.blob);
             emit(LayoutUpdated{store.layout()});
             return store.layout();
+          } else if constexpr (std::is_same_v<T, WorkspaceGet>) {
+            return store.workspace();
+          } else if constexpr (std::is_same_v<T, SpaceCreate>) {
+            auto s = store.space_create(m);
+            emit(WorkspaceStateUpdated{store.workspace()});
+            return s;
+          } else if constexpr (std::is_same_v<T, SpaceUpdate>) {
+            auto s = store.space_update(m);
+            emit(WorkspaceStateUpdated{store.workspace()});
+            return s;
+          } else if constexpr (std::is_same_v<T, SpaceDelete>) {
+            store.space_delete(m.space_id);
+            emit(WorkspaceStateUpdated{store.workspace()});
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, SpaceSelect>) {
+            auto ws_state = store.space_select(m.space_id);
+            emit(WorkspaceStateUpdated{ws_state});
+            return ws_state;
+          } else if constexpr (std::is_same_v<T, TabCreate>) {
+            auto tab = store.tab_create(m);
+            emit(WorkspaceStateUpdated{store.workspace()});
+            return tab;
+          } else if constexpr (std::is_same_v<T, TabUpdate>) {
+            auto tab = store.tab_update(m);
+            emit(WorkspaceStateUpdated{store.workspace()});
+            return tab;
+          } else if constexpr (std::is_same_v<T, TabReorder>) {
+            auto s = store.tab_reorder(m);
+            emit(WorkspaceStateUpdated{store.workspace()});
+            return s;
+          } else if constexpr (std::is_same_v<T, TabClose>) {
+            store.tab_close(m.tab_id);
+            emit(WorkspaceStateUpdated{store.workspace()});
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, TabSelect>) {
+            auto s = store.tab_select(m);
+            emit(WorkspaceStateUpdated{store.workspace()});
+            return s;
+          } else if constexpr (std::is_same_v<T, TerminalSessionRegister>) {
+            if (store.register_terminal_session(m))
+              emit(WorkspaceStateUpdated{store.workspace()});
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, TerminalClearFlags>) {
+            auto &t = term(m.session_id);
+            if (t.attention || t.unread) {
+              t.attention = false;
+              t.unread = false;
+              emit(TerminalStatusUpdate{t.summary.session_id, false, false,
+                                        t.summary.alive,
+                                        t.summary.exit_status});
+            }
+            return Ack{};
           } else
             throw Problem(ErrorCode::Invalid, "expected request opcode");
         },
@@ -415,6 +482,8 @@ class Server {
                                 ? 128 + it->second.term_signal
                                 : it->second.exit_code;
     emit(it->second, sid);
+    emit(TerminalStatusUpdate{sid, t.attention, t.unread, false,
+                              t.summary.exit_status});
     pending_exit.erase(it);
   }
   void handle_pty(int fd, uint32_t events) {

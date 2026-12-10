@@ -1,0 +1,376 @@
+local d = side2.draw
+local ui = side2.ui
+
+local T = {}
+
+T.theme = {
+    rail_bg      = 0x0d1116ff,
+    sidebar_bg   = 0x11161cff,
+    header_bg    = 0x141a21ff,
+    editor_bg    = 0x171c22ff,
+    terminal_bg  = 0x0f1419ff,
+    panel_bg     = 0x1c232bff,
+    panel_border = 0x32404aff,
+    hover_bg     = 0x222c35ff,
+    active_bg    = 0x263440ff,
+    input_bg     = 0x10151bff,
+    footer_bg    = 0x161d24ff,
+    divider      = 0x29333cff,
+    accent       = 0x94dec3ff,
+    accent_dim   = 0x2c4b44ff,
+    attention    = 0xf2a65aff,
+    unread       = 0x6ab7ffff,
+    running      = 0x77d69aff,
+    exited       = 0xd87676ff,
+    recoverable  = 0xc39bfaff,
+    ink          = 0xe5ecf0ff,
+    muted        = 0x8c9ca8ff,
+    dim          = 0x5d6d7aff,
+    shadow       = 0x00000088,
+}
+
+-- Layout helpers: items = { {size=px} or {flex=weight}, ... }
+function T.row(r, items, opts)
+    opts = opts or {}
+    local gap = opts.gap or 0
+    local pad = opts.pad or 0
+    local x = r.x + pad
+    local y = r.y + pad
+    local w = math.max(0, r.w - pad * 2)
+    local h = math.max(0, r.h - pad * 2)
+    local fixed, flex_sum = 0, 0
+    for _, it in ipairs(items) do
+        if it.size then fixed = fixed + it.size
+        else flex_sum = flex_sum + (it.flex or 1) end
+    end
+    local avail = math.max(0, w - fixed - gap * math.max(0, #items - 1))
+    local out = {}
+    for i, it in ipairs(items) do
+        local iw = it.size or (flex_sum > 0 and math.floor(avail * (it.flex or 1) / flex_sum) or 0)
+        if i == #items and not it.size then
+            iw = math.max(0, (r.x + pad + w) - x)
+        end
+        out[i] = {x = x, y = y, w = math.max(0, iw), h = h}
+        x = x + iw + gap
+    end
+    return out
+end
+
+function T.col(r, items, opts)
+    opts = opts or {}
+    local gap = opts.gap or 0
+    local pad = opts.pad or 0
+    local x = r.x + pad
+    local y = r.y + pad
+    local w = math.max(0, r.w - pad * 2)
+    local h = math.max(0, r.h - pad * 2)
+    local fixed, flex_sum = 0, 0
+    for _, it in ipairs(items) do
+        if it.size then fixed = fixed + it.size
+        else flex_sum = flex_sum + (it.flex or 1) end
+    end
+    local avail = math.max(0, h - fixed - gap * math.max(0, #items - 1))
+    local out = {}
+    for i, it in ipairs(items) do
+        local ih = it.size or (flex_sum > 0 and math.floor(avail * (it.flex or 1) / flex_sum) or 0)
+        if i == #items and not it.size then
+            ih = math.max(0, (r.y + pad + h) - y)
+        end
+        out[i] = {x = x, y = y, w = w, h = math.max(0, ih)}
+        y = y + ih + gap
+    end
+    return out
+end
+
+function T.inside(r, x, y)
+    return r and x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h
+end
+
+function T.truncate(text, max_w)
+    if not text or max_w <= 8 then return "" end
+    if d.measure_text(text) <= max_w then return text end
+    local lo, hi = 0, #text
+    local ell = "…"
+    local ew = d.measure_text(ell)
+    while lo < hi do
+        local mid = math.floor((lo + hi + 1) / 2)
+        if d.measure_text(text:sub(1, mid)) + ew <= max_w then
+            lo = mid
+        else
+            hi = mid - 1
+        end
+    end
+    return text:sub(1, lo) .. ell
+end
+
+function T.short_path(path)
+    if not path or path == "" then return "~" end
+    local home = os.getenv("HOME") or ""
+    if home ~= "" and path:sub(1, #home) == home then
+        path = "~" .. path:sub(#home + 1)
+    end
+    local parts = {}
+    for p in path:gmatch("[^/]+") do parts[#parts + 1] = p end
+    if #parts <= 2 then return path end
+    return "…/" .. parts[#parts - 1] .. "/" .. parts[#parts]
+end
+
+function T.button(id, r, label, opts)
+    opts = opts or {}
+    local h = ui.hit(id, r.x, r.y, r.w, r.h)
+    if h.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+    local bg = opts.bg
+    if opts.active then bg = opts.active_bg or T.theme.active_bg
+    elseif h.hovered then bg = opts.hover_bg or T.theme.hover_bg end
+    if bg then d.rect(r.x, r.y, r.w, r.h, bg, opts.radius or 5) end
+    if opts.border then d.border(r.x, r.y, r.w, r.h, opts.border, opts.radius or 5, 1, 0) end
+    local tw, lh = d.measure_text(label)
+    local tx = opts.align == "left" and (r.x + (opts.pad_x or 8)) or (r.x + math.floor((r.w - tw) / 2))
+    local ty = r.y + math.floor((r.h - lh) / 2)
+    d.push_clip(r.x, r.y, r.w, r.h)
+    d.text(tx, ty, label, opts.fg or (opts.active and T.theme.ink or T.theme.muted))
+    d.pop_clip()
+    return h
+end
+
+function T.status_dot(x, y, radius, status)
+    local col = T.theme.dim
+    if status == "attention" then col = T.theme.attention
+    elseif status == "unread" then col = T.theme.unread
+    elseif status == "running" then col = T.theme.running
+    elseif status == "exited" then col = T.theme.exited
+    elseif status == "recoverable" then col = T.theme.recoverable end
+    d.circle(x, y, radius, col)
+end
+
+-- Reusable single-line text input (shared by Palette, New Space, Rename, etc.)
+function T.input_init(initial)
+    local text = initial or ""
+    return {text = text, cursor = #text}
+end
+
+function T.input_draw(id, st, r, opts)
+    opts = opts or {}
+    local h = ui.hit(id, r.x, r.y, r.w, r.h)
+    if h.hovered and ui.set_cursor then ui.set_cursor("text") end
+    d.rect(r.x, r.y, r.w, r.h, T.theme.input_bg, 6)
+    d.border(r.x, r.y, r.w, r.h, opts.focused and T.theme.accent or T.theme.panel_border, 6, 1, 0)
+    local _, lh = d.measure_text("M")
+    local ty = r.y + math.floor((r.h - lh) / 2)
+    local pad = 8
+    d.push_clip(r.x + pad, r.y, math.max(1, r.w - pad * 2), r.h)
+    local text = st.text or ""
+    if text == "" and opts.placeholder then
+        d.text(r.x + pad, ty, opts.placeholder, T.theme.dim)
+    else
+        d.text(r.x + pad, ty, text, T.theme.ink)
+    end
+    if opts.focused then
+        local c = math.max(0, math.min(#text, st.cursor or #text))
+        local cx = r.x + pad + d.measure_text(text:sub(1, c))
+        d.rect(cx, ty, 2, lh, T.theme.accent, 1)
+    end
+    d.pop_clip()
+    return h
+end
+
+local function utf8_prev(s, idx)
+    if idx <= 0 then return 0 end
+    idx = idx - 1
+    while idx > 0 and s:byte(idx + 1) >= 128 and s:byte(idx + 1) < 192 do idx = idx - 1 end
+    return idx
+end
+
+local function utf8_next(s, idx)
+    if idx >= #s then return #s end
+    idx = idx + 1
+    while idx < #s and s:byte(idx + 1) >= 128 and s:byte(idx + 1) < 192 do idx = idx + 1 end
+    return idx
+end
+
+function T.input_event(st, ev, opts)
+    opts = opts or {}
+    st.text = st.text or ""
+    st.cursor = math.max(0, math.min(#st.text, st.cursor or #st.text))
+    if ev.kind == "text" then
+        local ins = ev.key or ""
+        st.text = st.text:sub(1, st.cursor) .. ins .. st.text:sub(st.cursor + 1)
+        st.cursor = st.cursor + #ins
+        if opts.on_change then opts.on_change(st.text) end
+        return true
+    end
+    if ev.kind ~= "key" then return false end
+    local k = ev.key
+    if k == "Escape" then
+        if opts.on_cancel then opts.on_cancel() end
+        return true
+    elseif k == "Return" or k == "Keypad Enter" then
+        if opts.on_submit then opts.on_submit(st.text) end
+        return true
+    elseif k == "Backspace" then
+        if st.cursor > 0 then
+            local prev = utf8_prev(st.text, st.cursor)
+            st.text = st.text:sub(1, prev) .. st.text:sub(st.cursor + 1)
+            st.cursor = prev
+            if opts.on_change then opts.on_change(st.text) end
+        end
+        return true
+    elseif k == "Delete" then
+        if st.cursor < #st.text then
+            local nxt = utf8_next(st.text, st.cursor)
+            st.text = st.text:sub(1, st.cursor) .. st.text:sub(nxt + 1)
+            if opts.on_change then opts.on_change(st.text) end
+        end
+        return true
+    elseif k == "Left" then
+        st.cursor = utf8_prev(st.text, st.cursor)
+        return true
+    elseif k == "Right" then
+        st.cursor = utf8_next(st.text, st.cursor)
+        return true
+    elseif k == "Home" or (ev.ctrl and k == "A") then
+        st.cursor = 0
+        return true
+    elseif k == "End" or (ev.ctrl and k == "E") then
+        st.cursor = #st.text
+        return true
+    elseif ev.ctrl and k == "U" then
+        st.text = st.text:sub(st.cursor + 1)
+        st.cursor = 0
+        if opts.on_change then opts.on_change(st.text) end
+        return true
+    elseif ev.ctrl and k == "V" and side2.clipboard then
+        local clip = (side2.clipboard.get() or ""):gsub("[\r\n].*$", "")
+        if clip ~= "" then
+            st.text = st.text:sub(1, st.cursor) .. clip .. st.text:sub(st.cursor + 1)
+            st.cursor = st.cursor + #clip
+            if opts.on_change then opts.on_change(st.text) end
+        end
+        return true
+    end
+    return false
+end
+
+-- Scroll area helper
+function T.scroll_clamp(st, view_h, content_h)
+    local max_scroll = math.max(0, content_h - view_h)
+    st.scroll = math.max(0, math.min(max_scroll, st.scroll or 0))
+    return st.scroll, max_scroll
+end
+
+function T.scroll_area(id, st, r, content_h, draw_fn)
+    local scroll, max_scroll = T.scroll_clamp(st, r.h, content_h)
+    d.push_clip(r.x, r.y, r.w, r.h)
+    draw_fn(scroll)
+    if max_scroll > 0 then
+        local bar_w = 4
+        local thumb_h = math.max(18, math.floor(r.h * r.h / math.max(1, content_h)))
+        local ty = r.y + math.floor((r.h - thumb_h) * scroll / max_scroll)
+        d.rect(r.x + r.w - bar_w - 2, ty, bar_w, thumb_h, 0x62738288, 2)
+    end
+    d.pop_clip()
+end
+
+function T.scroll_wheel(st, r, content_h, ev)
+    if ev.kind ~= "wheel" or not T.inside(r, ev.x, ev.y) then return false end
+    local max_scroll = math.max(0, content_h - r.h)
+    if max_scroll <= 0 then return false end
+    st.scroll = math.max(0, math.min(max_scroll, (st.scroll or 0) - math.floor((ev.delta or 0) * 32)))
+    return true
+end
+
+-- Global popup context menu (one active at a time)
+local active_menu = nil
+
+function T.open_menu(x, y, items)
+    active_menu = {x = x, y = y, items = items or {}, rect = nil}
+end
+
+function T.close_menu()
+    active_menu = nil
+end
+
+function T.menu_open()
+    return active_menu ~= nil
+end
+
+function T.draw_menu(w, h)
+    if not active_menu then return end
+    local items = active_menu.items
+    local _, lh = d.measure_text("M")
+    local row_h = lh + 10
+    local mw = 170
+    for _, it in ipairs(items) do
+        if it.label then mw = math.max(mw, d.measure_text(it.label) + 32) end
+    end
+    local mh = 8
+    for _, it in ipairs(items) do mh = mh + (it.sep and 9 or row_h) end
+    local mx = math.max(4, math.min(w - mw - 4, active_menu.x))
+    local my = math.max(4, math.min(h - mh - 4, active_menu.y))
+    active_menu.rect = {x = mx, y = my, w = mw, h = mh}
+    d.shadow(mx, my, mw, mh, 8, 8, T.theme.shadow)
+    d.rect(mx, my, mw, mh, T.theme.panel_bg, 8)
+    d.border(mx, my, mw, mh, T.theme.panel_border, 8, 1, 0)
+    local y = my + 4
+    for i, it in ipairs(items) do
+        if it.sep then
+            d.rect(mx + 8, y + 4, mw - 16, 1, T.theme.divider)
+            y = y + 9
+        else
+            local hit = ui.hit("ctx_menu_" .. i, mx + 4, y, mw - 8, row_h)
+            if hit.hovered then
+                if ui.set_cursor then ui.set_cursor("pointer") end
+                d.rect(mx + 4, y, mw - 8, row_h, T.theme.hover_bg, 5)
+            end
+            d.text(mx + 12, y + 5, it.label, it.danger and T.theme.exited or T.theme.ink)
+            if hit.clicked then
+                local fn = it.action
+                active_menu = nil
+                if fn then fn() end
+                return
+            end
+            y = y + row_h
+        end
+    end
+end
+
+function T.menu_event(ev)
+    if not active_menu then return false end
+    if ev.kind == "key" and ev.key == "Escape" then
+        active_menu = nil
+        return true
+    end
+    if ev.kind == "down" and active_menu.rect and not T.inside(active_menu.rect, ev.x, ev.y) then
+        active_menu = nil
+        return true
+    end
+    if ev.kind == "up" and active_menu.rect and T.inside(active_menu.rect, ev.x, ev.y) then
+        return false
+    end
+    return ev.kind == "down"
+end
+
+-- Fuzzy subsequence score (higher = better, nil = no match)
+function T.fuzzy_score(haystack, query)
+    if not query or query == "" then return 1 end
+    local h = haystack:lower()
+    local q = query:lower()
+    local pos = h:find(q, 1, true)
+    if pos then
+        return 1000 - pos * 2 - (#h - #q)
+    end
+    local score, idx = 0, 1
+    for i = 1, #q do
+        local ch = q:sub(i, i)
+        local found = h:find(ch, idx, true)
+        if not found then return nil end
+        if found == idx then score = score + 12 else score = score + 4 end
+        if found == 1 or h:sub(found - 1, found - 1):match("[%s%._%-/]") then
+            score = score + 10
+        end
+        idx = found + 1
+    end
+    return score - math.floor(#h / 4)
+end
+
+return T

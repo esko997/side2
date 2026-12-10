@@ -1,7 +1,7 @@
 #include "client/windows.hpp"
 namespace side2::ui {
 WindowId Windows::open(WindowOptions opt) {
-  DesktopWindow w(ws);
+  DesktopWindow w(*ws);
   w.handle.reset(SDL_CreateWindow(opt.title.c_str(),
                                   std::clamp(opt.width, 360, 8192),
                                   std::clamp(opt.height, 220, 8192),

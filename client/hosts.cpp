@@ -1,0 +1,307 @@
+#include "client/hosts.hpp"
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <csignal>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace side2::ui {
+namespace {
+std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec) {
+  std::vector<std::string> argv;
+  if (!spec.cmd.empty()) {
+    argv = spec.cmd;
+  } else {
+    if (spec.ssh.empty())
+      throw std::runtime_error("missing ssh target");
+    argv = {"ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
+            spec.ssh,
+            "side2ctl",
+            "connect"};
+  }
+  int sv[2]{-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
+    throw std::runtime_error("socketpair failed");
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(sv[0]);
+    close(sv[1]);
+    throw std::runtime_error("fork bridge failed");
+  }
+  if (pid == 0) {
+    close(sv[0]);
+    dup2(sv[1], STDIN_FILENO);
+    dup2(sv[1], STDOUT_FILENO);
+    close(sv[1]);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+      close(devnull);
+    }
+    std::vector<char *> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (auto &a : argv)
+      cargv.push_back(a.data());
+    cargv.push_back(nullptr);
+    execvp(cargv[0], cargv.data());
+    _exit(127);
+  }
+  close(sv[1]);
+  return {Fd(sv[0]), pid};
+}
+} // namespace
+
+HostManager::Remote::~Remote() {
+  join_connector();
+  ws.reset();
+  pending_ws.reset();
+}
+
+void HostManager::Remote::join_connector() {
+  if (connector.joinable())
+    connector.join();
+}
+
+HostManager::HostManager(Workspace &local, std::function<void()> wake,
+                         std::function<void(Workspace &)> on_switch)
+    : local_ws(local), wake_ui(std::move(wake)),
+      on_active_changed(std::move(on_switch)) {}
+
+HostManager::~HostManager() { remotes.clear(); }
+
+HostManager::Remote *HostManager::find(const std::string &id) {
+  for (auto &r : remotes)
+    if (r->spec.id == id)
+      return r.get();
+  return nullptr;
+}
+
+int HostManager::next_backoff(int ms) {
+  if (ms < 2000)
+    return 2000;
+  if (ms < 5000)
+    return 5000;
+  return 15000;
+}
+
+void HostManager::start_connect(Remote &r) {
+  if (r.connector.joinable())
+    return;
+  r.status = r.error.empty() ? HostStatus::Connecting : HostStatus::Reconnecting;
+  r.next_retry_ns = 0;
+  {
+    std::lock_guard lock(r.pending_mu);
+    r.attempt_done = false;
+    r.pending_ws.reset();
+    r.pending_error.clear();
+  }
+  HostSpec spec = r.spec;
+  auto wake = wake_ui;
+  r.connector = std::thread([&r, spec = std::move(spec), wake = std::move(wake)] {
+    std::unique_ptr<Workspace> created;
+    std::string err;
+    try {
+      auto [fd, pid] = spawn_bridge(spec);
+      created = std::make_unique<Workspace>(std::move(fd), wake, pid);
+    } catch (const std::exception &e) {
+      err = e.what();
+    }
+    {
+      std::lock_guard lock(r.pending_mu);
+      r.pending_ws = std::move(created);
+      r.pending_error = std::move(err);
+      r.attempt_done = true;
+    }
+    if (wake)
+      wake();
+  });
+}
+
+void HostManager::add(HostSpec spec) {
+  if (spec.id.empty() || spec.id == "local")
+    return;
+  if (spec.label.empty())
+    spec.label = spec.id;
+  if (auto *existing = find(spec.id)) {
+    existing->spec = std::move(spec);
+    if (existing->spec.auto_connect && existing->status == HostStatus::Disconnected)
+      start_connect(*existing);
+    return;
+  }
+  auto r = std::make_unique<Remote>();
+  r->spec = std::move(spec);
+  auto *ptr = r.get();
+  remotes.push_back(std::move(r));
+  if (ptr->spec.auto_connect)
+    start_connect(*ptr);
+}
+
+void HostManager::remove(const std::string &id) {
+  if (id == "local")
+    return;
+  if (current_id == id) {
+    current_id = "local";
+    if (on_active_changed)
+      on_active_changed(local_ws);
+  }
+  std::erase_if(remotes, [&](const auto &r) { return r->spec.id == id; });
+}
+
+bool HostManager::select(const std::string &id) {
+  if (id == "local") {
+    if (current_id != "local") {
+      current_id = "local";
+      if (on_active_changed)
+        on_active_changed(local_ws);
+    }
+    return true;
+  }
+  auto *r = find(id);
+  if (!r)
+    return false;
+  if (r->status != HostStatus::Connected || !r->ws) {
+    reconnect(id);
+    return false;
+  }
+  if (current_id != id) {
+    current_id = id;
+    if (on_active_changed)
+      on_active_changed(*r->ws);
+  }
+  return true;
+}
+
+void HostManager::reconnect(const std::string &id) {
+  auto *r = find(id);
+  if (!r)
+    return;
+  if (r->status == HostStatus::Connected && r->ws && r->ws->healthy())
+    return;
+  r->backoff_ms = 1000;
+  r->next_retry_ns = 0;
+  if (!r->connector.joinable())
+    start_connect(*r);
+}
+
+int HostManager::tick() {
+  uint64_t now = SDL_GetTicksNS();
+  int next_ms = -1;
+  auto fold = [&](int ms) {
+    next_ms = next_ms < 0 ? ms : std::min(next_ms, ms);
+  };
+
+  for (auto &up : remotes) {
+    auto &r = *up;
+    // 1. Collect finished background connect attempts
+    bool done = false;
+    {
+      std::lock_guard lock(r.pending_mu);
+      done = r.attempt_done;
+    }
+    if (done) {
+      r.join_connector();
+      std::unique_ptr<Workspace> ws;
+      std::string err;
+      {
+        std::lock_guard lock(r.pending_mu);
+        ws = std::move(r.pending_ws);
+        err = std::move(r.pending_error);
+        r.attempt_done = false;
+      }
+      if (ws) {
+        try {
+          ws->prompts =
+              std::get<PromptListing>(ws->request(PromptsRead{})).prompts;
+          r.ws = std::move(ws);
+          r.status = HostStatus::Connected;
+          r.error.clear();
+          r.backoff_ms = 1000;
+          r.next_retry_ns = 0;
+        } catch (const std::exception &e) {
+          r.error = e.what();
+          r.status = HostStatus::Reconnecting;
+          r.next_retry_ns = now + uint64_t(r.backoff_ms) * 1000000ull;
+          r.backoff_ms = next_backoff(r.backoff_ms);
+        }
+      } else {
+        r.error = err.empty() ? "connection failed" : err;
+        r.status = HostStatus::Reconnecting;
+        r.next_retry_ns = now + uint64_t(r.backoff_ms) * 1000000ull;
+        r.backoff_ms = next_backoff(r.backoff_ms);
+      }
+    }
+
+    // 2. Drain connected remote workspaces without ever crashing local UI
+    if (r.status == HostStatus::Connected && r.ws) {
+      try {
+        r.ws->drain();
+      } catch (const std::exception &e) {
+        r.error = e.what();
+        r.ws.reset();
+        r.status = HostStatus::Reconnecting;
+        r.backoff_ms = 1000;
+        r.next_retry_ns = now + uint64_t(r.backoff_ms) * 1000000ull;
+        r.backoff_ms = next_backoff(r.backoff_ms);
+        if (current_id == r.spec.id) {
+          current_id = "local";
+          local_ws.notice = "Host " + r.spec.label + " disconnected — reconnecting";
+          if (on_active_changed)
+            on_active_changed(local_ws);
+        }
+      }
+    }
+
+    // 3. Trigger due exponential-backoff retries
+    if (r.status == HostStatus::Reconnecting && !r.connector.joinable() &&
+        r.next_retry_ns > 0) {
+      if (now >= r.next_retry_ns) {
+        start_connect(r);
+      } else {
+        int ms = int((r.next_retry_ns - now + 999999) / 1000000);
+        fold(std::max(1, ms));
+      }
+    }
+  }
+  return next_ms;
+}
+
+Workspace &HostManager::active() {
+  if (current_id != "local") {
+    if (auto *r = find(current_id); r && r->ws)
+      return *r->ws;
+  }
+  return local_ws;
+}
+
+std::string HostManager::active_label() const {
+  if (current_id == "local")
+    return "Local";
+  for (const auto &r : remotes)
+    if (r->spec.id == current_id)
+      return r->spec.label;
+  return "Local";
+}
+
+std::vector<HostInfo> HostManager::list() const {
+  std::vector<HostInfo> out;
+  out.push_back({"local", "Local", "", "", HostStatus::Connected,
+                 current_id == "local", local_ws.space_state.spaces.size()});
+  for (const auto &r : remotes) {
+    out.push_back({r->spec.id, r->spec.label, r->spec.ssh, r->error, r->status,
+                   current_id == r->spec.id,
+                   r->ws ? r->ws->space_state.spaces.size() : 0});
+  }
+  return out;
+}
+
+} // namespace side2::ui

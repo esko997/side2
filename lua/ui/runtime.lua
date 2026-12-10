@@ -1,113 +1,253 @@
 local d = side2.draw
-local windows, modules = {}, {}
+local windows, modules, helpers = {}, {}, {}
 local current, scope
 local ui = {}
 side2.ui = ui
-ui.request_animation_frame=d.request_animation_frame
+ui.request_animation_frame = d.request_animation_frame
+if side2.system then
+    ui.set_cursor = side2.system.set_cursor
+    ui.zoom = side2.system.zoom
+    ui.font_size = side2.system.font_size
+    ui.after = side2.system.after
+    ui.reload = side2.system.reload
+    ui.daemon_reload = side2.system.daemon_reload
+    ui.cwd = side2.system.cwd
+end
 
 local function window(id)
     windows[id] = windows[id] or {panes={}, hits={}, x=-1, y=-1}
     return windows[id]
 end
-local function inside(r,x,y)
-    return x>=r.x and x<r.x+r.w and y>=r.y and y<r.y+r.h
+local function inside(r, x, y)
+    return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h
 end
 local function load_module(path)
     local chunk, err = loadfile(path)
-    if not chunk then return {error=err} end
+    if not chunk then return {error = err} end
     local ok, mod = pcall(chunk)
-    if not ok then return {error=tostring(mod)} end
-    if type(mod)~="table" or type(mod.draw)~="function" then return {error="Pane needs draw(state, ctx, rect)"} end
+    if not ok then return {error = tostring(mod)} end
+    if type(mod) ~= "table" or type(mod.draw) ~= "function" then
+        return {error = "Pane needs draw(state, ctx, rect)"}
+    end
     return mod
 end
 local function invoke(p, name, ...)
     local fn = modules[p.path][name]
     if not fn or p.error then return end
     local ok, result = pcall(fn, p.state, ...)
-    if not ok then p.error=tostring(result); return end
+    if not ok then p.error = tostring(result); return end
     return result
 end
-function ui.state(name) local p=current and current.panes[name];return p and p.state end
-function ui.hit(id,x,y,w,h)
-    local cx,cy,cw,ch=d.clip()
-    local key=(scope or "").."/"..tostring(id)
-    local r={x=math.max(cx,x),y=math.max(cy,y),key=key}
-    r.w=math.min(cx+cw,x+w)-r.x
-    r.h=math.min(cy+ch,y+h)-r.y
-    current.hits[#current.hits+1]=r
-    local clicked=current.clicked==key
-    if clicked then current.clicked=nil end
-    return {hovered=inside(r,current.x,current.y),pressed=current.pressed==key,clicked=clicked}
+
+function ui.load(relpath)
+    if helpers[relpath] ~= nil then return helpers[relpath] end
+    local full = relpath:sub(1, 1) == "/" and relpath or (SIDE2_UI_DIR .. "/" .. relpath)
+    local chunk, err = loadfile(full)
+    if not chunk then error(err) end
+    local mod = chunk()
+    helpers[relpath] = mod
+    return mod
 end
-function ui.mount(name,r,path)
-    path=path or SIDE2_UI_DIR.."/panes/"..name..".lua"
-    local p=current.panes[name]
+
+function ui.state(name)
+    local p = current and current.panes[name]
+    return p and p.state
+end
+
+function ui.mouse()
+    if not current then return -1, -1 end
+    return current.x or -1, current.y or -1
+end
+
+function ui.capture(id)
+    if not current then return end
+    current.captured = id
+    current.capture_scope = scope
+end
+
+function ui.release_capture()
+    if not current then return end
+    current.captured = nil
+    current.capture_scope = nil
+end
+
+function ui.captured()
+    return current and current.captured
+end
+
+function ui.hit(id, x, y, w, h)
+    local cx, cy, cw, ch = d.clip()
+    local key = (scope or "") .. "/" .. tostring(id)
+    local r = {x = math.max(cx, x), y = math.max(cy, y), key = key}
+    r.w = math.min(cx + cw, x + w) - r.x
+    r.h = math.min(cy + ch, y + h) - r.y
+    current.hits[#current.hits + 1] = r
+    local clicked = current.clicked == key
+    local rclicked = current.rclicked == key
+    local dbl = current.dblclicked == key
+    if clicked then current.clicked = nil end
+    if rclicked then current.rclicked = nil end
+    if dbl then current.dblclicked = nil end
+    local hov = r.w > 0 and r.h > 0 and inside(r, current.x, current.y)
+    return {
+        hovered = hov,
+        pressed = current.pressed == key,
+        clicked = clicked,
+        right_clicked = rclicked,
+        double_clicked = dbl,
+    }
+end
+
+function ui.mount(name, r, path)
+    path = path or SIDE2_UI_DIR .. "/panes/" .. name .. ".lua"
+    local p = current.panes[name]
     if not p then
-        modules[path]=modules[path] or load_module(path)
-        p={path=path,state={},error=modules[path].error}
-        current.panes[name]=p
-        invoke(p,"init")
+        modules[path] = modules[path] or load_module(path)
+        p = {name = name, path = path, state = {}, error = modules[path].error}
+        current.panes[name] = p
+        invoke(p, "init")
     end
-    current.order[#current.order+1]=p
-    p.rect=r
-    local _,_,_,_,depth=d.clip()
-    d.push_clip(r.x,r.y,r.w,r.h)
-    local parent=scope
-    scope=name
-    local before=d.shader_scope()
-    invoke(p,"draw",d,r)
-    while d.shader_scope()>before do d.pop_shader() end
-    scope=parent
+    current.order[#current.order + 1] = p
+    p.rect = r
+    local _, _, _, _, depth = d.clip()
+    d.push_clip(r.x, r.y, r.w, r.h)
+    local parent = scope
+    scope = name
+    local before = d.shader_scope()
+    invoke(p, "draw", d, r)
+    while d.shader_scope() > before do d.pop_shader() end
+    scope = parent
     d.restore_clip(depth)
     if p.error then
-        d.push_clip(r.x,r.y,r.w,r.h)
-        d.rect(r.x,r.y,r.w,r.h,0x792f3cff,4)
-        d.text(r.x+5,r.y+2,name.."  "..p.error,0xffffffff)
+        d.push_clip(r.x, r.y, r.w, r.h)
+        d.rect(r.x, r.y, r.w, r.h, 0x792f3cff, 4)
+        d.text(r.x + 5, r.y + 2, name .. "  " .. p.error, 0xffffffff)
         d.pop_clip()
     end
-    return p.state,p.error
+    return p.state, p.error
 end
+
+local function load_commands_and_user_overlay()
+    helpers = {}
+    local cmd_path = SIDE2_UI_DIR .. "/commands.lua"
+    local f = io.open(cmd_path, "r")
+    if f then
+        f:close()
+        pcall(function() ui.load("commands.lua") end)
+    end
+    local ui_path = SIDE2_UI_PATH or ""
+    if not os.getenv("SIDE2_NO_USER_CONFIG") and ui_path:match("lua/ui/init%.lua$") then
+        local home = os.getenv("HOME")
+        if home and home ~= "" then
+            local user_init = home .. "/.config/side2/init.lua"
+            local uf = io.open(user_init, "r")
+            if uf then
+                uf:close()
+                local chunk, err = loadfile(user_init)
+                if chunk then
+                    local ok, rerr = pcall(chunk, side2)
+                    if not ok then
+                        side2._user_config_error = tostring(rerr)
+                    else
+                        side2._user_config_error = nil
+                    end
+                else
+                    side2._user_config_error = tostring(err)
+                end
+            end
+        end
+    end
+end
+
+load_commands_and_user_overlay()
+
 function side2_wrap(root)
-    local draw,event,reload=root.draw,root.on_event,root.on_reload
-    root.draw=function(s,w,h,id)
-        current=window(id);current.hits={};current.order={};scope=nil
-        for _,p in pairs(current.panes) do p.rect=nil end
-        draw(s,w,h,id)
-        current.clicked=nil
+    local draw, event, reload = root.draw, root.on_event, root.on_reload
+    root.draw = function(s, w, h, id)
+        current = window(id)
+        current.hits = {}
+        current.order = {}
+        scope = nil
+        for _, p in pairs(current.panes) do p.rect = nil end
+        draw(s, w, h, id)
+        current.clicked = nil
+        current.rclicked = nil
+        current.dblclicked = nil
     end
-    root.on_event=function(s,ev)
-        current=window(ev.window)
-        local pointer=ev.kind~="key" and ev.kind~="text"
+    root.on_event = function(s, ev)
+        current = window(ev.window)
+        local pointer = ev.kind ~= "key" and ev.kind ~= "text"
         if pointer then
-            current.x,current.y=ev.x,ev.y
+            current.x, current.y = ev.x, ev.y
             local target
-            for i=#current.hits,1,-1 do
-                if inside(current.hits[i],ev.x,ev.y) then target=current.hits[i].key;break end
+            for i = #current.hits, 1, -1 do
+                local h = current.hits[i]
+                if h.w > 0 and h.h > 0 and inside(h, ev.x, ev.y) then
+                    target = h.key
+                    break
+                end
             end
-            if ev.kind=="down" then current.pressed=target
-            elseif ev.kind=="up" then
-                if current.pressed==target then current.clicked=target end
-                current.pressed=nil
+            if ev.kind == "down" then
+                if (ev.button or 1) == 3 then
+                    current.rpressed = target
+                else
+                    current.pressed = target
+                end
+            elseif ev.kind == "up" then
+                if (ev.button or 1) == 3 then
+                    if current.rpressed == target then current.rclicked = target end
+                    current.rpressed = nil
+                else
+                    if current.pressed == target then
+                        current.clicked = target
+                        if (ev.clicks or 1) >= 2 then current.dblclicked = target end
+                    end
+                    current.pressed = nil
+                end
+            end
+            if current.captured then
+                local cap_scope = current.capture_scope
+                local handled = false
+                if cap_scope and current.panes[cap_scope] then
+                    handled = invoke(current.panes[cap_scope], "on_event", ev) and true or false
+                elseif event then
+                    handled = event(s, ev) and true or false
+                end
+                if ev.kind == "up" then
+                    current.captured = nil
+                    current.capture_scope = nil
+                end
+                if handled then return true end
             end
         end
-        for i=#(current.order or {}),1,-1 do
-            local p=current.order[i]
-            if p.rect and (not pointer or inside(p.rect,ev.x,ev.y)) and invoke(p,"on_event",ev) then return true end
+        for i = #(current.order or {}), 1, -1 do
+            local p = current.order[i]
+            if p.rect and (not pointer or inside(p.rect, ev.x, ev.y)) and invoke(p, "on_event", ev) then
+                return true
+            end
         end
-        return event and event(s,ev)
+        if event and event(s, ev) then return true end
+        if ev.kind == "key" and side2.keys and side2.keys.dispatch and not root.disable_key_dispatch then
+            if side2.keys.dispatch(ev, s) then return true end
+        end
+        return false
     end
-    root.on_reload=function(s)
-        for path in pairs(modules) do modules[path]=load_module(path) end
-        for _,w in pairs(windows) do
-            for _,p in pairs(w.panes) do p.error=modules[p.path].error;invoke(p,"on_reload") end
+    root.on_reload = function(s)
+        load_commands_and_user_overlay()
+        for path in pairs(modules) do modules[path] = load_module(path) end
+        for _, w in pairs(windows) do
+            for _, p in pairs(w.panes) do
+                p.error = modules[p.path].error
+                invoke(p, "on_reload")
+            end
         end
         if reload then reload(s) end
     end
-    local changed=root.on_windows
-    root.on_windows=function(s)
-        local alive={}
-        for _,id in ipairs(side2.window.list()) do alive[id]=true end
-        for id in pairs(windows) do if not alive[id] then windows[id]=nil end end
+    local changed = root.on_windows
+    root.on_windows = function(s)
+        local alive = {}
+        for _, id in ipairs(side2.window.list()) do alive[id] = true end
+        for id in pairs(windows) do if not alive[id] then windows[id] = nil end end
         if changed then changed(s) end
     end
     return root

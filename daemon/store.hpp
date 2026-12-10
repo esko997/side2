@@ -22,10 +22,13 @@ class Store {
   void snapshot(BufferSnapshot);
   void apply_edit(const BufferEdit &, BufferSnapshot);
   uint64_t next_id{1};
+  uint64_t next_space{1}, next_tab{1};
   LayoutSnapshot layout_;
+  WorkspaceState workspace_;
   std::map<BufferId, std::vector<ProposalCreated>> pending;
   uint64_t next_proposal{1};
   void shift(const BufferEdit &);
+  void save_workspace();
 
   void append(const Message &);
   void recover(int journal_fd);
@@ -58,5 +61,16 @@ public:
   void close_buffer(BufferId);
   const LayoutSnapshot &layout() const { return layout_; }
   void layout_set(const std::string &);
+  const WorkspaceState &workspace() const { return workspace_; }
+  SpaceState space_create(const SpaceCreate &);
+  SpaceState space_update(const SpaceUpdate &);
+  void space_delete(SpaceId);
+  const WorkspaceState &space_select(SpaceId);
+  TabState tab_create(const TabCreate &);
+  TabState tab_update(const TabUpdate &);
+  SpaceState tab_reorder(const TabReorder &);
+  void tab_close(TabId);
+  SpaceState tab_select(const TabSelect &);
+  bool register_terminal_session(const TerminalSessionRegister &);
 };
 } // namespace side2

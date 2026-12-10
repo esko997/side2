@@ -32,6 +32,7 @@ class Terminal {
 
 public:
   TerminalSummary summary;
+  bool attention{}, unread{};
   Fd master;
   pid_t pid{-1};
   Terminal(SessionId id, const TerminalCreate &, DaemonId,

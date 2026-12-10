@@ -145,46 +145,96 @@ uint32_t physical_key(SDL_Scancode s) {
 }
 } // namespace
 std::string cell_text(const Cell &c) { return utf8(c); }
-void Panes::editor(Scene &scene, Font &f, Rect box) {
-  editor_box = box;
-  scene.push(box);
-  const auto &b = ws.buffer;
-  if (last_drawn_buffer != b.buffer_id && !navigated) {
-    selection_start = selection_end = 0;
+namespace {
+size_t editor_offset_at(const BufferSnapshot &b, Font &f, Rect box, int top,
+                        int left_px, float x, float y) {
+  std::string_view s(b.text);
+  int target_line = top + std::max(0, int((y - box.y) / std::max(1, f.line)));
+  size_t offset = 0;
+  for (int i = 0; i < target_line && offset < s.size(); ++i) {
+    auto nl = s.find('\n', offset);
+    if (nl == s.npos) {
+      offset = s.size();
+      break;
+    }
+    offset = nl + 1;
   }
-  last_drawn_buffer = b.buffer_id;
-  navigated = false;
+  auto end = line_end(s, offset);
+  float rel_x = std::max(0.f, (x - box.x) + left_px);
+  size_t best = offset;
+  float best_dist = rel_x;
+  size_t cur = offset;
+  while (cur < end) {
+    auto n = next(s, cur);
+    float w = f.text(nullptr, 0, 0, expand(s.substr(offset, n - offset)), 0);
+    float d = std::abs(w - rel_x);
+    if (d <= best_dist) {
+      best_dist = d;
+      best = n;
+    } else if (w > rel_x) {
+      break;
+    }
+    cur = n;
+  }
+  return best;
+}
+bool word_char(unsigned char c) {
+  return std::isalnum(c) || c == '_' || c >= 128;
+}
+} // namespace
+void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
+  auto &ws = *ws_ptr;
+  bool active = !id.value || id == ws.buffer.buffer_id;
+  const BufferSnapshot *ptr = active ? &ws.buffer : ws.buffer_for(id);
+  if (!ptr || !ptr->buffer_id.value)
+    return;
+  const auto &b = *ptr;
+  mounted.push_back({PaneKind::Editor, {}, b.buffer_id, box});
+  if (active)
+    editor_box = box;
+  scene.push(box);
+  if (active) {
+    if (last_drawn_buffer != b.buffer_id && !navigated)
+      selection_start = selection_end = 0;
+    last_drawn_buffer = b.buffer_id;
+    navigated = false;
+  }
   auto s = std::string_view(b.text);
   size_t cursor = std::min<size_t>(b.cursor_byte_offset, s.size());
   int caret_line = std::count(s.begin(), s.begin() + cursor, '\n');
+  int total_lines = 1 + int(std::count(s.begin(), s.end(), '\n'));
   int visible = std::max(1, int(box.h) / f.line);
+  int top = active ? editor_top : std::max(0, caret_line - visible / 2);
+  int left_px = active ? editor_left : 0;
   float cx = f.text(
       nullptr, 0, 0,
       expand(s.substr(line_start(s, cursor), cursor - line_start(s, cursor))),
       0);
-  if (follow) {
+  if (active && follow) {
     editor_top = std::clamp(editor_top, std::max(0, caret_line - visible + 1),
                             caret_line);
     editor_left =
         std::max(0, int(std::clamp<float>(
                         editor_left, cx - std::max(1.f, box.w - f.cell), cx)));
+    top = editor_top;
+    left_px = editor_left;
   }
   size_t offset = 0;
-  for (int i = 0; i < editor_top && offset < s.size(); ++i)
+  for (int i = 0; i < top && offset < s.size(); ++i)
     offset = std::min(s.size(), line_end(s, offset) + 1);
-  if (highlights.buffer_id != b.buffer_id ||
-      highlights.buffer_rev != b.buffer_rev || highlight_top != editor_top ||
-      highlight_count != visible + 1) {
+  if (active && (highlights.buffer_id != b.buffer_id ||
+                 highlights.buffer_rev != b.buffer_rev ||
+                 highlight_top != top || highlight_count != visible + 1)) {
     auto requested = b.buffer_rev;
     auto result = std::get<BufferHighlights>(ws.request(BufferHighlightsRead{
-        b.buffer_id, uint32_t(editor_top), uint32_t(visible + 1)}));
+        b.buffer_id, uint32_t(top), uint32_t(visible + 1)}));
     if (result.buffer_rev != requested || requested != b.buffer_rev)
       return scene.pop();
     highlights = std::move(result);
-    highlight_top = editor_top;
+    highlight_top = top;
     highlight_count = visible + 1;
   }
-  auto span = highlights.spans.begin();
+  auto span = active ? highlights.spans.begin() : highlights.spans.end();
   int extra_rows = 0;
   for (int row = 0; row + extra_rows <= visible; ++row) {
     auto end = line_end(s, offset);
@@ -192,31 +242,33 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
     auto virtual_line = [&](std::string_view text, Tint bg, Tint fg) {
       if (y < box.y + box.h) {
         scene.rect({box.x, y, box.w, float(f.line)}, bg);
-        f.text(&scene, box.x - editor_left, y, text, fg);
+        f.text(&scene, box.x - left_px, y, text, fg);
       }
       y += f.line;
       ++extra_rows;
     };
-    for (const auto &proposal : ws.proposals.proposals)
-      for (const auto &h : proposal.hunks) {
-        if (h.start_byte >= offset && h.start_byte <= end) {
-          virtual_line("[proposal: " + proposal.label +
-                           "]  Space ha: accept   Space hr: reject",
-                       0x303e48ff, 0xcad8dfff);
-          std::string_view replacement = h.replacement_utf8;
-          while (!replacement.empty() && y < box.y + box.h) {
-            auto nl = replacement.find('\n');
-            virtual_line(expand(replacement.substr(0, nl)), 0x274038ff,
-                         0xa7dec5ff);
-            if (nl == replacement.npos)
-              break;
-            replacement.remove_prefix(nl + 1);
+    if (active) {
+      for (const auto &proposal : ws.proposals.proposals)
+        for (const auto &h : proposal.hunks) {
+          if (h.start_byte >= offset && h.start_byte <= end) {
+            virtual_line("[proposal: " + proposal.label +
+                             "]  Space ha: accept   Space hr: reject",
+                         0x303e48ff, 0xcad8dfff);
+            std::string_view replacement = h.replacement_utf8;
+            while (!replacement.empty() && y < box.y + box.h) {
+              auto nl = replacement.find('\n');
+              virtual_line(expand(replacement.substr(0, nl)), 0x274038ff,
+                           0xa7dec5ff);
+              if (nl == replacement.npos)
+                break;
+              replacement.remove_prefix(nl + 1);
+            }
           }
+          if (h.start_byte <= end && h.end_byte > offset &&
+              h.start_byte != h.end_byte)
+            scene.rect({box.x, y, box.w, float(f.line)}, 0x492f37ff);
         }
-        if (h.start_byte <= end && h.end_byte > offset &&
-            h.start_byte != h.end_byte)
-          scene.rect({box.x, y, box.w, float(f.line)}, 0x492f37ff);
-      }
+    }
     if (selection_buffer == b.buffer_id && selection_start <= end &&
         selection_end > offset && selection_end > selection_start) {
       auto width_to = [&](size_t p) {
@@ -227,7 +279,7 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
       float left = width_to(selection_start);
       float right =
           width_to(selection_end) + (selection_end > end ? f.cell : 0);
-      scene.rect({box.x - editor_left + left, y, right - left, float(f.line)},
+      scene.rect({box.x - left_px + left, y, right - left, float(f.line)},
                  0x39546bff);
     }
     auto line_text = expand(s.substr(offset, end - offset));
@@ -253,51 +305,88 @@ void Panes::editor(Scene &scene, Font &f, Rect box) {
         i = n;
       }
     }
-    f.text(&scene, box.x - editor_left, y, line_text, ink, false, false, 0,
+    f.text(&scene, box.x - left_px, y, line_text, ink, false, false, 0,
            colors.empty() ? nullptr : &colors);
-    for (const auto &a : ws.annotations.items)
-      if (a.line == unsigned(editor_top + row + 1)) {
-        float width =
-            std::min(box.w * .48f, f.text(nullptr, 0, 0, a.text, 0) + 12);
-        scene.rect({box.x + box.w - width, y, width, float(f.line)}, 0x344a50ff,
-                   3);
-        scene.push({box.x + box.w - width, y, width, float(f.line)});
-        f.text(&scene, box.x + box.w - width + 5, y, a.text, 0xb3dedcff);
-        scene.pop();
-      }
-    unsigned line_number = editor_top + row + 1;
-    for (auto &diag : ws.diagnostics.items)
-      if (diag.line <= line_number && diag.end_line >= line_number) {
-        auto xpos = [&](uint32_t col) {
-          size_t p = offset;
-          for (uint32_t i = 1; i < col && p < end; ++i)
-            p = next(s, p);
-          return f.text(nullptr, 0, 0, expand(s.substr(offset, p - offset)), 0);
-        };
-        float left = diag.line == line_number ? xpos(diag.col) : 0,
-              right = diag.end_line == line_number ? xpos(diag.end_col)
-                                                   : xpos(UINT32_MAX);
-        scene.rect({box.x - editor_left + left, y + f.line - 2,
-                    std::max(2.f, right - left), 1.5f},
-                   diag.severity == 1 ? 0xe89b9bff : 0xe4c084ff);
-      }
-    if (ws.focus == "editor" && caret_line == row + editor_top)
-      scene.rect({box.x + cx - editor_left, y, 2, float(f.line)}, 0x89d6baff);
+    if (active) {
+      for (const auto &a : ws.annotations.items)
+        if (a.line == unsigned(top + row + 1)) {
+          float width =
+              std::min(box.w * .48f, f.text(nullptr, 0, 0, a.text, 0) + 12);
+          scene.rect({box.x + box.w - width, y, width, float(f.line)},
+                     0x344a50ff, 3);
+          scene.push({box.x + box.w - width, y, width, float(f.line)});
+          f.text(&scene, box.x + box.w - width + 5, y, a.text, 0xb3dedcff);
+          scene.pop();
+        }
+      unsigned line_number = top + row + 1;
+      for (auto &diag : ws.diagnostics.items)
+        if (diag.line <= line_number && diag.end_line >= line_number) {
+          auto xpos = [&](uint32_t col) {
+            size_t p = offset;
+            for (uint32_t i = 1; i < col && p < end; ++i)
+              p = next(s, p);
+            return f.text(nullptr, 0, 0, expand(s.substr(offset, p - offset)),
+                          0);
+          };
+          float left = diag.line == line_number ? xpos(diag.col) : 0,
+                right = diag.end_line == line_number ? xpos(diag.end_col)
+                                                     : xpos(UINT32_MAX);
+          scene.rect({box.x - left_px + left, y + f.line - 2,
+                      std::max(2.f, right - left), 1.5f},
+                     diag.severity == 1 ? 0xe89b9bff : 0xe4c084ff);
+        }
+    }
+    if (active && ws.focus == "editor" && caret_line == row + top)
+      scene.rect({box.x + cx - left_px, y, 2, float(f.line)}, 0x89d6baff);
     if (end == s.size())
       break;
     offset = end + 1;
   }
+  if (total_lines > visible && box.w > 12 && box.h > 20) {
+    float frac = std::clamp(float(visible) / float(total_lines), 0.08f, 1.f);
+    float thumb_h = std::max(18.f, box.h * frac);
+    float scroll_frac =
+        float(top) / float(std::max(1, total_lines - visible));
+    float thumb_y = box.y + (box.h - thumb_h) * std::clamp(scroll_frac, 0.f, 1.f);
+    scene.rect({box.x + box.w - 4, thumb_y, 3, thumb_h}, 0x5c707c88, 1.5f);
+  }
   scene.pop();
 }
-void Panes::terminal(Scene &scene, Font &f, Rect box) {
-  terminal_box = box;
+void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
+  auto &ws = *ws_ptr;
+  bool active = !id.value || id == ws.screen.session_id;
+  const TerminalFrame *ptr = active ? &ws.screen : ws.screen_for(id);
+  if (!ptr || !ptr->session_id.value)
+    return;
+  const auto &t = *ptr;
+  mounted.push_back({PaneKind::Terminal, t.session_id, {}, box});
+  if (active)
+    terminal_box = box;
   scene.push(box);
-  auto &t = ws.screen;
   if (drives_size)
-    ws.resize(int(box.w) / f.cell, int(box.h) / f.line, f.cell, f.line);
+    ws.resize_session(t.session_id, int(box.w) / f.cell, int(box.h) / f.line,
+                      f.cell, f.line);
+  int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
+  bool has_sel = term_sel_valid && term_sel_session == t.session_id &&
+                 (term_sel_ax != term_sel_bx || term_sel_ay != term_sel_by);
+  if (has_sel) {
+    if (term_sel_ay < term_sel_by ||
+        (term_sel_ay == term_sel_by && term_sel_ax <= term_sel_bx)) {
+      sx0 = term_sel_ax;
+      sy0 = term_sel_ay;
+      sx1 = term_sel_bx;
+      sy1 = term_sel_by;
+    } else {
+      sx0 = term_sel_bx;
+      sy0 = term_sel_by;
+      sx1 = term_sel_ax;
+      sy1 = term_sel_ay;
+    }
+  }
   int out = 0;
   auto draw = [&](const Row &row) {
-    float y = box.y + out++ * f.line;
+    int row_idx = out++;
+    float y = box.y + row_idx * f.line;
     for (size_t i = 0; i < row.cells.size(); ++i) {
       auto &c = row.cells[i];
       float x = box.x + i * f.cell;
@@ -306,6 +395,12 @@ void Panes::terminal(Scene &scene, Font &f, Rect box) {
         std::swap(fg, bg);
       if (bg != 0x11161bff)
         scene.rect({x, y, float(f.cell), float(f.line)}, bg);
+      if (has_sel && row_idx >= sy0 && row_idx <= sy1) {
+        int c0 = row_idx == sy0 ? sx0 : 0;
+        int c1 = row_idx == sy1 ? sx1 : int(row.cells.size()) - 1;
+        if (int(i) >= c0 && int(i) <= c1)
+          scene.rect({x, y, float(f.cell), float(f.line)}, 0x94dec344);
+      }
     }
     for (size_t i = 0; i < row.cells.size(); ++i) {
       auto &c = row.cells[i];
@@ -326,14 +421,20 @@ void Panes::terminal(Scene &scene, Font &f, Rect box) {
         scene.rect({x, y + f.ascent / 2, width, 1}, fg);
     }
   };
-  for (auto &r : ws.history)
-    draw(r);
+  if (active)
+    for (auto &r : ws.history)
+      draw(r);
   for (auto &r : t.changed) {
     if (out >= t.rows)
       break;
     draw(r);
   }
-  if (!ws.scroll && t.cursor.visible && ws.focus == "terminal") {
+  if (active && ws.scroll > 0 && box.w > 12 && box.h > 20) {
+    scene.rect({box.x + box.w - 4, box.y + 4, 3, std::min(32.f, box.h * 0.25f)},
+               0x94dec399, 1.5f);
+  }
+  if ((!active || !ws.scroll) && t.cursor.visible &&
+      (!active || ws.focus == "terminal")) {
     Rect caret{box.x + t.cursor.x * f.cell, box.y + t.cursor.y * f.line,
                float(f.cell), float(f.line)};
     if (t.cursor.style == 0)
@@ -342,17 +443,180 @@ void Panes::terminal(Scene &scene, Font &f, Rect box) {
       caret.y += caret.h - 2;
       caret.h = 2;
     }
-    if (t.cursor.style == 3) {
-      scene.rect({caret.x, caret.y, caret.w, 1}, 0x91e8c3ff);
-      scene.rect({caret.x, caret.y + caret.h - 1, caret.w, 1}, 0x91e8c3ff);
-      scene.rect({caret.x, caret.y, 1, caret.h}, 0x91e8c3ff);
-      scene.rect({caret.x + caret.w - 1, caret.y, 1, caret.h}, 0x91e8c3ff);
+    Tint caret_tint = active ? (t.cursor.style == 1 ? 0x91e8c366 : 0x91e8c3ff)
+                             : 0x91e8c333;
+    if (t.cursor.style == 3 || !active) {
+      scene.rect({caret.x, caret.y, caret.w, 1}, caret_tint);
+      scene.rect({caret.x, caret.y + caret.h - 1, caret.w, 1}, caret_tint);
+      scene.rect({caret.x, caret.y, 1, caret.h}, caret_tint);
+      scene.rect({caret.x + caret.w - 1, caret.y, 1, caret.h}, caret_tint);
     } else
-      scene.rect(caret, t.cursor.style == 1 ? 0x91e8c366 : 0x91e8c3ff);
+      scene.rect(caret, caret_tint);
   }
   scene.pop();
 }
+bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
+  auto &ws = *ws_ptr;
+  dragging_editor = dragging_terminal = false;
+  for (auto it = mounted.rbegin(); it != mounted.rend(); ++it) {
+    if (!it->box.contains(x, y))
+      continue;
+    if (it->kind == PaneKind::Editor) {
+      if (it->buffer_id != ws.buffer.buffer_id)
+        ws.open(it->buffer_id);
+      ws.focus = "editor";
+      size_t pos = editor_offset_at(ws.buffer, f, it->box, editor_top,
+                                    editor_left, x, y);
+      if (clicks >= 2 && !ws.buffer.text.empty()) {
+        size_t a = pos, b = pos;
+        const auto &t = ws.buffer.text;
+        while (a > 0 && word_char((unsigned char)t[a - 1]))
+          --a;
+        while (b < t.size() && word_char((unsigned char)t[b]))
+          ++b;
+        selection_buffer = ws.buffer.buffer_id;
+        selection_start = a;
+        selection_end = b;
+        if (b != ws.buffer.cursor_byte_offset)
+          ws.edit(b, b, {}, b);
+      } else {
+        selection_buffer = ws.buffer.buffer_id;
+        selection_start = selection_end = drag_anchor = pos;
+        dragging_editor = true;
+        if (pos != ws.buffer.cursor_byte_offset)
+          ws.edit(pos, pos, {}, pos);
+      }
+      term_sel_valid = false;
+      follow = true;
+      return true;
+    }
+    if (it->kind == PaneKind::Terminal) {
+      if (it->session_id != ws.screen.session_id)
+        ws.terminal(it->session_id);
+      else
+        ws.clear_flags(it->session_id);
+      ws.focus = "terminal";
+      int col = std::max(0, int((x - it->box.x) / std::max(1, f.cell)));
+      int row = std::max(0, int((y - it->box.y) / std::max(1, f.line)));
+      term_sel_session = it->session_id;
+      term_sel_ax = term_sel_bx = col;
+      term_sel_ay = term_sel_by = row;
+      term_sel_valid = true;
+      dragging_terminal = true;
+      return true;
+    }
+  }
+  return false;
+}
+bool Panes::pointer_move(float x, float y, Font &f) {
+  auto &ws = *ws_ptr;
+  if (dragging_editor) {
+    size_t pos = editor_offset_at(ws.buffer, f, editor_box, editor_top,
+                                  editor_left, x, y);
+    selection_buffer = ws.buffer.buffer_id;
+    selection_start = std::min(drag_anchor, pos);
+    selection_end = std::max(drag_anchor, pos);
+    if (pos != ws.buffer.cursor_byte_offset)
+      ws.edit(pos, pos, {}, pos);
+    return true;
+  }
+  if (dragging_terminal) {
+    int col = std::max(0, int((x - terminal_box.x) / std::max(1, f.cell)));
+    int row = std::max(0, int((y - terminal_box.y) / std::max(1, f.line)));
+    term_sel_bx = col;
+    term_sel_by = row;
+    return true;
+  }
+  return false;
+}
+void Panes::pointer_up() {
+  dragging_editor = false;
+  dragging_terminal = false;
+}
+bool Panes::copy_selection() {
+  auto &ws = *ws_ptr;
+  if (ws.focus == "terminal" && term_sel_valid &&
+      term_sel_session == ws.screen.session_id &&
+      (term_sel_ax != term_sel_bx || term_sel_ay != term_sel_by)) {
+    int sx0 = term_sel_ax, sy0 = term_sel_ay, sx1 = term_sel_bx,
+        sy1 = term_sel_by;
+    if (sy0 > sy1 || (sy0 == sy1 && sx0 > sx1)) {
+      std::swap(sx0, sx1);
+      std::swap(sy0, sy1);
+    }
+    std::vector<const Row *> vis;
+    for (auto &r : ws.history)
+      vis.push_back(&r);
+    for (auto &r : ws.screen.changed)
+      if (int(vis.size()) < ws.screen.rows)
+        vis.push_back(&r);
+    std::string out;
+    for (int r = sy0; r <= sy1 && r < int(vis.size()); ++r) {
+      if (r > sy0)
+        out += '\n';
+      const auto &cells = vis[r]->cells;
+      int c0 = std::clamp(r == sy0 ? sx0 : 0, 0, int(cells.size()));
+      int c1 = std::clamp(r == sy1 ? sx1 + 1 : int(cells.size()), c0,
+                          int(cells.size()));
+      std::string line;
+      for (int c = c0; c < c1; ++c) {
+        if (cells[c].wide >= 2)
+          continue;
+        line += cells[c].grapheme.empty() ? " " : utf8(cells[c]);
+      }
+      while (!line.empty() && line.back() == ' ')
+        line.pop_back();
+      out += line;
+    }
+    if (!out.empty()) {
+      SDL_SetClipboardText(out.c_str());
+      term_sel_valid = false;
+      return true;
+    }
+    return false;
+  }
+  if (ws.focus == "editor" && selection_buffer == ws.buffer.buffer_id &&
+      selection_end > selection_start &&
+      selection_end <= ws.buffer.text.size()) {
+    auto slice =
+        ws.buffer.text.substr(selection_start, selection_end - selection_start);
+    SDL_SetClipboardText(slice.c_str());
+    return true;
+  }
+  return false;
+}
+bool Panes::paste_clipboard() {
+  auto &ws = *ws_ptr;
+  char *clip = SDL_GetClipboardText();
+  if (!clip)
+    return false;
+  std::string data(clip);
+  SDL_free(clip);
+  if (data.empty())
+    return false;
+  if (ws.focus == "terminal") {
+    if (!ws.terminal_exited && ws.screen.session_id.value)
+      ws.request(TerminalInputBytes{ws.screen.session_id, data});
+    return true;
+  }
+  if (save_prompt) {
+    filename += data;
+    return true;
+  }
+  size_t a = ws.buffer.cursor_byte_offset, b = a;
+  if (selection_buffer == ws.buffer.buffer_id &&
+      selection_end > selection_start &&
+      selection_end <= ws.buffer.text.size()) {
+    a = selection_start;
+    b = selection_end;
+    selection_start = selection_end = 0;
+  }
+  ws.edit(a, b, data, a + data.size());
+  follow = true;
+  return true;
+}
 void Panes::text(std::string_view value) {
+  auto &ws = *ws_ptr;
   if (save_prompt) {
     filename += value;
     return;
@@ -366,6 +630,7 @@ void Panes::text(std::string_view value) {
   follow = true;
 }
 void Panes::key(const SDL_KeyboardEvent &k) {
+  auto &ws = *ws_ptr;
   auto code = k.scancode;
   auto ctrl = k.mod & SDL_KMOD_CTRL;
   if (save_prompt) {
@@ -453,6 +718,7 @@ void Panes::key(const SDL_KeyboardEvent &k) {
   follow = true;
 }
 void Panes::wheel(float x, float y, int lines) {
+  auto &ws = *ws_ptr;
   if (terminal_box.contains(x, y))
     ws.scroll_terminal(lines);
   else if (editor_box.contains(x, y)) {

@@ -112,7 +112,15 @@ Json builtin_specs() {
        schema(
            "side2_terminal_read",
            "Read recent terminal output when enabled by the daemon operator.",
-           {{"session_id", num}, {"max_rows", num}}, {"session_id"})});
+           {{"session_id", num}, {"max_rows", num}}, {"session_id"}),
+       schema("side2_register_session",
+              "Register an agent harness session/conversation ID on a SIDE2 "
+              "terminal tab for crash/reboot resume.",
+              {{"session_id", num},
+               {"harness", str},
+               {"external_session_id", str},
+               {"cwd", str}},
+              {"harness", "external_session_id"})});
 }
 } // namespace
 Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, std::string file)
@@ -329,6 +337,17 @@ Json Mcp::tool(const std::string &name, const Json &a) {
             {"visible_lines", visible},
             {"scrollback", scroll},
             {"blocks", blocks}};
+  }
+  if (name == "side2_register_session") {
+    SessionId sid{a.value("session_id", context.session_id.value)};
+    if (!sid.value)
+      throw Problem(ErrorCode::Invalid, "missing session_id");
+    call(TerminalSessionRegister{sid, a.at("harness"),
+                                 a.at("external_session_id"),
+                                 a.value("cwd", std::string())});
+    return {{"session_id", sid.value},
+            {"harness", a.at("harness")},
+            {"external_session_id", a.at("external_session_id")}};
   }
   return lua.call(false, name, a);
 }
