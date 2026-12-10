@@ -154,6 +154,49 @@ local function register_shell_commands(s)
             end
         end,
     })
+    C.register("view.results_toggle", {
+        title = "Toggle Project Results Panel",
+        category = "View",
+        shortcut = "Alt+R",
+        run = function() s.results_open = not s.results_open end,
+    })
+    C.register("view.results_open", {
+        title = "Open Project Results Panel",
+        category = "View",
+        run = function() s.results_open = true end,
+    })
+    C.register("results.next", {
+        title = "Next Result / Diagnostic",
+        category = "Navigation",
+        shortcut = "F8",
+        run = function()
+            s.results_open = true
+            local rs = ui.state("results")
+            if rs then ui.load("panes/results.lua").step(rs, 1) end
+        end,
+    })
+    C.register("results.prev", {
+        title = "Previous Result / Diagnostic",
+        category = "Navigation",
+        shortcut = "Shift+F8",
+        run = function()
+            s.results_open = true
+            local rs = ui.state("results")
+            if rs then ui.load("panes/results.lua").step(rs, -1) end
+        end,
+    })
+    C.register("view.task_review_toggle", {
+        title = "Toggle Agent Task Review Workspace",
+        category = "Agents",
+        shortcut = "Alt+T",
+        run = function()
+            local tr = ui.state("task_review")
+            if tr then
+                local mod = ui.load("panes/task_review.lua")
+                mod.toggle(tr)
+            end
+        end,
+    })
     side2.keys.bind("Ctrl+Shift+Space", "view.overview_toggle")
     C.register("space.new", {
         title = "New Space…",
@@ -560,8 +603,14 @@ return {
         local tb = ui.mount("tabbar", {x = main_x, y = 0, w = main_w, h = tabbar_h})
         if tb then tb.zoomed = s.zoomed end
 
-        -- Active Space / Tab SplitTree Body
-        local content_r = {x = main_x, y = tabbar_h, w = main_w, h = math.max(1, body_h - tabbar_h)}
+        -- Active Space / Tab SplitTree Body (+ optional docked Project Results panel)
+        local results_h = s.results_open and math.max(140, math.min(260, math.floor(body_h * 0.30))) or 0
+        local content_r = {
+            x = main_x,
+            y = tabbar_h,
+            w = main_w,
+            h = math.max(1, body_h - tabbar_h - results_h),
+        }
         local _, active_sp, active_tab = active_space_and_tab()
         local alive_set = {}
         for _, sum in ipairs(api.summaries() or {}) do
@@ -586,6 +635,17 @@ return {
             if btn.clicked and active_sp then
                 templates.spawn_tab("dev-split", active_sp)
             end
+        end
+
+        -- Mount docked Project Results panel when open
+        if s.results_open and results_h > 0 then
+            local rs = ui.mount("results", {
+                x = main_x,
+                y = tabbar_h + content_r.h,
+                w = main_w,
+                h = results_h,
+            })
+            if rs then rs.on_close = function() s.results_open = false end end
         end
 
         -- Mount LSP popup over first visible editor pane
@@ -621,6 +681,7 @@ return {
         ui.mount("palette", {x = 0, y = 0, w = w, h = h})
         ui.mount("overview", {x = 0, y = 0, w = w, h = h})
         ui.mount("inbox", {x = 0, y = 0, w = w, h = h})
+        ui.mount("task_review", {x = 0, y = 0, w = w, h = h})
         ui.mount("settings", {x = 0, y = 0, w = w, h = h})
         ui.mount("question", {x = 0, y = 0, w = w, h = h})
         ui.mount("inspector", {x = 0, y = 0, w = w, h = h})

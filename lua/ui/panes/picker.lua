@@ -63,6 +63,16 @@ return {
                 s.index = math.min(#s.items, s.index + 1)
             elseif e.key == "Up" or (e.ctrl and e.key == "P") then
                 s.index = math.max(1, s.index - 1)
+            elseif e.key == "Return" and e.ctrl then
+                if side2.commands and side2.commands.run then
+                    local res_state = side2.ui.state("results")
+                    local mod = side2.ui.load("panes/results.lua")
+                    if res_state and mod and mod.set_search then
+                        mod.set_search(res_state, s.query, s.items)
+                    end
+                    side2.commands.run("view.results_open")
+                end
+                s.mode = nil
             elseif e.key == "Return" then
                 activate(s)
             end
@@ -81,7 +91,7 @@ return {
         d.border(x, y, w, h, 0x1c232bff, 8, 1, 0x32404aff)
         d.push_clip(x + 6, y + 4, w - 12, h - 8)
         local host_lbl = (side2.hosts and side2.hosts.active_label and side2.hosts.active_label()) or "Local"
-        local header = ("%s · %d   (%s · %s)"):format(s.mode, #s.items, host_lbl, s.root or ".")
+        local header = ("%s · %d   (%s · %s)   Ctrl+Enter -> Results"):format(s.mode, #s.items, host_lbl, s.root or ".")
         d.text(x + 12, y + 6, header, 0x94dec3ff)
         d.border(x + 8, y + line + 4, w - 16, line, 0x10151bff, 5, 1, 0x94dec3ff)
         d.text(x + 14, y + line + 7, s.query, 0xe5ecf0ff)

@@ -515,6 +515,8 @@ int binding(lua_State *l) {
           field("finish", h.end_byte);
           push(l, p.label);
           lua_setfield(l, -2, "label");
+          push(l, h.replacement_utf8);
+          lua_setfield(l, -2, "replacement");
           lua_rawseti(l, -2, ++i);
         }
       return 1;

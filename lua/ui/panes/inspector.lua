@@ -33,9 +33,9 @@ return {
             s.pinned_hit = info.hovered_hit
         end
 
-        local w = math.min(430, r.w - 24)
+        local w = math.min(440, r.w - 24)
         local errs = info.errors or {}
-        local h = lh * 6 + 68 + (#errs > 0 and (lh + 12) or 0)
+        local h = lh * 6 + 86 + (#errs > 0 and (lh + 12) or 0)
         local x = math.max(r.x + 8, r.x + r.w - w - 14)
         local y = math.max(r.y + 8, r.y + r.h - h - 14)
 

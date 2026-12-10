@@ -11,6 +11,7 @@ T.theme = {
     terminal_bg  = 0x0f1419ff,
     panel_bg     = 0x1c232bff,
     panel_border = 0x32404aff,
+    border_hi    = 0x3b4d5aff,
     hover_bg     = 0x222c35ff,
     active_bg    = 0x263440ff,
     input_bg     = 0x10151bff,
@@ -24,6 +25,7 @@ T.theme = {
     exited       = 0xd87676ff,
     recoverable  = 0xc39bfaff,
     ink          = 0xe5ecf0ff,
+    text         = 0xe5ecf0ff,
     muted        = 0x8c9ca8ff,
     dim          = 0x5d6d7aff,
     shadow       = 0x00000088,
@@ -116,6 +118,10 @@ function T.short_path(path)
 end
 
 function T.panel(r, bg, border, radius)
+    if type(bg) == "table" then
+        local o = bg
+        bg, border, radius = o.bg, o.border, o.radius
+    end
     d.border(r.x, r.y, r.w, r.h, bg or T.theme.panel_bg, radius or 8, 1, border or T.theme.panel_border)
 end
 

@@ -136,7 +136,10 @@ function ui.mount(name, r, path)
     end
     current.order[#current.order + 1] = p
     p.rect = r
-    if r.w > 0 and r.h > 0 and inside(r, current.x or -1, current.y or -1) and name ~= "inspector" then
+    local full_overlay = (r.x == 0 and r.y == 0 and r.w == (current.w or 0) and r.h == (current.h or 0))
+    local overlay_active = (p.state and (p.state.open or p.state.mode))
+    if r.w > 0 and r.h > 0 and inside(r, current.x or -1, current.y or -1)
+        and name ~= "inspector" and (not full_overlay or overlay_active) then
         current.hovered_pane = name
         current.hovered_path = path
     end
@@ -203,6 +206,7 @@ function side2_wrap(root)
     local draw, event, reload = root.draw, root.on_event, root.on_reload
     root.draw = function(s, w, h, id)
         current = window(id)
+        current.w, current.h = w, h
         current.hits = {}
         current.order = {}
         current.hovered_pane = nil
