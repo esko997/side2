@@ -26,25 +26,6 @@ size_t line_end(std::string_view s, size_t n) {
   auto p = s.find('\n', n);
   return p == s.npos ? s.size() : p;
 }
-size_t vertical(std::string_view s, size_t pos, bool down) {
-  size_t start = line_start(s, pos), dest = start, limit = line_end(s, pos),
-         count = 0;
-  for (size_t i = start; i < pos; i = next(s, i))
-    ++count;
-  if (down) {
-    if (limit == s.size())
-      return pos;
-    dest = limit + 1;
-  } else {
-    if (!start)
-      return pos;
-    dest = line_start(s, start - 1);
-  }
-  limit = line_end(s, dest);
-  while (count-- && dest < limit)
-    dest = next(s, dest);
-  return dest;
-}
 std::string expand(std::string_view s) {
   std::string out;
   int column = 0;
@@ -146,22 +127,15 @@ uint32_t physical_key(SDL_Scancode s) {
 } // namespace
 std::string cell_text(const Cell &c) { return utf8(c); }
 namespace {
-size_t editor_offset_at(const BufferSnapshot &b, Font &f, Rect box, int top,
-                        int left_px, float x, float y) {
+uint32_t mounted_line(const MountedView &view, Font &f, float y) {
+  int row = int((y - view.box.y) / std::max(1.f, f.line));
+  return view.rows[std::clamp(row, 0, int(view.rows.size()) - 1)];
+}
+size_t editor_offset_at(const BufferSnapshot &b, Font &f,
+                        const MountedView &view, size_t offset, float x) {
   std::string_view s(b.text);
-  int target_line =
-      top + std::max(0, int((y - box.y) / std::max(1.f, f.line)));
-  size_t offset = 0;
-  for (int i = 0; i < target_line && offset < s.size(); ++i) {
-    auto nl = s.find('\n', offset);
-    if (nl == s.npos) {
-      offset = s.size();
-      break;
-    }
-    offset = nl + 1;
-  }
   auto end = line_end(s, offset);
-  float rel_x = std::max(0.f, (x - box.x) + left_px);
+  float rel_x = std::max(0.f, x - view.box.x - view.gutter + view.left_px);
   size_t best = offset;
   float best_dist = rel_x;
   size_t cur = offset;
@@ -183,18 +157,161 @@ bool word_char(unsigned char c) {
   return std::isalnum(c) || c == '_' || c >= 128;
 }
 } // namespace
-void Panes::ensure_line_index(const BufferSnapshot &b) {
-  if (line_idx_buffer == b.buffer_id && line_idx_rev == b.buffer_rev &&
-      !line_starts.empty())
+uint32_t EditorFolds::line_at(size_t offset) const {
+  return uint32_t(std::upper_bound(starts.begin(), starts.end(), offset) -
+                  starts.begin() - 1);
+}
+int EditorFolds::row_at(uint32_t line) const {
+  return int(std::upper_bound(visible.begin(), visible.end(), line) -
+             visible.begin()) -
+         1;
+}
+void EditorFolds::project() {
+  visible.clear();
+  auto fold = closed.begin();
+  for (uint32_t line = 0; line < starts.size(); ++line) {
+    visible.push_back(line);
+    while (fold != closed.end() && *fold < line)
+      ++fold;
+    if (fold != closed.end() && *fold == line)
+      line = ranges.at(*fold++).end_line;
+  }
+}
+EditorFolds &Panes::folds_for(const BufferSnapshot &b) {
+  auto &f = fold_cache[b.buffer_id];
+  if (f.loaded && f.revision == b.buffer_rev && f.path == b.path)
+    return f;
+
+  BufferFolds data{b.buffer_id, b.buffer_rev, {}};
+  if (b.buffer_id.value && ws().welcome.version >= fold_server_revision)
+    data = std::get<BufferFolds>(ws().request(BufferFoldsRead{b.buffer_id}));
+  f.loaded = data.buffer_rev == b.buffer_rev;
+  f.revision = b.buffer_rev;
+  f.path = b.path;
+  // Keep headers anchored when edits insert/delete lines above them. A
+  // replaced header inside the edited span opens, even if its old line number
+  // now belongs to a different declaration.
+  std::vector<size_t> anchors;
+  if (f.folded_text) {
+    const auto &old = *f.folded_text;
+    size_t prefix = 0, suffix = 0, common = std::min(old.size(), b.text.size());
+    while (prefix < common && old[prefix] == b.text[prefix])
+      ++prefix;
+    while (suffix < common - prefix &&
+           old[old.size() - suffix - 1] == b.text[b.text.size() - suffix - 1])
+      ++suffix;
+    for (auto line : f.closed) {
+      auto start = f.starts[line];
+      if (start >= old.size() - suffix)
+        anchors.push_back(b.text.size() - (old.size() - start));
+      else if (line_end(old, start) <= prefix)
+        anchors.push_back(start);
+    }
+  }
+  f.starts.assign(1, 0);
+  for (size_t i = 0; i < b.text.size(); ++i)
+    if (b.text[i] == '\n')
+      f.starts.push_back(i + 1);
+  f.ranges.clear();
+  if (f.loaded)
+    for (auto r : data.ranges)
+      if (r.start_line < r.end_line && r.end_line < f.starts.size())
+        f.ranges.emplace(r.start_line, r);
+  f.closed.clear();
+  for (auto offset : anchors) {
+    auto line = f.line_at(offset);
+    if (f.starts[line] == offset && f.ranges.contains(line))
+      f.closed.insert(line);
+  }
+  if (f.closed.empty())
+    f.folded_text.reset();
+  else
+    f.folded_text = b.text;
+  f.project();
+  highlight_cache.erase(b.buffer_id);
+  return f;
+}
+void Panes::reveal_cursor() {
+  auto &b = ws().buffer;
+  auto &f = folds_for(b);
+  auto line = f.line_at(b.cursor_byte_offset);
+  if (f.visible[f.row_at(line)] == line)
     return;
-  line_starts.clear();
-  line_starts.push_back(0);
-  const auto &t = b.text;
-  for (size_t i = 0; i < t.size(); ++i)
-    if (t[i] == '\n')
-      line_starts.push_back(i + 1);
-  line_idx_buffer = b.buffer_id;
-  line_idx_rev = b.buffer_rev;
+  std::erase_if(f.closed, [&](auto start) {
+    return start < line && line <= f.ranges.at(start).end_line;
+  });
+  if (f.closed.empty())
+    f.folded_text.reset();
+  f.project();
+  highlight_cache.erase(b.buffer_id);
+}
+void Panes::finish_fold_change(EditorFolds &f) {
+  auto &b = ws().buffer;
+  if (f.closed.empty())
+    f.folded_text.reset();
+  else if (!f.folded_text)
+    f.folded_text = b.text;
+  f.project();
+  auto line = f.line_at(b.cursor_byte_offset);
+  auto header = f.visible[f.row_at(line)];
+  if (header != line)
+    ws().set_cursor(f.starts[header]);
+  highlight_cache.erase(b.buffer_id);
+}
+bool Panes::fold_toggle(std::optional<uint32_t> target,
+                        std::optional<bool> close) {
+  auto &b = ws().buffer;
+  auto &f = folds_for(b);
+  auto line = target.value_or(f.line_at(b.cursor_byte_offset));
+  if (line >= f.starts.size())
+    return false;
+  line = f.visible[f.row_at(line)];
+  for (auto it = f.ranges.upper_bound(line); it != f.ranges.begin();) {
+    auto &[start, range] = *--it;
+    if (range.end_line < line)
+      continue;
+    if (close.value_or(!f.closed.contains(start)))
+      f.closed.insert(start);
+    else
+      f.closed.erase(start);
+    finish_fold_change(f);
+    return true;
+  }
+  return false;
+}
+void Panes::fold_all(bool close) {
+  auto &f = folds_for(ws().buffer);
+  f.closed.clear();
+  if (close)
+    for (auto &[start, range] : f.ranges)
+      f.closed.insert(start);
+  finish_fold_change(f);
+}
+// Relative movement passes over a folded body. Explicit jumps use
+// reveal_cursor.
+size_t Panes::fold_motion(size_t from, size_t to) {
+  auto &b = ws().buffer;
+  auto &f = folds_for(b);
+  auto line = f.line_at(to);
+  auto row = f.row_at(line);
+  auto header = f.visible[row];
+  if (header == line)
+    return to;
+  if (to > from && row + 1 < int(f.visible.size()))
+    return f.starts[f.visible[row + 1]];
+  return line_end(b.text, f.starts[header]);
+}
+size_t Panes::vertical_motion(size_t pos, bool down) {
+  auto &b = ws().buffer;
+  auto &f = folds_for(b);
+  auto line = f.line_at(pos);
+  int dest = f.row_at(line) + (down ? 1 : -1);
+  if (dest < 0 || dest >= int(f.visible.size()))
+    return pos;
+  size_t out = f.starts[f.visible[dest]], end = line_end(b.text, out);
+  for (size_t i = f.starts[line]; i < pos && out < end; i = next(b.text, i))
+    out = next(b.text, out);
+  return out;
 }
 void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   auto &ws = *ws_ptr;
@@ -213,23 +330,18 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
     last_drawn_buffer = b.buffer_id;
     navigated = false;
   }
+  if (active)
+    reveal_cursor();
+  auto &folds = folds_for(b);
   auto s = std::string_view(b.text);
   size_t cursor = std::min<size_t>(b.cursor_byte_offset, s.size());
-  int caret_line = 0, total_lines = 1;
-  size_t offset = 0;
+  auto caret_line = folds.line_at(cursor);
+  int caret_row = folds.row_at(caret_line);
+  int total_lines = int(folds.visible.size());
   int visible = std::max(1, int(box.h / std::max(1.f, f.line)));
-  int top = 0, left_px = active ? editor_left : 0;
-  if (active) {
-    ensure_line_index(b);
-    total_lines = int(line_starts.size());
-    auto it = std::upper_bound(line_starts.begin(), line_starts.end(), cursor);
-    caret_line = std::max(0, int(it - line_starts.begin()) - 1);
-    top = editor_top;
-  } else {
-    caret_line = int(std::count(s.begin(), s.begin() + cursor, '\n'));
-    total_lines = 1 + int(std::count(s.begin(), s.end(), '\n'));
-    top = std::max(0, caret_line - visible / 2);
-  }
+  int top = active ? folds.row_at(std::max(0, editor_top))
+                   : std::max(0, caret_row - visible / 2);
+  int left_px = active ? editor_left : 0;
   // Line-number gutter: reserve digits for the last line (min 3) plus padding,
   // then lay the text out in the remaining box. Numbers are painted after the
   // text so horizontally scrolled lines never show through the gutter.
@@ -237,7 +349,7 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   float gutter = 0;
   if (line_numbers && box.w > f.cell * 12) {
     int digits = 1;
-    for (int n = std::max(1, total_lines); n >= 10; n /= 10)
+    for (int n = int(folds.starts.size()); n >= 10; n /= 10)
       ++digits;
     gutter = float(std::max(3, digits) + 2) * f.cell;
     box = {box.x + gutter, box.y, box.w - gutter, box.h};
@@ -251,44 +363,55 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
       expand(s.substr(line_start(s, cursor), cursor - line_start(s, cursor))),
       0);
   if (active && follow) {
-    editor_top = std::clamp(editor_top, std::max(0, caret_line - visible + 1),
-                            caret_line);
+    top = std::clamp(top, std::max(0, caret_row - visible + 1), caret_row);
     editor_left =
         std::max(0, int(std::clamp<float>(
                         editor_left, cx - std::max(1.f, box.w - f.cell), cx)));
-    top = editor_top;
     left_px = editor_left;
   }
-  if (active) {
-    int idx = std::clamp(top, 0, std::max(0, int(line_starts.size()) - 1));
-    offset = line_starts[idx];
-  } else {
-    for (int i = 0; i < top && offset < s.size(); ++i)
-      offset = std::min(s.size(), line_end(s, offset) + 1);
-  }
+  if (active)
+    editor_top = int(folds.visible[top]);
+  auto &view = mounted.back();
+  view.left_px = left_px;
+  view.revision = b.buffer_rev;
   auto &hc = highlight_cache[b.buffer_id];
+  int stop = std::min(total_lines, top + visible + 1);
   if (hc.data.buffer_id != b.buffer_id || hc.data.buffer_rev != b.buffer_rev ||
-      hc.top != top || hc.count != visible + 1) {
-    auto requested = b.buffer_rev;
-    auto result = std::get<BufferHighlights>(ws.request(BufferHighlightsRead{
-        b.buffer_id, uint32_t(top), uint32_t(visible + 1)}));
-    if (result.buffer_rev != requested ||
-        (active && requested != b.buffer_rev))
-      return scene.pop();
-    hc.data = std::move(result);
+      hc.top != top || hc.count != stop - top) {
+    BufferHighlights viewport{b.buffer_id, b.buffer_rev, {}};
+    // Batch nearby rows into one RPC over SSH, skipping large hidden bodies.
+    const uint32_t batch_lines = 2 * uint32_t(stop - top);
+    for (int i = top; i < stop;) {
+      auto first = folds.visible[i++];
+      auto last = first;
+      while (i < stop && folds.visible[i] - first < batch_lines)
+        last = folds.visible[i++];
+      auto part = std::get<BufferHighlights>(ws.request(
+          BufferHighlightsRead{b.buffer_id, first, last - first + 1}));
+      if (part.buffer_rev != viewport.buffer_rev ||
+          b.buffer_rev != viewport.buffer_rev)
+        return scene.pop();
+      viewport.spans.insert(viewport.spans.end(), part.spans.begin(),
+                            part.spans.end());
+    }
+    hc.data = std::move(viewport);
     hc.top = top;
-    hc.count = visible + 1;
+    hc.count = stop - top;
   }
   const auto &highlights = hc.data;
   auto span = highlights.spans.begin();
   int extra_rows = 0;
-  for (int row = 0; row + extra_rows <= visible; ++row) {
+  for (int row = 0; row + extra_rows <= visible && top + row < total_lines;
+       ++row) {
+    auto line = folds.visible[top + row];
+    size_t offset = folds.starts[line];
     auto end = line_end(s, offset);
     float y = box.y + (row + extra_rows) * f.line;
     auto virtual_line = [&](std::string_view text, Tint bg, Tint fg) {
       if (y < box.y + box.h) {
         scene.rect({box.x, y, box.w, float(f.line)}, bg);
         f.text(&scene, box.x - left_px, y, text, fg);
+        view.rows.push_back(line);
       }
       y += f.line;
       ++extra_rows;
@@ -315,6 +438,9 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
             scene.rect({box.x, y, box.w, float(f.line)}, 0x492f37ff);
         }
     }
+    if (y >= box.y + box.h)
+      break;
+    view.rows.push_back(line);
     if (selection_buffer == b.buffer_id && selection_start <= end &&
         selection_end > offset && selection_end > selection_start) {
       auto width_to = [&](size_t p) {
@@ -359,11 +485,20 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
         i = n;
       }
     }
-    f.text(&scene, box.x - left_px, y, line_text, ink, false, false, 0,
-           colors.empty() ? nullptr : &colors);
+    float width = f.text(&scene, box.x - left_px, y, line_text, ink, false,
+                         false, 0, colors.empty() ? nullptr : &colors);
+    if (folds.closed.contains(line)) {
+      auto count = folds.ranges.at(line).end_line - line;
+      auto label =
+          " ··· " + std::to_string(count) + (count == 1 ? " line " : " lines ");
+      float x = box.x - left_px + width + f.cell * .5f;
+      scene.rect({x, y + 1, f.text(nullptr, 0, 0, label, 0), f.line - 2},
+                 0x2a3946ff, 3);
+      f.text(&scene, x, y, label, 0xb6c9d9ff);
+    }
     if (active) {
       for (const auto &a : ws.annotations.items)
-        if (a.line == unsigned(top + row + 1)) {
+        if (a.line == line + 1) {
           float width =
               std::min(box.w * .48f, f.text(nullptr, 0, 0, a.text, 0) + 12);
           scene.rect({box.x + box.w - width, y, width, float(f.line)},
@@ -372,7 +507,7 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
           f.text(&scene, box.x + box.w - width + 5, y, a.text, 0xb3dedcff);
           scene.pop();
         }
-      unsigned line_number = top + row + 1;
+      unsigned line_number = line + 1;
       for (auto &diag : ws.diagnostics.items)
         if (diag.line <= line_number && diag.end_line >= line_number) {
           auto xpos = [&](uint32_t col) {
@@ -391,12 +526,11 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
         }
     }
     if (gutter > 0)
-      gutter_rows.push_back({y, unsigned(top + row + 1)});
-    if (active && ws.focus == "editor" && caret_line == row + top)
+      gutter_rows.push_back({y, line + 1});
+    if (active && ws.focus == "editor" && caret_line == line)
       scene.rect({box.x + cx - left_px, y, 2, float(f.line)}, 0x89d6baff);
     if (end == s.size())
       break;
-    offset = end + 1;
   }
   if (gutter > 0) {
     scene.rect({full.x, full.y, gutter, full.h}, 0x161c22ff);
@@ -406,7 +540,10 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
         break;
       auto label = std::to_string(number);
       float w = f.text(nullptr, 0, 0, label, 0);
-      bool current = int(number) == caret_line + 1;
+      bool current = number == caret_line + 1;
+      if (folds.ranges.contains(number - 1))
+        f.text(&scene, full.x + gutter - 1.35f * f.cell, gy,
+               folds.closed.contains(number - 1) ? "▸" : "▾", 0x94b4c8ff);
       f.text(&scene, full.x + gutter - f.cell * 1.5f - w, gy, label,
              current ? 0xc8d3dcff : 0x56646fff);
     }
@@ -536,10 +673,20 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
       if (it->buffer_id != ws.buffer.buffer_id)
         ws.open(it->buffer_id);
       ws.focus = "editor";
-      Rect text_box{it->box.x + it->gutter, it->box.y,
-                    std::max(1.f, it->box.w - it->gutter), it->box.h};
-      size_t pos = editor_offset_at(ws.buffer, f, text_box, editor_top,
-                                    editor_left, x, y);
+      if (it->rows.empty() || it->revision != ws.buffer.buffer_rev)
+        return true;
+      auto line = mounted_line(*it, f, y);
+      auto &folds = folds_for(ws.buffer);
+      if (it->revision != ws.buffer.buffer_rev || line >= folds.starts.size())
+        return true;
+      float edge = it->box.x + it->gutter;
+      if (it->gutter > 0 && x < edge && x >= edge - 1.5f * f.cell &&
+          folds.ranges.contains(line)) {
+        fold_toggle(line);
+        return true;
+      }
+      drag_view = size_t(std::distance(it, mounted.rend()) - 1);
+      size_t pos = editor_offset_at(ws.buffer, f, *it, folds.starts[line], x);
       if (clicks >= 2 && !ws.buffer.text.empty()) {
         size_t a = pos, b = pos;
         const auto &t = ws.buffer.text;
@@ -584,10 +731,17 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
 bool Panes::pointer_move(float x, float y, Font &f) {
   auto &ws = *ws_ptr;
   if (dragging_editor) {
-    Rect text_box{editor_box.x + editor_gutter, editor_box.y,
-                  std::max(1.f, editor_box.w - editor_gutter), editor_box.h};
-    size_t pos = editor_offset_at(ws.buffer, f, text_box, editor_top,
-                                  editor_left, x, y);
+    if (drag_view >= mounted.size())
+      return false;
+    const auto &view = mounted[drag_view];
+    if (view.buffer_id != ws.buffer.buffer_id || view.rows.empty() ||
+        view.revision != ws.buffer.buffer_rev)
+      return false;
+    auto line = mounted_line(view, f, y);
+    auto &folds = folds_for(ws.buffer);
+    if (view.revision != ws.buffer.buffer_rev || line >= folds.starts.size())
+      return false;
+    size_t pos = editor_offset_at(ws.buffer, f, view, folds.starts[line], x);
     selection_buffer = ws.buffer.buffer_id;
     selection_start = std::min(drag_anchor, pos);
     selection_end = std::max(drag_anchor, pos);
@@ -796,14 +950,14 @@ void Panes::key(const SDL_KeyboardEvent &k) {
   }
   switch (code) {
   case SDL_SCANCODE_LEFT:
-    to = prev(b.text, pos);
+    to = fold_motion(pos, prev(b.text, pos));
     break;
   case SDL_SCANCODE_RIGHT:
-    to = next(b.text, pos);
+    to = fold_motion(pos, next(b.text, pos));
     break;
   case SDL_SCANCODE_UP:
   case SDL_SCANCODE_DOWN:
-    to = vertical(b.text, pos, code == SDL_SCANCODE_DOWN);
+    to = vertical_motion(pos, code == SDL_SCANCODE_DOWN);
     break;
   case SDL_SCANCODE_HOME:
     to = line_start(b.text, pos);
@@ -830,7 +984,7 @@ void Panes::key(const SDL_KeyboardEvent &k) {
     return;
   }
   if (to != pos)
-    ws.edit(pos, pos, {}, to);
+    ws.set_cursor(to);
   follow = true;
 }
 void Panes::wheel(float x, float y, int lines) {
@@ -838,8 +992,10 @@ void Panes::wheel(float x, float y, int lines) {
   if (terminal_box.contains(x, y))
     ws.scroll_terminal(lines);
   else if (editor_box.contains(x, y)) {
-    int last = std::count(ws.buffer.text.begin(), ws.buffer.text.end(), '\n');
-    editor_top = std::clamp(editor_top - lines, 0, last);
+    auto &folds = folds_for(ws.buffer);
+    int row = folds.row_at(std::max(0, editor_top));
+    editor_top = int(folds.visible[std::clamp(row - lines, 0,
+                                              int(folds.visible.size()) - 1)]);
     follow = false;
   }
 }
