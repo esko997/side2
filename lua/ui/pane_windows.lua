@@ -22,15 +22,27 @@ local function memory()
 end
 
 -- Called after a successful split/close, including ordinary shell commands.
-function M.reindex(tab, map)
+function M.reindex(tab, map, restored)
     local histories = memory().history
-    local old = histories[tab.id]
-    if not old then return end
-    local moved = {}
-    for before, stack in pairs(old) do
-        if map[before] then moved[map[before]] = stack end
+    local moved, removed = {}, {}
+    for before, slot in pairs(histories[tab.id] or {}) do
+        if map[before] then moved[map[before]] = slot else removed[before] = slot end
     end
+    for i, slot in pairs(restored or {}) do moved[i] = slot end
     histories[tab.id] = next(moved) and moved or nil
+    if not next(map) then nav.forget_unchomp(tab.id) end
+    return removed
+end
+
+-- Window history and manual dimming follow the same physical slot through
+-- compaction. Mirrored entities may therefore be dimmed independently.
+function M.slot(tab, i, create)
+    local history = memory().history
+    if create then
+        history[tab.id] = history[tab.id] or {}
+        history[tab.id][i] = history[tab.id][i] or {}
+    end
+    return history[tab.id] and history[tab.id][i]
 end
 
 -- Share the index between badges in one frame. No resource-list RPCs on draw.
@@ -216,6 +228,26 @@ local function snapshot(ws, tab, i)
     return n
 end
 
+function M.leaf_title(tab, i)
+    local node = tab.nodes[i]
+    if templates.is_tool(node) then return tool_titles[node.pane_name] end
+    local info = api.info()
+    if node.kind == "editor" then
+        local path = node.buffer_id == info.buffer and info.path
+        return (path and path:match("[^/]+$")) or ("Buffer " .. node.buffer_id)
+    end
+    local harness = node.keep and node.keep.harness
+    return ((harness and harness ~= "") and harness or tab.title or "Terminal") .. " #" .. node.session_id
+end
+
+function M.remember_home(ws, tab, i)
+    local key = key_of(tab.nodes[i])
+    if not key then return end
+    local state = memory()
+    local space, view = locate(ws, layout_index(ws), state.homes, key)
+    state.homes[key] = {space = space, tab = view and view.tab.id, seen = true}
+end
+
 -- Capture the source when opening the picker. Refuse stale confirmations after
 -- a host switch, another client's tab edit, or a change of focused target.
 function M.source()
@@ -264,6 +296,26 @@ local function create_tab(space_id, e)
     return spaces.tab_create(space_id, templates.layout({title = title}, {e}, 1))
 end
 
+-- Reuse a workspace view when docking. If the source was closed while the
+-- popout was open, create a dedicated tab for the same surviving resource.
+function M.dock_entity(key)
+    local ws = spaces.state()
+    local index = layout_index(ws)
+    local home, view = locate(ws, index, memory().homes, key)
+    view = view or (index.views[key] or {})[1]
+    if view then
+        spaces.tab_select(view.tab.space_id, view.tab.id)
+        return focus(view.tab, view.leaf)
+    end
+    local _, entities = M.catalog(ws)
+    local e = entities[key]
+    if not e then return true end -- the underlying entity has already gone
+    home = e.home_space_id or home
+    if not index.spaces[home] then return false end
+    local tid = create_tab(home, e)
+    return tid and focus(layout_index(spaces.state()).tabs[tid], 1)
+end
+
 function M.show(e, action, source)
     local ws, _, tab, i = context(source)
     if not ws or not available(e, ws) then return false, "Pane or entity is no longer available" end
@@ -290,7 +342,7 @@ function M.show(e, action, source)
         local histories = memory().history
         histories[tab.id] = histories[tab.id] or {}
         local stack = histories[tab.id][i]
-        if not stack or stack.target ~= key_of(old) then stack = {} end
+        if not stack or stack.target ~= key_of(old) then stack = {dimmed = stack and stack.dimmed} end
         histories[tab.id][i], stack.target = stack, key_of(e)
         stack[#stack + 1] = old
         return focus(tab, i)
@@ -319,6 +371,32 @@ function M.window_back()
     local ws, _, tab, i = context()
     if ws and restore(ws, tab, i) then return focus(tab, i) end
     return false
+end
+
+function M.close(kill)
+    local ws, _, tab, i = context()
+    if not ws then return false end
+    local n = tab.nodes[i]
+    M.remember_home(ws, tab, i)
+    if kill and n.kind == "terminal" and (n.session_id or 0) > 0 and api.terminal_kill then
+        local ok, result = pcall(api.terminal_kill, n.session_id)
+        if not ok or result == false then return false end
+    end
+    if not templates.close_leaf(tab, i) then return false end
+    local _, _, active = nav.active()
+    if active then focus(active, active.active_leaf) end
+    return true
+end
+
+function M.register_actions()
+    side2.commands.register("pane.close", {
+        title = "Close Pane", category = "Panes", shortcut = "Ctrl+Shift+W",
+        run = function() return M.close(false) end,
+    })
+    side2.commands.register("pane.kill", {
+        title = "Kill Pane", category = "Panes", shortcut = "Ctrl+Shift+K",
+        chords = {"Alt+Space k", "Space f Shift+K"}, run = function() return M.close(true) end,
+    })
 end
 
 function M.push(space_id, move, source)
@@ -381,6 +459,7 @@ end
 function M.drives_terminal_size(tab, i, ws)
     local node = tab.nodes[i]
     if not node or node.is_split or node.kind ~= "terminal" or templates.is_tool(node) then return false end
+    if tab.popout then return true end -- native drives_size still gates on OS focus
     local index = draw_index(ws)
     local views = index.views[key_of(node)]
     if not views or #views < 2 then return true end
@@ -421,6 +500,10 @@ end
 
 local function dismiss_tool(s)
     if s.inner.open ~= false or s.host ~= host() then return end
+    if s.tab.popout then
+        ui.load("pane_popout.lua").dock_back(s.tab.popout)
+        return
+    end
     local ws = spaces.state()
     local index = layout_index(ws)
     local sp = index.spaces[ws.active_space_id]
@@ -459,7 +542,9 @@ function M.on_event(s, ev)
     if not s.tab then return false end
     local typing = ev.kind == "key" or ev.kind == "text"
     if typing and s.tab.active_leaf ~= s.leaf then return false end
-    if typing or ev.kind == "down" then
+    if s.tab.popout then
+        if s.tab.popout ~= ev.window or s.host ~= host() then return true end
+    elseif typing or ev.kind == "down" then
         local _, _, tab = nav.active()
         if s.host ~= host() or not tab or tab.id ~= s.tab.id or key_of(tab.nodes[s.leaf]) ~= s.key then
             return false
@@ -467,7 +552,7 @@ function M.on_event(s, ev)
         if typing and tab.active_leaf ~= s.leaf then return false end
         if ev.kind == "down" then focus(tab, s.leaf) end
     end
-    if ev.kind == "key" and side2.keys.dispatch(ev, s.root_state) then return true end
+    if not s.tab.popout and ev.kind == "key" and side2.keys.dispatch(ev, s.root_state) then return true end
     local mod = ui.load("panes/" .. s.name .. ".lua")
     if mod.on_event and mod.on_event(s.inner, ev) then
         dismiss_tool(s)
