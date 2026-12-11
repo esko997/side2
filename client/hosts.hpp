@@ -6,6 +6,8 @@
 
 namespace side2::ui {
 
+std::string system_hostname();
+
 struct HostSpec {
   std::string id;
   std::string label;
@@ -48,6 +50,7 @@ class HostManager {
   std::function<void()> wake_ui;
   std::function<void(Workspace &)> on_active_changed;
   std::string current_id{"local"};
+  std::string local_label;
   std::vector<std::unique_ptr<Remote>> remotes;
 
   Remote *find(const std::string &id);
@@ -69,6 +72,7 @@ public:
   Workspace &active();
   Workspace *workspace_for(const std::string &id);
   const std::string &active_id() const { return current_id; }
+  void set_local_label(std::string label);
   std::string active_label() const;
   std::vector<HostInfo> list() const;
 };

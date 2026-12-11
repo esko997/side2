@@ -326,6 +326,10 @@ int run(const Options &o) {
     float raw = o.scale > 0.f ? o.scale : SDL_GetWindowDisplayScale(target);
     return std::clamp(raw * ui.ui_scale, 0.5f, 4.0f);
   };
+  auto use_window = [&](WindowId id) {
+    ui.current = id;
+    ui.panes = id ? &windows.all.at(id).panes : &panes;
+  };
   auto process = [&](SDL_Event &e) {
     if (e.type == SDL_EVENT_QUIT) {
       running = false;
@@ -338,6 +342,7 @@ int run(const Options &o) {
       return;
     }
     if (e.type == reload_ev) {
+      use_window(windows.active);
       ui.reload();
       windows.invalidate();
       return;
@@ -347,23 +352,24 @@ int run(const Options &o) {
       return;
     auto id = SDL_GetWindowID(target);
     auto it = windows.all.find(id);
-    if (it == windows.all.end())
+    if (it == windows.all.end() || it->second.closing)
       return;
     auto &win = it->second;
     auto &panes = win.panes;
-    ui.panes = &panes;
-    ui.current = id;
+    use_window(id);
     if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
       win.closing = true;
       return;
     }
     if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
       windows.active = id;
+      ui.window_focus(true);
       windows.invalidate();
       return;
     }
     if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
       win.space_chord = {};
+      ui.window_focus(false);
       return;
     }
     if (e.type == SDL_EVENT_WINDOW_RESIZED)
@@ -444,9 +450,14 @@ int run(const Options &o) {
                  sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI ||
                  sc == SDL_SCANCODE_CAPSLOCK;
         };
-        constexpr uint64_t kSpaceHoldThresholdNs = 150ull * 1000000ull;
         auto &sc = win.space_chord;
-        sc.swallow_nested_text = false;
+        if (k.repeat && sc.state == DesktopWindow::SpaceChord::State::Consumed &&
+            k.scancode == sc.nested_key.scancode) {
+          sc.swallow_nested_text = true;
+          break;
+        }
+        if (!is_mod_scancode(k.scancode) && !k.repeat)
+          sc.swallow_nested_text = false;
         auto emit_space = [&]() {
           if (!ui.event("text", 0, 0, 0, " "))
             panes.text(" ");
@@ -472,6 +483,7 @@ int run(const Options &o) {
         bool gui = (k.mod & SDL_KMOD_GUI) != 0;
         if (k.scancode == SDL_SCANCODE_SPACE && !ctrl && !alt && !gui && !shift) {
           if (sc.state == DesktopWindow::SpaceChord::State::Idle) {
+            sc.swallow_space_text = false;
             if (!k.repeat &&
                 ui.event("space_hold_allowed", 0, 0, 0, "Space", k.mod)) {
               sc.state = DesktopWindow::SpaceChord::State::Holding;
@@ -480,7 +492,8 @@ int run(const Options &o) {
               break;
             }
           } else {
-            // Ignore auto-repeat while Space is held as a chord leader.
+            // Suppress the companion text for repeated leader presses, too.
+            sc.swallow_space_text = true;
             break;
           }
         } else if (sc.state == DesktopWindow::SpaceChord::State::Holding &&
@@ -488,14 +501,15 @@ int run(const Options &o) {
           if (!k.repeat &&
               ui.event("space_chord_probe", 0, 0, 0,
                        SDL_GetScancodeName(k.scancode), k.mod)) {
-            if (SDL_GetTicksNS() - sc.down_ns >= kSpaceHoldThresholdNs) {
+            sc.nested_key = k;
+            if (ui.instant_space_prefix ||
+                SDL_GetTicksNS() - sc.down_ns >= ui.space_chord_threshold_ns()) {
               ui.event("space_chord", 0, 0, 0, SDL_GetScancodeName(k.scancode),
                        k.mod);
               sc.state = DesktopWindow::SpaceChord::State::Consumed;
               sc.swallow_nested_text = true;
             } else {
               sc.state = DesktopWindow::SpaceChord::State::Nested;
-              sc.nested_key = k;
               sc.nested_text.clear();
             }
             break;
@@ -575,7 +589,7 @@ int run(const Options &o) {
         auto &sc = win.space_chord;
         if (k.scancode == SDL_SCANCODE_SPACE) {
           if (sc.state == DesktopWindow::SpaceChord::State::Holding) {
-            sc = {};
+            sc.state = DesktopWindow::SpaceChord::State::Idle;
             if (!ui.event("text", 0, 0, 0, " "))
               panes.text(" ");
           } else if (sc.state == DesktopWindow::SpaceChord::State::Nested) {
@@ -589,8 +603,10 @@ int run(const Options &o) {
               panes.key(nk);
             if (!nt.empty() && !ui.event("text", 0, 0, 0, nt.c_str()))
               panes.text(nt);
-          } else {
-            sc = {};
+          } else if (sc.state == DesktopWindow::SpaceChord::State::Consumed) {
+            // SDL text can trail the key-up. Keep a pending suppression until
+            // the corresponding text or the next key-down.
+            sc.state = DesktopWindow::SpaceChord::State::Idle;
           }
           break;
         }
@@ -598,6 +614,7 @@ int run(const Options &o) {
             k.scancode == sc.nested_key.scancode) {
           auto nk = sc.nested_key;
           sc.state = DesktopWindow::SpaceChord::State::Consumed;
+          sc.swallow_nested_text = sc.nested_text.empty();
           sc.nested_text.clear();
           ui.event("space_chord", 0, 0, 0, SDL_GetScancodeName(nk.scancode),
                    nk.mod);
@@ -634,17 +651,31 @@ int run(const Options &o) {
     win.dirty = true;
   };
   size_t count = windows.all.size();
-  while (running && !windows.all.empty()) {
-    for (auto it = windows.all.begin(); it != windows.all.end();) {
-      auto id = it->first;
-      bool closing = it->second.closing;
-      ++it;
-      if (closing)
-        windows.destroy(id);
+  while (!windows.all.empty()) {
+    // Pane pop-outs belong to the workspace windows. Closing the last
+    // workspace also retires its pop-outs; other workspace windows stay open.
+    bool closing_workspace = false, open_workspace = false;
+    for (auto &[id, win] : windows.all) {
+      if (!win.options.role.starts_with("pane:")) {
+        closing_workspace |= win.closing;
+        open_workspace |= !win.closing;
+      }
     }
-    if (windows.all.empty())
+    if (!running || (closing_workspace && !open_workspace))
+      for (auto &[id, win] : windows.all)
+        win.closing = true;
+    for (auto it = windows.all.begin(); it != windows.all.end();) {
+      auto closing = it++;
+      if (closing->second.closing) {
+        use_window(closing->first);
+        ui.window_closed(closing->second.options.role);
+        windows.destroy(closing->first);
+        layout_changed = true;
+      }
+    }
+    use_window(windows.active);
+    if (windows.all.empty() || !running)
       break;
-    ui.panes = &windows.all.begin()->second.panes;
     int hms = hosts.tick();
     auto &cur_ws = hosts.active();
     if (cur_ws.navigation) {
@@ -711,8 +742,7 @@ int run(const Options &o) {
           hosts.tick();
         font->begin_frame();
         Scene scene(vw, vh);
-        ui.current = id;
-        ui.panes = &win.panes;
+        use_window(id);
         win.panes.drives_size = windows.active == id;
         ui.draw(scene, *font, vw, vh);
         if (windows.active == id) {
@@ -781,21 +811,22 @@ int run(const Options &o) {
       }
       if (win.space_chord.state ==
           DesktopWindow::SpaceChord::State::Nested) {
-        constexpr uint64_t kSpaceHoldThresholdNs = 150ull * 1000000ull;
+        const auto threshold_ns = ui.space_chord_threshold_ns();
         uint64_t now_ns = SDL_GetTicksNS();
-        if (now_ns - win.space_chord.down_ns >= kSpaceHoldThresholdNs) {
+        if (now_ns - win.space_chord.down_ns >= threshold_ns) {
           auto nk = win.space_chord.nested_key;
           win.space_chord.state = DesktopWindow::SpaceChord::State::Consumed;
+          win.space_chord.swallow_nested_text =
+              win.space_chord.nested_text.empty();
           win.space_chord.nested_text.clear();
-          ui.panes = &win.panes;
-          ui.current = id;
+          use_window(id);
           ui.event("space_chord", 0, 0, 0, SDL_GetScancodeName(nk.scancode),
                    nk.mod);
           win.dirty = true;
           retry = true;
         } else {
           int ms = std::max<int64_t>(
-              1, (int64_t(win.space_chord.down_ns + kSpaceHoldThresholdNs) -
+              1, (int64_t(win.space_chord.down_ns + threshold_ns) -
                   int64_t(now_ns) + 999999) /
                      1000000);
           delay = delay < 0 ? ms : std::min(ms, delay);
@@ -809,7 +840,8 @@ int run(const Options &o) {
       }
       done &= win.frames >= o.frames;
     }
-    if (done)
+    if (done && std::none_of(windows.all.begin(), windows.all.end(),
+                            [](const auto &entry) { return entry.second.closing; }))
       return ui.error.empty() ? 0 : 1;
     if (count != windows.all.size())
       retry = true;

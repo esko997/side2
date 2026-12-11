@@ -167,6 +167,14 @@ void Workspace::drain() {
   }
   if (more)
     wake_ui();
+  // RPC replies can interleave with pushes. Finish the second close here,
+  // outside apply(), so there is only one outstanding request on this socket.
+  for (auto it = waiting_for_exit.begin(); it != waiting_for_exit.end();) {
+    auto sid = *it++;
+    auto status = statuses.find(sid);
+    if (status != statuses.end() && !status->second.alive)
+      remove_exited_terminal(sid);
+  }
   if (refresh_buffer) {
     buffer = std::get<BufferSnapshot>(request(BufferGet{buffer.buffer_id}));
     refresh_buffer = false;
@@ -185,7 +193,8 @@ void Workspace::frame(TerminalFrame f) {
       if (row.y < slot.changed.size())
         slot.changed[row.y] = std::move(row);
   }
-  if (sid == screen.session_id || !screen.session_id.value)
+  // After killing the selected PTY, a background frame must not claim focus.
+  if (sid == screen.session_id || (!screen.session_id.value && !terminal_exited))
     screen = slot;
 }
 void Workspace::apply(Message &m) {
@@ -340,6 +349,60 @@ SessionId Workspace::terminal_create(const std::string &cwd,
   scroll = last_cw = last_ch = 0;
   return sid;
 }
+void Workspace::forget_terminal(SessionId sid) {
+  waiting_for_exit.erase(sid);
+  screens.erase(sid);
+  statuses.erase(sid);
+  agent_statuses.erase(sid);
+  subscribed.erase(sid);
+  unread.erase(sid);
+  attention.erase(sid);
+  last_cell_px.erase(sid);
+  if (screen.session_id == sid) {
+    screen = {};
+    history.clear();
+    scroll = last_cw = last_ch = 0;
+    terminal_exited = true;
+  }
+}
+
+void Workspace::remove_exited_terminal(SessionId sid) {
+  try {
+    std::get<Ack>(request(TerminalClose{sid, 0}));
+  } catch (const Problem &p) {
+    if (p.code != ErrorCode::Missing)
+      throw;
+  }
+  forget_terminal(sid);
+}
+
+bool Workspace::kill_terminal(SessionId sid, int sig) {
+  if (!sid.value)
+    return false;
+  try {
+    std::get<Ack>(request(TerminalClose{sid, sig}));
+    // The ACK covers both signalling a live child and removing an exited
+    // session. Consult the daemon in case it exited before our request.
+    auto list = std::get<TerminalListing>(request(TerminalList{}));
+    auto it = std::find_if(list.terminals.begin(), list.terminals.end(),
+                           [&](const auto &t) { return t.session_id == sid; });
+    if (it == list.terminals.end())
+      forget_terminal(sid);
+    else if (!it->alive)
+      remove_exited_terminal(sid);
+    else
+      waiting_for_exit.insert(sid);
+    return true;
+  } catch (const Problem &p) {
+    if (p.code == ErrorCode::Missing)
+      forget_terminal(sid);
+    notice = p.what();
+  } catch (const std::exception &e) {
+    notice = e.what();
+  }
+  return false;
+}
+
 const TerminalFrame *Workspace::screen_for(SessionId id) {
   if (!id.value)
     return nullptr;
