@@ -3,7 +3,7 @@ local ui = side2.ui
 
 local T = {}
 
-T.theme = {
+local DEFAULT_THEME = {
     rail_bg      = 0x0d1116ff,
     sidebar_bg   = 0x11161cff,
     header_bg    = 0x141a21ff,
@@ -29,7 +29,34 @@ T.theme = {
     muted        = 0x8c9ca8ff,
     dim          = 0x5d6d7aff,
     shadow       = 0x00000088,
+    overlay      = 0x060a0ecc, -- modal backdrop
+    row_alt      = 0x131921ff, -- zebra rows
+    selection    = 0x39546bff, -- text-box / list selection
+    scrollbar    = 0x62738288,
+    chip_bg      = 0x1a222cff, -- shortcut / key chips
 }
+T.default_theme = DEFAULT_THEME
+
+-- One theme table for the whole UI VM: kept on the side2 global so its identity
+-- (and the active theme's colors) survive Ctrl+Shift+R module reloads. Panes
+-- that cached `T.theme` repaint live when lua/ui/themes.lua rewrites it in place.
+T.theme = side2._ui_theme or {}
+side2._ui_theme = T.theme
+for k, v in pairs(DEFAULT_THEME) do
+    if T.theme[k] == nil then T.theme[k] = v end
+end
+
+-- Overwrite T.theme in place from a theme's `ui` table (missing keys fall back
+-- to the default palette). Used by lua/ui/themes.lua.
+function T.set_theme_colors(ui_colors)
+    for k, v in pairs(DEFAULT_THEME) do
+        T.theme[k] = (ui_colors and ui_colors[k]) or v
+    end
+    for k, v in pairs(ui_colors or {}) do
+        if type(v) == "number" then T.theme[k] = v end
+    end
+    T.theme.text = T.theme.ink
+end
 
 -- Layout helpers: items = { {size=px} or {flex=weight}, ... }
 function T.row(r, items, opts)
@@ -181,7 +208,7 @@ function T.input_draw(id, st, r, opts)
             local b = math.max(0, math.min(#text, math.max(st.anchor, st.cursor or #text)))
             local sx = r.x + pad + d.measure_text(text:sub(1, a))
             local sw = d.measure_text(text:sub(a + 1, b))
-            d.rect(sx, ty, math.max(2, sw), lh, 0x39546bff, 2)
+            d.rect(sx, ty, math.max(2, sw), lh, T.theme.selection, 2)
         end
         d.text(r.x + pad, ty, text, T.theme.ink)
     end
@@ -369,7 +396,7 @@ function T.scroll_area(id, st, r, content_h, draw_fn)
         local bar_w = 4
         local thumb_h = math.max(18, math.floor(r.h * r.h / math.max(1, content_h)))
         local ty = r.y + math.floor((r.h - thumb_h) * scroll / max_scroll)
-        d.rect(r.x + r.w - bar_w - 2, ty, bar_w, thumb_h, 0x62738288, 2)
+        d.rect(r.x + r.w - bar_w - 2, ty, bar_w, thumb_h, T.theme.scrollbar, 2)
     end
     d.pop_clip()
 end

@@ -1,6 +1,11 @@
 local ui = side2.ui
 local T = ui.load("toolkit.lua")
 
+local function themes()
+    local ok, mod = pcall(ui.load, "themes.lua")
+    return ok and mod or nil
+end
+
 local function save_settings()
     if os.getenv("SIDE2_NO_USER_CONFIG") or not side2.system or not side2.system.config_write then
         return
@@ -14,22 +19,37 @@ local function save_settings()
         ("    ui_family = %q,"):format(f.ui_family or "sans-serif"),
         ("    ui_size = %d,"):format(f.ui_size or 13),
         ("    ui_scale = %.2f,"):format(f.ui_scale or 1.0),
+        ("    theme = %q,"):format((themes() and themes().current()) or "slate-cyan"),
         "}",
     }, "\n") .. "\n"
     pcall(side2.system.config_write, "settings.lua", src)
 end
 
-local function load_settings()
+local function read_settings()
     if os.getenv("SIDE2_NO_USER_CONFIG") or not side2.system or not side2.system.config_read then
-        return
+        return nil
     end
     local src = side2.system.config_read("settings.lua")
-    if not src or src == "" then return end
+    if not src or src == "" then return nil end
     local chunk = loadstring(src, "settings.lua")
-    if not chunk then return end
+    if not chunk then return nil end
     local ok, tbl = pcall(chunk)
-    if ok and type(tbl) == "table" then
+    if ok and type(tbl) == "table" then return tbl end
+    return nil
+end
+
+-- Startup: fonts + persisted theme, user theme discovery and theme commands.
+local function load_settings()
+    local tbl = read_settings()
+    if tbl and side2.system and side2.system.set_font then
         side2.system.set_font(tbl)
+    end
+    local th = themes()
+    if th then
+        th.rescan()
+        th.register_commands(side2.commands)
+        local name = tbl and type(tbl.theme) == "string" and tbl.theme or th.current()
+        if not th.apply(name) then th.apply("slate-cyan") end
     end
 end
 
@@ -41,7 +61,7 @@ local function apply_font(patch)
     save_gen = save_gen + 1
     local gen = save_gen
     if side2.ui and side2.ui.after then
-        side2.ui.after(0.35, function()
+        side2.ui.after(350, function() -- milliseconds
             if gen == save_gen then save_settings() end
         end)
     else
@@ -49,8 +69,105 @@ local function apply_font(patch)
     end
 end
 
+-- Theme picker: grid of cards showing each theme's chrome, syntax and ANSI
+-- colors; click applies live and persists. Returns the height used.
+local function draw_themes(s, d, area, lh)
+    local th = T.theme
+    local mod = themes()
+    if not mod then return 0 end
+    local items = mod.list()
+    local cur = mod.current()
+    local head_h = lh + 6
+    d.text(area.x, area.y, "Color Theme", th.muted)
+    local errs = mod.errors()
+    local dir = mod.user_dir()
+    local hint
+    if #errs > 0 then
+        hint = ("%d user theme error(s): %s"):format(#errs, T.short_path and T.short_path(errs[1].path) or errs[1].path)
+    elseif dir then
+        hint = "Ctrl+Shift+R reloads " .. (T.short_path and T.short_path(dir) or dir)
+    end
+    if hint then
+        hint = T.truncate(hint, math.max(40, area.w - 120))
+        local hw = d.measure_text(hint)
+        d.text(area.x + area.w - hw, area.y, hint, #errs > 0 and th.exited or th.dim)
+    end
+
+    local gap = 8
+    local card_h = lh + 30
+    local per_row = math.max(1, math.min(#items, math.floor((area.w + gap) / (150 + gap))))
+    local card_w = math.floor((area.w - gap * (per_row - 1)) / per_row)
+    local rows = math.ceil(#items / per_row)
+    local visible_rows = math.min(rows, 2)
+    local grid = {x = area.x, y = area.y + head_h, w = area.w, h = visible_rows * card_h + (visible_rows - 1) * gap}
+    s.theme_grid_r = grid
+    s.theme_content_h = rows * card_h + (rows - 1) * gap
+    s.scroll_themes = s.scroll_themes or {scroll = 0}
+    s.theme_rects = {}
+
+    T.scroll_area("set_themes_scroll", s.scroll_themes, grid, s.theme_content_h, function(scroll)
+        for i, it in ipairs(items) do
+            local col = (i - 1) % per_row
+            local row = math.floor((i - 1) / per_row)
+            local r = {x = grid.x + col * (card_w + gap), y = grid.y + row * (card_h + gap) - scroll, w = card_w, h = card_h}
+            if r.y + r.h >= grid.y and r.y <= grid.y + grid.h then
+                local t = it.theme
+                local hit = ui.hit("theme_card_" .. it.name, r.x, r.y, r.w, r.h)
+                if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+                local sel = it.name == cur
+                local border = sel and th.accent or (hit.hovered and th.border_hi or th.divider)
+                d.rect(r.x, r.y, r.w, r.h, border, 6)
+                d.rect(r.x + (sel and 2 or 1), r.y + (sel and 2 or 1), r.w - (sel and 4 or 2), r.h - (sel and 4 or 2), t.ui.editor_bg, 5)
+                -- chrome strip (rail + accent) on the left edge
+                d.rect(r.x + 3, r.y + 3, 6, r.h - 6, t.ui.rail_bg, 3)
+                d.rect(r.x + 4, r.y + 6, 4, 10, t.ui.accent, 2)
+                local label = (sel and "✓ " or "") .. T.truncate(it.label, r.w - 34)
+                d.text(r.x + 16, r.y + 5, label, sel and t.ui.accent or t.ui.ink)
+                if it.source == "user" then
+                    local tag = "user"
+                    local tw = d.measure_text(tag)
+                    d.text(r.x + r.w - tw - 8, r.y + 5, tag, t.ui.dim)
+                end
+                -- syntax swatches
+                local sy = r.y + lh + 10
+                local sx = r.x + 16
+                local sw = math.max(6, math.min(14, math.floor((r.w - 26) / 16)))
+                for _, k in ipairs(mod.SYNTAX_KEYS) do
+                    d.rect(sx, sy, sw - 2, 8, t.syntax[k], 2)
+                    sx = sx + sw
+                end
+                -- ANSI 1..6 + bright row as thin bars
+                sx = r.x + 16
+                local bw = math.max(3, math.floor(((r.w - 26) - 2 * 6) / 12))
+                for a = 2, 7 do
+                    d.rect(sx, sy + 11, bw, 4, t.terminal.ansi[a])
+                    d.rect(sx, sy + 15, bw, 4, t.terminal.ansi[a + 8])
+                    sx = sx + bw
+                end
+                s.theme_rects[it.name] = r
+                if hit.clicked then
+                    local applied, err = mod.apply(it.name, {persist = true})
+                    s.notice = applied and ("Theme: " .. applied.label) or err
+                end
+            end
+        end
+    end)
+    return head_h + grid.h + 14
+end
+
 return {
     load_settings = load_settings,
+    save_settings = save_settings,
+    draw_themes = draw_themes,
+
+    -- Ctrl+Shift+R: re-read ~/.config/side2/themes and re-apply the current theme.
+    on_reload = function(s)
+        local th = themes()
+        if th then
+            th.reload()
+            th.register_commands(side2.commands)
+        end
+    end,
 
     init = function(s)
         s.open = false
@@ -121,6 +238,9 @@ return {
             return true
         end
         if ev.kind == "wheel" then
+            if s.tab == "fonts" and s.theme_grid_r and T.inside(s.theme_grid_r, ev.x, ev.y) then
+                if T.scroll_wheel(s.scroll_themes, s.theme_grid_r, s.theme_content_h or 0, ev) then return true end
+            end
             if s.tab == "fonts" and s.font_list_r then
                 if T.scroll_wheel(s.scroll_fonts, s.font_list_r, s.font_content_h or 0, ev) then return true end
             elseif s.tab == "keybinds" and s.kb_list_r then
@@ -144,10 +264,10 @@ return {
         if not s.open then return end
         local th = T.theme
         local _, lh = d.measure_text("M")
-        d.rect(r.x, r.y, r.w, r.h, 0x060a0ecc)
+        d.rect(r.x, r.y, r.w, r.h, th.overlay)
 
         local mw = math.min(760, math.max(460, r.w - 48))
-        local mh = math.min(560, math.max(360, r.h - 48))
+        local mh = math.min(660, math.max(360, r.h - 48))
         local mx = r.x + math.floor((r.w - mw) / 2)
         local my = r.y + math.floor((r.h - mh) / 2)
         s.box = {x = mx, y = my, w = mw, h = mh}
@@ -238,12 +358,37 @@ return {
 
             y = y + ctrl_h + lh + 20
 
+            -- Color theme picker (live apply, persisted as theme = "..." in settings.lua)
+            y = y + draw_themes(s, d, {x = body.x, y = y, w = body.w}, lh)
+
             -- Live Preview strip
             local prev_h = lh * 2 + 22
             T.panel({x = body.x, y = y, w = body.w, h = prev_h}, th.terminal_bg, th.divider, 6)
             d.text(body.x + 12, y + 6, ("UI (%s %dpx): Spaces · Tabs · Command Palette"):format(f.ui_family or "sans-serif", f.ui_size or 13), th.muted)
             if d.mono_text then
-                d.mono_text(body.x + 12, y + lh + 10, ("Code (%s %dpx): fn main() -> Result<(), Error> { 0x94DEC3 }"):format(f.family or "monospace", f.size or 14), th.accent)
+                local mod = themes()
+                local active = mod and (mod.active() or mod.get(mod.current()))
+                local syn = active and active.syntax
+                local px, py = body.x + 12, y + lh + 10
+                local head = ("%s %dpx  "):format(f.family or "monospace", f.size or 14)
+                if syn and d.measure_mono then
+                    -- Sample line in the active theme's syntax colors.
+                    local toks = {
+                        {head, th.dim}, {"fn ", syn.keyword}, {"main", syn.func}, {"() -> ", syn.operator},
+                        {"Result", syn.type}, {"<(), ", syn.operator}, {"Error", syn.type}, {"> { ", syn.operator},
+                        {"self", syn.keyword}, {".", syn.operator}, {"len", syn.property}, {" + ", syn.operator},
+                        {"0x2A", syn.number}, {"; ", syn.operator}, {"Some", syn.constant}, {"(", syn.operator},
+                        {"\"ok\"", syn.string}, {") } ", syn.operator}, {"// live", syn.comment},
+                    }
+                    d.push_clip(body.x + 1, y + 1, body.w - 2, prev_h - 2)
+                    for _, tk in ipairs(toks) do
+                        d.mono_text(px, py, tk[1], tk[2])
+                        px = px + d.measure_mono(tk[1])
+                    end
+                    d.pop_clip()
+                else
+                    d.mono_text(px, py, ("Code (%s %dpx): fn main() -> Result<(), Error> { 0x94DEC3 }"):format(f.family or "monospace", f.size or 14), th.accent)
+                end
             end
             y = y + prev_h + 14
 
@@ -349,7 +494,7 @@ return {
                     if capturing then
                         d.rect(list_r.x + 6, ry, list_r.w - 14, row_h, th.accent_dim, 5)
                     elseif i % 2 == 0 then
-                        d.rect(list_r.x + 6, ry, list_r.w - 14, row_h, 0x131921ff, 4)
+                        d.rect(list_r.x + 6, ry, list_r.w - 14, row_h, th.row_alt, 4)
                     end
                     local ty = ry + math.floor((row_h - lh) / 2)
                     local cat = cmd.category or "General"
@@ -365,7 +510,7 @@ return {
                         or "Press keys… (Ret)"
                     local sc_lbl = capturing and rec_str or ((cmd.shortcut and cmd.shortcut ~= "") and cmd.shortcut or "(unbound)")
                     local sc_w = 140
-                    d.rect(sc_x, ry + 3, sc_w, row_h - 6, capturing and th.panel_bg or 0x1a222cff, 4)
+                    d.rect(sc_x, ry + 3, sc_w, row_h - 6, capturing and th.panel_bg or th.chip_bg, 4)
                     d.text(sc_x + 8, ty, T.truncate(sc_lbl, sc_w - 12), capturing and th.attention or ((cmd.shortcut ~= "") and th.ink or th.dim))
 
                     local rb = T.button("kb_rb_" .. i, {x = sc_x + sc_w + 6, y = ry + 3, w = 60, h = row_h - 6},
