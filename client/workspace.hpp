@@ -40,6 +40,7 @@ class Workspace {
   };
   std::map<SessionId, CachedBlocks> block_cache;
   Message request_sync(Message);
+  Message config_request(Message);
   void update_scroll(SessionId, ScrollCache &, int direction);
   void receive_scroll(Packet &);
   void sync_active_history();
@@ -59,6 +60,10 @@ public:
   std::map<BufferId, BufferSnapshot> buffers;
   WorkspaceState space_state;
   std::vector<TerminalSummary> sessions();
+  std::vector<ConfigChanged> pending_config_changes;
+  ConfigManifest config_manifest();
+  ConfigFileData config_get(std::string relpath);
+  void config_put(std::string relpath, uint64_t mtime_ms, std::string content);
   Welcome welcome;
   TerminalFrame screen;
   BufferSnapshot buffer;

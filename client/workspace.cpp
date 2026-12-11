@@ -18,8 +18,14 @@ void Workspace::init_connection() {
     timeval hs{6, 0};
     setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &hs, sizeof hs);
     setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &hs, sizeof hs);
-    send_packet(socket.fd, {{++serial}, Hello{protocol_version, "side2"}});
-    auto p = receive_packet(socket.fd);
+    auto hello = [&](uint16_t revision) {
+      send_packet(socket.fd, {{++serial}, Hello{revision, "side2"}});
+      return receive_packet(socket.fd);
+    };
+    auto p = hello(config_server_revision);
+    if (auto *err = std::get_if<ErrorResponse>(&p.message);
+        p.request_id.value == serial && err && err->code == ErrorCode::Version)
+      p = hello(protocol_version);
     if (p.request_id.value != serial ||
         !std::holds_alternative<Welcome>(p.message))
       throw std::runtime_error("daemon rejected handshake");
@@ -255,7 +261,29 @@ void Workspace::frame(TerminalFrame f) {
   if (sid == screen.session_id || (!screen.session_id.value && !terminal_exited))
     screen = slot;
 }
+ConfigManifest Workspace::config_manifest() {
+  return std::get<ConfigManifest>(config_request(ConfigManifestGet{}));
+}
+ConfigFileData Workspace::config_get(std::string relpath) {
+  return std::get<ConfigFileData>(
+      config_request(ConfigFileGet{std::move(relpath)}));
+}
+void Workspace::config_put(std::string relpath, uint64_t mtime_ms,
+                           std::string content) {
+  std::get<Ack>(config_request(
+      ConfigFilePut{std::move(relpath), mtime_ms, std::move(content)}));
+}
+Message Workspace::config_request(Message m) {
+  if (welcome.version < config_server_revision)
+    throw Problem(ErrorCode::Version, "daemon does not support config sync");
+  return request(std::move(m));
+}
 void Workspace::apply(Message &m) {
+  // The reader schedules a UI wake for every batch containing a push.
+  if (auto change = std::get_if<ConfigChanged>(&m)) {
+    pending_config_changes.push_back(std::move(*change));
+    return;
+  }
   if (auto ws_up = std::get_if<WorkspaceStateUpdated>(&m))
     space_state = std::move(ws_up->state);
   else if (auto st = std::get_if<TerminalStatusUpdate>(&m)) {

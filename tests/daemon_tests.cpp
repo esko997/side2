@@ -54,7 +54,10 @@ struct Fixture {
     sys_check(pid >= 0, "fork daemon");
     if (pid == 0) {
       prctl(PR_SET_PDEATHSIG, SIGTERM);
-      if (isolate_home) setenv("HOME", root.c_str(), 1);
+      if (isolate_home) {
+        setenv("HOME", root.c_str(), 1);
+        unsetenv("XDG_CONFIG_HOME");
+      }
       if (!script.empty()) setenv("SIDE2_DAEMON_LUA", script.c_str(), 1);
       if (use_holders) {
         execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
@@ -97,10 +100,11 @@ struct Client {
   uint64_t seq{};
   Welcome welcome;
   std::deque<Message> pushes;
-  explicit Client(const std::string &path) : fd(connect_local(path)) {
+  explicit Client(const std::string &path, uint16_t version = protocol_version)
+      : fd(connect_local(path)) {
     timeval timeout{4, 0};
     setsockopt(fd.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
-    welcome = call<Welcome>(Hello{protocol_version, "test"});
+    welcome = call<Welcome>(Hello{version, "test"});
   }
   Message request(Message m) {
     send_packet(fd.fd, {{++seq}, std::move(m)});
@@ -177,13 +181,152 @@ void codec(Fixture &f) {
             ErrorCode::Limit,
         "oversized frame");
   Client fresh(f.socket);
-  check(fresh.welcome.version == transcript_server_revision,
+  check(fresh.welcome.version == config_server_revision,
         "v1 client receives advertised extension revision");
-  auto extended = connect_local(f.socket);
-  send_packet(extended.fd, {{1}, Hello{fold_server_revision, "fold-test"}});
-  check(std::get<Welcome>(receive_packet(extended.fd).message).version ==
-            transcript_server_revision,
-        "client may require advertised fold revision");
+  for (auto revision : {fold_server_revision, transcript_server_revision,
+                        config_server_revision}) {
+    Client extended(f.socket, revision);
+    check(extended.welcome.version == config_server_revision,
+          "Hello accepts each additive revision");
+  }
+}
+
+void config_sync(Fixture &f) {
+  Client writer(f.socket, config_server_revision);
+  Client peer(f.socket, config_server_revision);
+  Client legacy(f.socket, transcript_server_revision);
+  const auto root = fs::path(f.root) / ".config/side2";
+  constexpr uint64_t time = 1700000000123;
+  auto error = [&](Message m, ErrorCode code) {
+    auto reply = writer.request(std::move(m));
+    auto *err = std::get_if<ErrorResponse>(&reply);
+    check(err && err->code == code, "config RPC error code");
+  };
+  auto rejected = [&](const std::string &path) {
+    error(ConfigFileGet{path}, ErrorCode::Invalid);
+    error(ConfigFilePut{path, time, "bad"}, ErrorCode::Invalid);
+  };
+  auto get = [&](const std::string &path) {
+    return writer.call<ConfigFileData>(ConfigFileGet{path});
+  };
+  auto put = [&](const std::string &path, uint64_t ms, std::string data) {
+    writer.call<Ack>(ConfigFilePut{path, ms, std::move(data)});
+  };
+  auto manifest = [&] {
+    return writer.call<ConfigManifest>(ConfigManifestGet{}).files;
+  };
+  check(manifest().empty(), "empty config manifest");
+  error(ConfigFileGet{"keybinds.lua"}, ErrorCode::Missing);
+  for (const char *path :
+       {"settings.lua", "hosts.lua", "../x", "/fleet.lua", "themes/.hidden.lua",
+        "themes/a..b.lua", "themes/sub/a.lua", "themes/.lua", "themes/bad$.lua",
+        "themes/a.txt"})
+    rejected(path);
+  rejected(std::string("keybinds.lua\0suffix", 19));
+  check(!fs::exists(root), "reads and invalid paths never create config root");
+
+  const std::string key = "keybinds.lua";
+  put(key, time, "abc");
+  for (auto *client : {&writer, &peer}) {
+    auto event = client->push<ConfigChanged>([](auto &) { return true; });
+    check(event.relpath == key && event.mtime_ms == time,
+          "change broadcast to writer and peer");
+  }
+  legacy.call<TerminalListing>(TerminalList{});
+  check(legacy.pushes.empty(), "legacy client receives no unknown config push");
+  auto file = get(key);
+  const std::string sha =
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  check(file.relpath == key && file.mtime_ms == time && file.sha256 == sha &&
+            file.content == "abc",
+        "file metadata, SHA-256 and bytes");
+  auto files = manifest();
+  check(files.size() == 1 &&
+            files[0].fields() == ConfigFileMeta{key, time, sha, 3}.fields(),
+        "manifest matches disk");
+  struct stat before {};
+  struct stat after {};
+  check(stat(root.c_str(), &before) == 0 && (before.st_mode & 0777) == 0700,
+        "private config root");
+  Fd original(open((root / key).c_str(), O_RDONLY));
+  check(fstat(original.fd, &before) == 0 && (before.st_mode & 0777) == 0600 &&
+            before.st_mtim.tv_sec == time / 1000 &&
+            before.st_mtim.tv_nsec == (time % 1000) * 1000000,
+        "on-disk private mode and exact timestamp");
+  put(key, time - 1, "stale");
+  put(key, time, "tie");
+  put(key, time + 99, "abc");
+  check(stat((root / key).c_str(), &after) == 0 &&
+            after.st_ino == before.st_ino && get(key).mtime_ms == time &&
+            get(key).content == "abc",
+        "no-op preserves file and timestamp");
+  peer.call<ConfigManifest>(
+      ConfigManifestGet{}); // ordered barrier after all three puts
+  check(peer.pushes.empty() && writer.pushes.empty(), "no-op never broadcasts");
+  const std::string binary("abc\0\xff", 5);
+  put(key, time + 1, binary);
+  char old[3]{};
+  check(stat((root / key).c_str(), &after) == 0 &&
+            after.st_ino != before.st_ino &&
+            read(original.fd, old, sizeof old) == 3 &&
+            std::string_view(old, 3) == "abc",
+        "replacement is atomic for open readers");
+  file = get(key);
+  check(file.content == binary && file.mtime_ms == time + 1 &&
+            file.sha256 == "77cb6bea091ff250af304a09024b0c526be6a21014a91ab56e7"
+                           "88c63a69e811f",
+        "binary config round trip");
+
+  auto outside = fs::path(f.root) / "outside";
+  std::ofstream(outside) << "private";
+  fs::create_symlink(outside, root / "fleet.lua");
+  rejected("fleet.lua");
+  fs::create_directory_symlink(f.root, root / "themes");
+  rejected("themes/x.lua");
+  fs::remove(root / "themes");
+  fs::remove(root / "fleet.lua");
+  put("themes/A_2-dark.v1.lua", time, "");
+  fs::create_symlink(outside, root / "themes/link.lua");
+  rejected("themes/link.lua");
+  check(mkfifo((root / "themes/pipe.lua").c_str(), 0600) == 0, "create FIFO");
+  rejected("themes/pipe.lua");
+  std::ofstream(root / "settings.lua") << "local font";
+  put("fleet.lua", time, "fleet");
+  put("preferences.lua", time, std::string(262144, 'x'));
+  check(get("preferences.lua").sha256 ==
+            "d509bff642a353f88582e8a846ecae041c333b79c57a7a24ff310fbdb7e914e9",
+        "exact limit and multi-block SHA-256");
+  error(ConfigFilePut{"preferences.lua", time + 1, std::string(262145, 'x')},
+        ErrorCode::Limit);
+  std::ofstream(root / "themes/large.lua") << std::string(262145, 'y');
+  error(ConfigFileGet{"themes/large.lua"}, ErrorCode::Limit);
+  files = manifest();
+  check(files.size() == 4 && files[0].relpath == "fleet.lua" &&
+            files[1].relpath == key && files[2].relpath == "preferences.lua" &&
+            files[3].relpath == "themes/A_2-dark.v1.lua" &&
+            files[3].size == 0 &&
+            files[3].sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934"
+                               "ca495991b7852b855",
+        "sorted manifest includes only eligible regular files");
+  check(stat((root / "themes").c_str(), &after) == 0 &&
+            (after.st_mode & 0777) == 0700,
+        "private themes directory");
+#ifdef SIDE2_TEST_DESKTOP
+  {
+    ui::Workspace ws(f.socket, [] {});
+    check(ws.config_manifest().files.size() == 4, "workspace manifest");
+    ws.config_put("fleet.lua", time + 5, "updated");
+    check(ws.config_get("fleet.lua").content == "updated" &&
+              ws.pending_config_changes.size() == 1 &&
+              ws.pending_config_changes.front().relpath == "fleet.lua" &&
+              ws.pending_config_changes.front().mtime_ms == time + 5,
+          "workspace receives change on its existing connection");
+  }
+#endif
+  fs::rename(root, root.string() + "-saved");
+  fs::create_directory_symlink(f.root, root);
+  rejected(key);
+  error(ConfigManifestGet{}, ErrorCode::Invalid);
 }
 
 void transcripts(Fixture &f) {
@@ -1566,16 +1709,21 @@ int main(int argc, char **argv) {
           fs::remove_all(dir);
       }
     } exe_cleanup{exe_dir};
-    Fixture f(daemon_exe, suite == "holder_survives_restart" ||
-                              suite == "holder_self_rebuild");
+    Fixture f(daemon_exe,
+              suite == "holder_survives_restart" ||
+                  suite == "holder_self_rebuild",
+              suite == "config_sync" || suite == "codec");
     if (suite == "lsp")
       lsp(f);
     else if (suite == "proposals_and_disk")
       proposals_and_disk(f);
     else if (suite == "search")
       search(f);
-    else if (suite == "codec")
+    else if (suite == "codec") {
       codec(f);
+      config_sync(f);
+    } else if (suite == "config_sync")
+      config_sync(f);
     else if (suite == "terminal")
       terminal(f, fs::canonical("/proc/self/exe"));
     else if (suite == "syntax")
