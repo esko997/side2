@@ -1,4 +1,5 @@
 local editor, api = side2.editor, side2.state
+local ensure_commands -- defined near the bottom; used from draw
 
 -- Positions are zero-based byte offsets into a daemon-validated UTF-8 buffer.
 local function continuation(t, p)
@@ -236,6 +237,29 @@ local function move(old, new)
         else editor.replace(old, old, "", new) end
     end
 end
+-- Registers mirror the system clipboard: yanks/deletes write it, and p/P read
+-- it back. Linewise registers travel with a trailing newline, so lines copied
+-- from other apps paste linewise too.
+local function set_register(s, text, linewise)
+    s.register = text
+    s.linewise = linewise and true or false
+    local clip = s.linewise and (text .. "\n") or text
+    s.reg_clip = clip
+    if side2.clipboard and clip ~= "" then pcall(side2.clipboard.set, clip) end
+end
+local function get_register(s)
+    local clip
+    if side2.clipboard then
+        local ok, v = pcall(side2.clipboard.get)
+        if ok then clip = v end
+    end
+    if clip and clip ~= "" and clip ~= s.reg_clip then
+        clip = clip:gsub("\r\n", "\n")
+        if clip:sub(-1) == "\n" then return clip:sub(1, -2), true end
+        return clip, false
+    end
+    return s.register, s.linewise
+end
 local function clear_pending(s)
     s.pending = nil
     s.op = nil
@@ -264,8 +288,7 @@ local function apply_operator(s, op, t, p, a, b, linewise, record_spec)
     if linewise then
         local la = first(t, a)
         local lb = limit(t, b)
-        s.register = t:sub(la + 1, lb)
-        s.linewise = true
+        set_register(s, t:sub(la + 1, lb), true)
         if op == "y" then
             move(p, la)
         elseif op == "c" then
@@ -279,8 +302,7 @@ local function apply_operator(s, op, t, p, a, b, linewise, record_spec)
         end
         return
     end
-    s.register = t:sub(a + 1, b)
-    s.linewise = false
+    set_register(s, t:sub(a + 1, b), false)
     if op == "y" then
         move(p, a)
     elseif op == "c" then
@@ -327,7 +349,7 @@ local function replay_last(s)
             if endp < lb then endp = following(t, endp) end
         end
         if endp > p then
-            s.register = t:sub(p + 1, endp); s.linewise = false
+            set_register(s, t:sub(p + 1, endp), false)
             editor.replace(p, endp, "", endp == lb and math.max(a, previous(t, p)) or p)
         end
     elseif lc.kind == "insert" then
@@ -545,10 +567,18 @@ local function action(s, k)
         clear_pending(s)
         if k == "d" or k == "x" or k == "y" or k == "c" then
             local a, b = selected(s, t, p)
-            s.register = t:sub(a + 1, b); s.linewise = false
+            set_register(s, t:sub(a + 1, b), false)
             if k ~= "y" then editor.replace(a, b, "", a) else move(p, a) end
             normal(s)
             if k == "c" then s.mode = "INSERT" end
+        elseif k == "p" or k == "P" then
+            local a, b = selected(s, t, p)
+            local reg, lw = get_register(s)
+            if reg then
+                local ins = lw and (reg .. "\n") or reg
+                editor.replace(a, b, ins, a + math.max(0, #ins - 1))
+            end
+            normal(s)
         elseif k == "v" then
             normal(s)
         end
@@ -581,7 +611,14 @@ local function action(s, k)
     if k == "v" then
         s.mode = "VISUAL"; s.anchor = p; editor.select(selected(s, t, p))
     elseif k == ":" then
-        s.mode = "COMMAND"; s.command = ""; s.message = nil
+        s.message = nil
+        local pal = side2.ui and side2.ui.state and side2.ui.state("palette")
+        local ok, mod = pcall(side2.ui.load, "panes/palette.lua")
+        if pal and ok and mod and mod.open_ex then
+            mod.open_ex(pal, nil, s.window)
+        else
+            s.mode = "COMMAND"; s.command = ""
+        end
     elseif k == "i" or k == "a" or k == "I" or k == "A" or k == "O" or k == "o" then
         if k == "a" then move(p, math.min(b, following(t, p)))
         elseif k == "I" then move(p, first_nonblank(t, p))
@@ -595,21 +632,98 @@ local function action(s, k)
         for _ = 1, cnt do
             if endp < b then endp = following(t, endp) end
         end
-        s.register = t:sub(p + 1, endp); s.linewise = false
+        set_register(s, t:sub(p + 1, endp), false)
         editor.replace(p, endp, "", endp == b and math.max(a, previous(t, p)) or p)
         s.last_change = {kind = "x", count = cnt}
-    elseif k == "p" and s.register then
-        if s.linewise then
-            if #t == 0 then editor.replace(0, 0, s.register, 0)
-            elseif b == #t then editor.replace(b, b, "\n" .. s.register, b + 1)
-            else editor.replace(b + 1, b + 1, s.register .. "\n", b + 1) end
+    elseif k == "p" or k == "P" then
+        local reg, lw = get_register(s)
+        if not reg or (reg == "" and not lw) then return end
+        if cnt > 1 then
+            local parts = {}
+            for i = 1, cnt do parts[i] = reg end
+            reg = table.concat(parts, lw and "\n" or "")
+        end
+        if lw then
+            if #t == 0 then editor.replace(0, 0, reg, 0)
+            elseif k == "P" then editor.replace(a, a, reg .. "\n", a)
+            elseif b == #t then editor.replace(b, b, "\n" .. reg, b + 1)
+            else editor.replace(b + 1, b + 1, reg .. "\n", b + 1) end
         else
-            local n = math.min(b, following(t, p))
-            editor.replace(n, n, s.register, n + previous(s.register, #s.register))
+            local n = k == "P" and p or math.min(b, following(t, p))
+            editor.replace(n, n, reg, n + previous(reg, #reg))
         end
     elseif k == "u" then
         editor.undo()
     end
+end
+
+local ARROW_MOTIONS = {
+    Left = "h", Right = "l", Up = "k", Down = "j", Home = "0", End = "$",
+}
+
+-- INSERT-mode readline chords. Returns true when handled.
+local function readline(s, k)
+    local t, p = editor.snapshot()
+    local a, b = first(t, p), limit(t, p)
+    if k == "A" then move(p, a)
+    elseif k == "E" then move(p, b)
+    elseif k == "H" then
+        if p > 0 then local q = previous(t, p); editor.replace(q, p, "", q) end
+    elseif k == "W" then
+        local q = p
+        while q > a and t:sub(q, q):match("[ \t]") do q = q - 1 end
+        while q > a and not t:sub(q, q):match("[ \t]") do q = q - 1 end
+        if q == p and p > 0 then q = previous(t, p) end -- at line start: join lines
+        if q < p then editor.replace(q, p, "", q) end
+    elseif k == "U" then
+        if a < p then editor.replace(a, p, "", a) end
+    elseif k == "K" then
+        if p < b then editor.replace(p, b, "", p) end
+    else
+        return false
+    end
+    -- Edits other than plain typing make dot-repeat of this insert unreliable.
+    if s.insert_rec and k ~= "A" and k ~= "E" then s.insert_rec.spec = nil end
+    return true
+end
+
+-- Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+A in the editor. Returns true when handled.
+local function clipboard_chord(s, k)
+    local t, p = editor.snapshot()
+    if k == "A" then
+        -- Select all as a VISUAL selection (INSERT keeps readline's Ctrl+A).
+        if #t == 0 then return true end
+        clear_pending(s)
+        s.mode = "VISUAL"
+        s.anchor = 0
+        move(p, previous(t, #t))
+        editor.select(0, #t)
+        return true
+    end
+    if s.mode == "VISUAL" and (k == "C" or k == "X") then
+        local a, b = selected(s, t, p)
+        set_register(s, t:sub(a + 1, b), false)
+        if k == "X" then editor.replace(a, b, "", a) else move(p, a) end
+        normal(s)
+        return true
+    end
+    if k == "C" then
+        -- Mouse selection in NORMAL/INSERT: copy it (keeps registers in sync via clipboard).
+        return editor.copy and editor.copy() or false
+    end
+    if k == "X" then
+        return editor.cut and editor.cut() or false
+    end
+    if k == "V" then
+        if s.mode == "VISUAL" then
+            -- editor.select() mirrors the VISUAL range, so paste replaces it.
+            if editor.paste then editor.paste() end
+            normal(s, true)
+            return true
+        end
+        return editor.paste and editor.paste() or false
+    end
+    return false
 end
 
 local function event(s, ev)
@@ -617,6 +731,7 @@ local function event(s, ev)
     local info = api.info()
     if info.focus ~= "editor" or info.save_prompt then return end
     if s.buffer ~= info.buffer then normal(s, true); s.buffer = info.buffer end
+    if ev.window then s.window = ev.window end
     local k = ev.key
     if ev.kind == "key" then
         if s.hover or s.completions then
@@ -643,7 +758,29 @@ local function event(s, ev)
             normal(s); return true
         end
         if ev.ctrl and not ev.shift and not ev.alt and k == "R" and s.mode == "NORMAL" then editor.redo(); return true end
+        if ev.ctrl and not ev.shift and not ev.alt and not ev.super then
+            if s.mode == "INSERT" and readline(s, k) then return true end
+            if s.mode ~= "COMMAND" and clipboard_chord(s, k) then return true end
+        end
         if ev.ctrl or ev.alt or ev.super then return false end
+        -- Arrow / paging keys are motions in NORMAL and VISUAL (and after an operator).
+        if s.mode == "NORMAL" or s.mode == "VISUAL" then
+            local m = ARROW_MOTIONS[k]
+            if m then
+                if k == "Home" then s.count_buf = "" end -- "0" would extend a count
+                -- Shift+arrows start / extend a VISUAL selection like other editors.
+                if ev.shift and s.mode == "NORMAL" and not s.op then action(s, "v") end
+                action(s, m)
+                return true
+            end
+            if k == "PageUp" or k == "PageDown" then
+                local n = math.max(1, s.page_lines or 20)
+                local prefix = s.count_buf ~= "" and (tonumber(s.count_buf) or 1) or 1
+                s.count_buf = tostring(math.min(9999, n * prefix))
+                action(s, k == "PageDown" and "j" or "k")
+                return true
+            end
+        end
         if s.mode == "INSERT" then
             if s.insert_rec then
                 if k == "Return" or k == "Keypad Enter" then s.insert_rec.typed = (s.insert_rec.typed or "") .. "\n"
@@ -685,7 +822,35 @@ local function event(s, ev)
     return true
 end
 
+-- Commands this module contributes (palette + Settings Keybinds). Registered
+-- lazily from draw so they survive UI reloads; init.lua may also call
+-- `register_commands(side2.commands)` explicitly.
+local function register_commands(C)
+    if not C or not C.register then return end
+    C.register("editor.line_numbers_toggle", {
+        title = "Toggle Editor Line Numbers",
+        category = "View",
+        run = function()
+            if editor.line_numbers then editor.line_numbers(not editor.line_numbers()) end
+        end,
+    })
+    C.register("editor.select_all", {
+        title = "Select All in Editor",
+        category = "Edit",
+        run = function()
+            api.focus("editor")
+            if editor.select_all then return editor.select_all() end
+        end,
+    })
+end
+
+ensure_commands = function()
+    local C = side2.commands
+    if C and C.get and not C.get("editor.line_numbers_toggle") then register_commands(C) end
+end
+
 return {
+    register_commands = register_commands,
     init = function(s) normal(s); s.buffer = api.info().buffer end,
     on_event = function(s, ev)
         local ok, handled = pcall(event, s, ev)
@@ -695,6 +860,9 @@ return {
     draw = function(s, d, r)
         if s.buffer ~= api.info().buffer then normal(s, true); s.buffer = api.info().buffer end
         side2._editor_mode = s.mode
+        local line_h = api.info().line or 18
+        s.page_lines = math.max(1, math.floor(r.y / math.max(1, line_h)) - 4)
+        ensure_commands()
         local pending = ""
         if s.mode ~= "COMMAND" and s.mode ~= "INSERT" then
             if s.op_count and s.op_count > 1 then pending = pending .. tostring(s.op_count) end

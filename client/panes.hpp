@@ -9,6 +9,7 @@ struct MountedView {
   SessionId session_id;
   BufferId buffer_id;
   Rect box;
+  float gutter{}; // editor line-number gutter width inside `box`
 };
 struct Panes {
   Workspace *ws_ptr;
@@ -28,6 +29,10 @@ struct Panes {
     navigated = false;
   }
   Rect editor_box, terminal_box;
+  // Editor line-number gutter: shared by every window, toggled from Lua via
+  // side2.editor.line_numbers(bool) / `:set number` / `:ln`.
+  static inline bool line_numbers = true;
+  float editor_gutter{};
   std::vector<MountedView> mounted;
   int editor_top{}, editor_left{};
   struct CachedHighlights {
@@ -59,6 +64,8 @@ struct Panes {
   bool pointer_move(float x, float y, Font &);
   void pointer_up();
   bool copy_selection();
+  bool cut_selection();
+  bool select_all();
   bool paste_clipboard();
   void text(std::string_view);
   void key(const SDL_KeyboardEvent &);

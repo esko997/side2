@@ -176,6 +176,13 @@ function T.input_draw(id, st, r, opts)
     if text == "" and opts.placeholder then
         d.text(r.x + pad, ty, opts.placeholder, T.theme.dim)
     else
+        if opts.focused and st.anchor and st.anchor ~= st.cursor then
+            local a = math.max(0, math.min(#text, math.min(st.anchor, st.cursor or #text)))
+            local b = math.max(0, math.min(#text, math.max(st.anchor, st.cursor or #text)))
+            local sx = r.x + pad + d.measure_text(text:sub(1, a))
+            local sw = d.measure_text(text:sub(a + 1, b))
+            d.rect(sx, ty, math.max(2, sw), lh, 0x39546bff, 2)
+        end
         d.text(r.x + pad, ty, text, T.theme.ink)
     end
     if opts.focused then
@@ -201,63 +208,146 @@ local function utf8_next(s, idx)
     return idx
 end
 
+-- Selection model: `st.anchor` (byte offset) marks the other end of a selection
+-- when it differs from `st.cursor`; nil means no selection.
+local function input_selection(st)
+    if st.anchor and st.anchor ~= st.cursor then
+        local a = math.max(0, math.min(#st.text, st.anchor))
+        return math.min(a, st.cursor), math.max(a, st.cursor)
+    end
+end
+T.input_selection = input_selection
+
+local function input_replace(st, a, b, ins, opts)
+    st.text = st.text:sub(1, a) .. (ins or "") .. st.text:sub(b + 1)
+    st.cursor = a + #(ins or "")
+    st.anchor = nil
+    if opts.on_change then opts.on_change(st.text) end
+end
+
+local function is_space(c) return c == " " or c == "\t" end
+
+-- Start of the whitespace-delimited word before `p` (readline unix-word-rubout).
+local function word_back(s, p)
+    while p > 0 and is_space(s:sub(p, p)) do p = p - 1 end
+    while p > 0 and not is_space(s:sub(p, p)) do p = p - 1 end
+    return p
+end
+
+local function word_forward(s, p)
+    while p < #s and is_space(s:sub(p + 1, p + 1)) do p = p + 1 end
+    while p < #s and not is_space(s:sub(p + 1, p + 1)) do p = p + 1 end
+    return p
+end
+
+local function clip_get()
+    if not side2.clipboard then return "" end
+    local ok, v = pcall(side2.clipboard.get)
+    return ok and v or ""
+end
+
+local function clip_set(text)
+    if side2.clipboard and text ~= "" then pcall(side2.clipboard.set, text) end
+end
+
+-- Single-line editing with readline-style chords:
+--   Ctrl+A select all (again: jump to start)   Ctrl+E end
+--   Ctrl+W delete word back   Ctrl+U kill to start   Ctrl+K kill to end
+--   Ctrl+C copy (selection, else whole line)   Ctrl+X cut   Ctrl+V paste
+--   Shift+Left/Right/Home/End extend selection, Ctrl+Left/Right move by word.
 function T.input_event(st, ev, opts)
     opts = opts or {}
     st.text = st.text or ""
     st.cursor = math.max(0, math.min(#st.text, st.cursor or #st.text))
     if ev.kind == "text" then
         local ins = ev.key or ""
-        st.text = st.text:sub(1, st.cursor) .. ins .. st.text:sub(st.cursor + 1)
-        st.cursor = st.cursor + #ins
-        if opts.on_change then opts.on_change(st.text) end
+        local a, b = input_selection(st)
+        if a then input_replace(st, a, b, ins, opts)
+        else input_replace(st, st.cursor, st.cursor, ins, opts) end
         return true
     end
     if ev.kind ~= "key" then return false end
     local k = ev.key
+    local ctrl = ev.ctrl and not ev.alt and not ev.super
+    local sel_a, sel_b = input_selection(st)
+
+    -- Cursor movement; Shift extends the selection.
+    local function move_to(pos)
+        if ev.shift then
+            st.anchor = st.anchor or st.cursor
+        else
+            st.anchor = nil
+        end
+        st.cursor = math.max(0, math.min(#st.text, pos))
+        if st.anchor == st.cursor then st.anchor = nil end
+        return true
+    end
+
     if k == "Escape" then
         if opts.on_cancel then opts.on_cancel() end
         return true
     elseif k == "Return" or k == "Keypad Enter" then
         if opts.on_submit then opts.on_submit(st.text) end
         return true
-    elseif k == "Backspace" then
-        if st.cursor > 0 then
+    elseif k == "Backspace" or (ctrl and k == "H") then
+        if sel_a then input_replace(st, sel_a, sel_b, "", opts)
+        elseif st.cursor > 0 then
             local prev = utf8_prev(st.text, st.cursor)
-            st.text = st.text:sub(1, prev) .. st.text:sub(st.cursor + 1)
-            st.cursor = prev
-            if opts.on_change then opts.on_change(st.text) end
+            input_replace(st, prev, st.cursor, "", opts)
         end
         return true
     elseif k == "Delete" then
-        if st.cursor < #st.text then
-            local nxt = utf8_next(st.text, st.cursor)
-            st.text = st.text:sub(1, st.cursor) .. st.text:sub(nxt + 1)
-            if opts.on_change then opts.on_change(st.text) end
+        if sel_a then input_replace(st, sel_a, sel_b, "", opts)
+        elseif st.cursor < #st.text then
+            input_replace(st, st.cursor, utf8_next(st.text, st.cursor), "", opts)
         end
         return true
     elseif k == "Left" then
-        st.cursor = utf8_prev(st.text, st.cursor)
-        return true
+        if not ev.shift and sel_a and not ev.ctrl then return move_to(sel_a) end
+        return move_to(ev.ctrl and word_back(st.text, st.cursor) or utf8_prev(st.text, st.cursor))
     elseif k == "Right" then
-        st.cursor = utf8_next(st.text, st.cursor)
+        if not ev.shift and sel_a and not ev.ctrl then return move_to(sel_b) end
+        return move_to(ev.ctrl and word_forward(st.text, st.cursor) or utf8_next(st.text, st.cursor))
+    elseif k == "Home" then
+        return move_to(0)
+    elseif k == "End" or (ctrl and k == "E") then
+        return move_to(#st.text)
+    elseif ctrl and k == "A" then
+        if sel_a == 0 and sel_b == #st.text then
+            st.anchor = nil
+            st.cursor = 0
+        elseif #st.text > 0 then
+            st.anchor = 0
+            st.cursor = #st.text
+        end
         return true
-    elseif k == "Home" or (ev.ctrl and k == "A") then
-        st.cursor = 0
+    elseif ctrl and k == "W" then
+        if sel_a then input_replace(st, sel_a, sel_b, "", opts)
+        else input_replace(st, word_back(st.text, st.cursor), st.cursor, "", opts) end
         return true
-    elseif k == "End" or (ev.ctrl and k == "E") then
-        st.cursor = #st.text
+    elseif ctrl and k == "U" then
+        input_replace(st, 0, st.cursor, "", opts)
         return true
-    elseif ev.ctrl and k == "U" then
-        st.text = st.text:sub(st.cursor + 1)
-        st.cursor = 0
-        if opts.on_change then opts.on_change(st.text) end
+    elseif ctrl and k == "K" then
+        input_replace(st, st.cursor, #st.text, "", opts)
         return true
-    elseif ev.ctrl and k == "V" and side2.clipboard then
-        local clip = (side2.clipboard.get() or ""):gsub("[\r\n].*$", "")
+    elseif ctrl and k == "C" then
+        clip_set(sel_a and st.text:sub(sel_a + 1, sel_b) or st.text)
+        return true
+    elseif ctrl and k == "X" then
+        if sel_a then
+            clip_set(st.text:sub(sel_a + 1, sel_b))
+            input_replace(st, sel_a, sel_b, "", opts)
+        else
+            clip_set(st.text)
+            input_replace(st, 0, #st.text, "", opts)
+        end
+        return true
+    elseif ctrl and k == "V" then
+        local clip = clip_get():gsub("[\r\n].*$", "")
         if clip ~= "" then
-            st.text = st.text:sub(1, st.cursor) .. clip .. st.text:sub(st.cursor + 1)
-            st.cursor = st.cursor + #clip
-            if opts.on_change then opts.on_change(st.text) end
+            if sel_a then input_replace(st, sel_a, sel_b, clip, opts)
+            else input_replace(st, st.cursor, st.cursor, clip, opts) end
         end
         return true
     end

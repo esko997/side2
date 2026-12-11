@@ -230,6 +230,22 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
     total_lines = 1 + int(std::count(s.begin(), s.end(), '\n'));
     top = std::max(0, caret_line - visible / 2);
   }
+  // Line-number gutter: reserve digits for the last line (min 3) plus padding,
+  // then lay the text out in the remaining box. Numbers are painted after the
+  // text so horizontally scrolled lines never show through the gutter.
+  Rect full = box;
+  float gutter = 0;
+  if (line_numbers && box.w > f.cell * 12) {
+    int digits = 1;
+    for (int n = std::max(1, total_lines); n >= 10; n /= 10)
+      ++digits;
+    gutter = float(std::max(3, digits) + 2) * f.cell;
+    box = {box.x + gutter, box.y, box.w - gutter, box.h};
+  }
+  mounted.back().gutter = gutter;
+  if (active)
+    editor_gutter = gutter;
+  std::vector<std::pair<float, unsigned>> gutter_rows;
   float cx = f.text(
       nullptr, 0, 0,
       expand(s.substr(line_start(s, cursor), cursor - line_start(s, cursor))),
@@ -374,11 +390,26 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
                      diag.severity == 1 ? 0xe89b9bff : 0xe4c084ff);
         }
     }
+    if (gutter > 0)
+      gutter_rows.push_back({y, unsigned(top + row + 1)});
     if (active && ws.focus == "editor" && caret_line == row + top)
       scene.rect({box.x + cx - left_px, y, 2, float(f.line)}, 0x89d6baff);
     if (end == s.size())
       break;
     offset = end + 1;
+  }
+  if (gutter > 0) {
+    scene.rect({full.x, full.y, gutter, full.h}, 0x161c22ff);
+    scene.rect({full.x + gutter - 1, full.y, 1, full.h}, 0x26313bff);
+    for (auto [gy, number] : gutter_rows) {
+      if (gy >= full.y + full.h)
+        break;
+      auto label = std::to_string(number);
+      float w = f.text(nullptr, 0, 0, label, 0);
+      bool current = int(number) == caret_line + 1;
+      f.text(&scene, full.x + gutter - f.cell * 1.5f - w, gy, label,
+             current ? 0xc8d3dcff : 0x56646fff);
+    }
   }
   if (total_lines > visible && box.w > 12 && box.h > 20) {
     float frac = std::clamp(float(visible) / float(total_lines), 0.08f, 1.f);
@@ -505,7 +536,9 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
       if (it->buffer_id != ws.buffer.buffer_id)
         ws.open(it->buffer_id);
       ws.focus = "editor";
-      size_t pos = editor_offset_at(ws.buffer, f, it->box, editor_top,
+      Rect text_box{it->box.x + it->gutter, it->box.y,
+                    std::max(1.f, it->box.w - it->gutter), it->box.h};
+      size_t pos = editor_offset_at(ws.buffer, f, text_box, editor_top,
                                     editor_left, x, y);
       if (clicks >= 2 && !ws.buffer.text.empty()) {
         size_t a = pos, b = pos;
@@ -551,7 +584,9 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
 bool Panes::pointer_move(float x, float y, Font &f) {
   auto &ws = *ws_ptr;
   if (dragging_editor) {
-    size_t pos = editor_offset_at(ws.buffer, f, editor_box, editor_top,
+    Rect text_box{editor_box.x + editor_gutter, editor_box.y,
+                  std::max(1.f, editor_box.w - editor_gutter), editor_box.h};
+    size_t pos = editor_offset_at(ws.buffer, f, text_box, editor_top,
                                   editor_left, x, y);
     selection_buffer = ws.buffer.buffer_id;
     selection_start = std::min(drag_anchor, pos);
@@ -624,6 +659,28 @@ bool Panes::copy_selection() {
     return true;
   }
   return false;
+}
+bool Panes::cut_selection() {
+  auto &ws = *ws_ptr;
+  if (ws.focus != "editor" || save_prompt || !copy_selection())
+    return false;
+  size_t a = selection_start, b = selection_end;
+  selection_start = selection_end = 0;
+  ws.edit(a, b, {}, a);
+  follow = true;
+  return true;
+}
+bool Panes::select_all() {
+  auto &ws = *ws_ptr;
+  if (ws.focus != "editor" || save_prompt)
+    return false;
+  selection_buffer = ws.buffer.buffer_id;
+  selection_start = 0;
+  selection_end = ws.buffer.text.size();
+  if (ws.buffer.cursor_byte_offset != selection_end)
+    ws.set_cursor(selection_end);
+  follow = true;
+  return true;
 }
 bool Panes::paste_clipboard() {
   auto &ws = *ws_ptr;
@@ -710,6 +767,25 @@ void Panes::key(const SDL_KeyboardEvent &k) {
   }
   auto &b = ws.buffer;
   size_t pos = b.cursor_byte_offset, to = pos;
+  // Plain editor clipboard chords (fallback when no Lua keymap consumed them).
+  if (ctrl && !(k.mod & (SDL_KMOD_ALT | SDL_KMOD_SHIFT | SDL_KMOD_GUI))) {
+    switch (code) {
+    case SDL_SCANCODE_C:
+      copy_selection();
+      return;
+    case SDL_SCANCODE_X:
+      cut_selection();
+      return;
+    case SDL_SCANCODE_V:
+      paste_clipboard();
+      return;
+    case SDL_SCANCODE_A:
+      select_all();
+      return;
+    default:
+      break;
+    }
+  }
   if (ctrl && code == SDL_SCANCODE_S) {
     if (b.path.empty()) {
       save_prompt = true;
