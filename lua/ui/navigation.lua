@@ -134,6 +134,8 @@ end
 -- session/buffer, preferring the tab's recorded active_leaf.
 function M.current_leaf(tab)
     if not tab or not tab.nodes or #tab.nodes == 0 then return nil end
+    local active = tab.nodes[tab.active_leaf]
+    if side2.ui.load("templates.lua").is_tool(active) then return tab.active_leaf end
     local info = api.info()
     local focus = info.focus
     local function matches(i)
@@ -204,7 +206,7 @@ local DIRS = {
 -- panes overlapping on the perpendicular axis, then the nearest edge. On a tie
 -- (e.g. two stacked panes beside the current one) prefer `prefer` (the pane we
 -- came from), then the smallest center offset, then the top/left-most.
-function M.neighbor(tab, idx, dir, rect, prefer)
+function M.neighbor(tab, idx, dir, rect, prefer, adjacent_only)
     local d = DIRS[dir]
     if not d then return nil end
     local rects = M.leaf_rects(tab, rect)
@@ -225,7 +227,7 @@ function M.neighbor(tab, idx, dir, rect, prefer)
                 center_off = math.abs((r.x + r.w / 2) - (cur.x + cur.w / 2))
                 pos = r.x
             end
-            if gap >= -2 then
+            if gap >= -2 and (not adjacent_only or (gap <= 4 and overlap > 0)) then
                 cands[#cands + 1] = {
                     i = i,
                     rank = (overlap > 0 and 0 or 1) * 1e9 + math.max(0, gap),
@@ -530,6 +532,263 @@ function M.next_attention(s)
     end
     s._nav_attn_last = pick.key
     return M.jump_to_candidate(pick)
+end
+
+local ui = side2.ui
+local templates = ui.load("templates.lua")
+local T = ui.load("toolkit.lua")
+local function windows() return ui.load("pane_windows.lua") end
+
+-- Match the split tree, allowing only daemon rounding (ratios are thousandths).
+-- Ignore selection and tab metadata: either may change independently of layout.
+local function same_layout(a, b)
+    if #a ~= #b then return false end
+    for i, n in ipairs(a) do
+        local m = b[i]
+        if n.is_split ~= m.is_split then return false end
+        if n.is_split then
+            if n.first ~= m.first or n.second ~= m.second or n.vertical ~= m.vertical
+                or math.abs(n.ratio - m.ratio) > 0.00051 then return false end
+        elseif templates.entity_key(n) ~= templates.entity_key(m) or n.pane_name ~= m.pane_name then
+            return false
+        end
+    end
+    return true
+end
+
+local function current_layout(tab)
+    local ws, _, fresh = M.active()
+    if tab and fresh and fresh.id == tab.id and same_layout(tab.nodes, fresh.nodes) then return ws, fresh end
+end
+
+local function commit_tree(tab, nodes, focused)
+    spaces.tab_update(tab.id, templates.layout(tab, nodes, focused))
+    tab.nodes, tab.active_leaf = nodes, focused
+end
+
+function M.swap_leaves(tab, idx_a, idx_b)
+    local _, fresh = current_layout(tab)
+    if idx_a == idx_b or not is_leaf(fresh, idx_a) or not is_leaf(fresh, idx_b) then return false end
+    local nodes = copy_nodes(fresh.nodes)
+    nodes[idx_a], nodes[idx_b] = nodes[idx_b], nodes[idx_a]
+    local map = {}
+    for i = 1, #nodes do map[i] = i end
+    map[idx_a], map[idx_b] = idx_b, idx_a
+    commit_tree(fresh, nodes, idx_b)
+    windows().reindex(fresh, map)
+    return M.focus_leaf(fresh, idx_b)
+end
+
+-- Tree leaves are old node indices. Flatten once at commit to get the exact
+-- remapping, even when several windows refer to the same buffer or PTY.
+local function prune(nodes, i, victim)
+    if i == victim then return nil end
+    local n = nodes[i]
+    if not n.is_split then return i end
+    local a, b = prune(nodes, n.first, victim), prune(nodes, n.second, victim)
+    if not a or not b then return a or b end
+    return {a, b, vertical = n.vertical, ratio = n.ratio}
+end
+
+local function flatten(tree, original, out, map)
+    local i = #out + 1
+    if type(tree) == "number" then
+        out[i], map[tree] = original[tree], i
+    else
+        local n = {is_split = true, vertical = tree.vertical, ratio = tree.ratio}
+        out[i] = n
+        n.first = flatten(tree[1], original, out, map)
+        n.second = flatten(tree[2], original, out, map)
+    end
+    return i
+end
+
+-- When two non-siblings share a whole side, their union is a rectangle.
+-- Repartition the remaining rectangles at existing full-length dividers so
+-- the focused leaf gains the vacated area without shifting unrelated leaves.
+local function partition(ids, rects)
+    if #ids == 1 then return ids[1] end
+    for _, axis in ipairs({{"x", "w"}, {"y", "h"}}) do
+        local pos, size = axis[1], axis[2]
+        table.sort(ids, function(i, j) return rects[i][pos] < rects[j][pos] end)
+        local lo, hi = rects[ids[1]][pos], 0
+        for _, id in ipairs(ids) do hi = math.max(hi, rects[id][pos] + rects[id][size]) end
+        local edge = lo
+        for k = 1, #ids - 1 do
+            local r = rects[ids[k]]
+            edge = math.max(edge, r[pos] + r[size])
+            if rects[ids[k + 1]][pos] == edge + 4 then
+                local ratio = (edge - lo + 2.25) / (hi - lo)
+                if ratio >= MIN_RATIO and ratio <= MAX_RATIO then
+                    local first, second = {}, {}
+                    for j, id in ipairs(ids) do
+                        local group = j <= k and first or second
+                        group[#group + 1] = id
+                    end
+                    local a, b = partition(first, rects), partition(second, rects)
+                    if a and b then return {a, b, vertical = pos == "x", ratio = ratio} end
+                    return -- bounded work for an unsliceable or constrained layout
+                end
+            end
+        end
+    end
+end
+
+local function merged_tree(tab, idx, victim, content)
+    if parent_of(tab, idx) == parent_of(tab, victim) then return end
+    local rects = M.leaf_rects(tab, content)
+    local a, b = rects[idx], rects[victim]
+    if a.y == b.y and a.h == b.h and (a.x + a.w + 4 == b.x or b.x + b.w + 4 == a.x) then
+        a.x, a.w = math.min(a.x, b.x), a.w + b.w + 4
+    elseif a.x == b.x and a.w == b.w and (a.y + a.h + 4 == b.y or b.y + b.h + 4 == a.y) then
+        a.y, a.h = math.min(a.y, b.y), a.h + b.h + 4
+    else
+        return -- partial side at a T junction: collapse the victim's parent
+    end
+    local ids = {}
+    for i in pairs(rects) do if i ~= victim then ids[#ids + 1] = i end end
+    return partition(ids, rects)
+end
+
+local function undo_stacks()
+    local h = H()
+    local host = api.info().host or "local"
+    h.chomp = h.chomp or {}
+    h.chomp[host] = h.chomp[host] or {}
+    return h.chomp[host]
+end
+
+function M.forget_unchomp(tab_id)
+    undo_stacks()[tab_id] = nil
+end
+
+-- Hints can supply (tab, target) or (tab, focused, target).
+function M.chomp_leaf(tab, idx, victim, content)
+    local ws, fresh = current_layout(tab)
+    if not fresh then return false end
+    if not victim then idx, victim = M.current_leaf(fresh), idx end
+    if idx == victim or not is_leaf(fresh, idx) or not is_leaf(fresh, victim) then return false end
+    local before = copy_nodes(fresh.nodes)
+    local n = before[victim]
+    n.home_space_id, n.home_tab_id = templates.home(fresh, n)
+    windows().remember_home(ws, fresh, victim)
+    local tree = merged_tree(fresh, idx, victim, content) or prune(before, 1, victim)
+    local nodes, map = {}, {}
+    flatten(tree, before, nodes, map)
+    commit_tree(fresh, nodes, map[idx])
+    local removed = windows().reindex(fresh, map)
+    local stacks = undo_stacks()
+    local stack = stacks[tab.id]
+    if not stack or not same_layout(stack[#stack].after, before) then stack = {} end
+    stacks[tab.id] = stack
+    stack[#stack + 1] = {before = before, after = nodes, source = idx, map = map, removed = removed}
+    return M.focus_leaf(fresh, map[idx])
+end
+
+function M.unchomp()
+    local _, _, tab = M.active()
+    local stacks = undo_stacks()
+    local stack = tab and stacks[tab.id]
+    local entry = stack and stack[#stack]
+    if not entry or not same_layout(tab.nodes, entry.after) then return false end
+    local nodes, inverse = copy_nodes(entry.before), {}
+    for old, current in pairs(entry.map) do
+        nodes[old], inverse[current] = tab.nodes[current], old
+    end
+    commit_tree(tab, nodes, entry.source)
+    windows().reindex(tab, inverse, entry.removed)
+    table.remove(stack)
+    if #stack == 0 then stacks[tab.id] = nil end
+    return M.focus_leaf(tab, entry.source)
+end
+
+local function directional(s, dir, action)
+    local _, _, tab = M.active()
+    local i = M.current_leaf(tab)
+    local target = i and M.neighbor(tab, i, dir, s.content_r, nil, true)
+    if target then return action(tab, i, target, s.content_r) end
+    return true
+end
+
+function M.toggle_dim()
+    local _, _, tab = M.active()
+    local i = M.current_leaf(tab)
+    local key = i and templates.entity_key(tab.nodes[i])
+    if not key then return false end
+    local slot = windows().slot(tab, i, true)
+    slot.dimmed = slot.dimmed or {}
+    slot.dimmed[key] = not slot.dimmed[key] or nil
+    return true
+end
+
+function M.draw_dim_scrim(d, r, tab, i, is_focused, auto_dim_unfocused)
+    if not is_leaf(tab, i) then return end
+    local slot = windows().slot(tab, i)
+    local manual = slot and slot.dimmed and slot.dimmed[templates.entity_key(tab.nodes[i])]
+    if manual or (auto_dim_unfocused and not is_focused) then
+        local rgb = T.theme.overlay - T.theme.overlay % 256
+        d.rect(r.x, r.y, r.w, r.h, rgb + (manual and 120 or 54))
+    end
+end
+
+function M.modal_open()
+    if T.menu_open() then return true end
+    for _, name in ipairs({"settings", "picker", "palette", "overview", "inbox", "task_review",
+        "pane_switcher", "herdr_picker", "hints", "inspector"}) do
+        local state = ui.state(name)
+        if state and (state.open or state.mode or state.active) then return true end
+    end
+    local km = ui.state("keymap")
+    if km and (km.hover or km.completions or km.mode == "COMMAND") then return true end
+    local sb, tb, q = ui.state("sidebar"), ui.state("tabbar"), ui.state("question")
+    return (sb and sb.modal) or (tb and tb.rename) or (q and q.prompt) or api.info().save_prompt
+end
+
+function M.focus_follows_mouse_move(s, ev)
+    if ev.kind ~= "move" or not (side2._settings and side2._settings.focus_follows_mouse) then return false end
+    if s.zoomed or s.drag_split or (ev.button or 0) ~= 0 or ui.captured() or M.modal_open()
+        or not T.inside(s.content_r, ev.x, ev.y) then
+        s.pane_hover = nil
+        return false
+    end
+    local _, _, tab = M.active()
+    if not tab then return false end
+    for i, r in pairs(M.leaf_rects(tab, s.content_r)) do
+        if T.inside(r, ev.x, ev.y) then
+            local key = table.concat({ev.window or 0, api.info().host or "local", tab.id, i,
+                templates.entity_key(tab.nodes[i]) or ""}, "/")
+            if key == s.pane_hover then return false end
+            s.pane_hover = key
+            if M.current_leaf(tab) ~= i then return M.focus_leaf(tab, i) end
+            return false
+        end
+    end
+    s.pane_hover = nil
+    return false
+end
+
+function M.register_actions(s)
+    local C = side2.commands
+    for _, d in ipairs({{"left", "Left", "h"}, {"down", "Down", "j"},
+        {"up", "Up", "k"}, {"right", "Right", "l"}}) do
+        C.register("pane.chomp_" .. d[1], {
+            title = "Chomp Pane " .. d[2], category = "Panes",
+            shortcut = "Space f c " .. d[2], chords = {"Alt+Space c " .. d[3]},
+            run = function() return directional(s, d[1], M.chomp_leaf) end,
+        })
+        C.register("pane.swap_" .. d[1], {
+            title = "Swap Pane " .. d[2], category = "Panes",
+            shortcut = "Alt+Shift+" .. d[2], chords = {"Alt+Space s " .. d[3]},
+            run = function() return directional(s, d[1], M.swap_leaves) end,
+        })
+    end
+    C.register("pane.unchomp", {title = "Restore Chomped Pane", category = "Panes",
+        shortcut = "Alt+Space c u", chords = {"Space f u"}, run = M.unchomp})
+    C.register("pane.toggle_dim", {title = "Toggle Pane Dimming", category = "Panes",
+        shortcut = "Alt+Space d", chords = {"Space f d"}, run = M.toggle_dim})
+    windows().register_actions()
+    ui.load("pane_zoom.lua").register(s)
+    ui.load("pane_popout.lua").register(s)
 end
 
 return M
