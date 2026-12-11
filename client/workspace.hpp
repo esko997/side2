@@ -20,6 +20,30 @@ class Workspace {
   std::function<void()> wake_ui;
   bool wake_pending{};
   std::set<SessionId> waiting_for_exit;
+  struct ScrollCache {
+    std::vector<Row> rows;
+    uint32_t start{}, total{};
+    // Distances from the live edge. Keep drawing shown while wanted is loading.
+    uint32_t wanted{}, shown{};
+    double remainder{};
+    bool valid{};
+    Generation generation{}, fetch_generation{};
+    RequestId pending{};
+    uint32_t fetch_start{};
+    bool covers(uint32_t offset, uint32_t height) const;
+  };
+  std::map<SessionId, ScrollCache> scroll_caches;
+  struct CachedBlocks {
+    Generation generation;
+    uint32_t max_blocks{};
+    TerminalBlocks data;
+  };
+  std::map<SessionId, CachedBlocks> block_cache;
+  Message request_sync(Message);
+  void update_scroll(SessionId, ScrollCache &, int direction);
+  void receive_scroll(Packet &);
+  void sync_active_history();
+  void reset_scroll(SessionId);
   void forget_terminal(SessionId);
   void remove_exited_terminal(SessionId);
   void init_connection();
@@ -45,7 +69,9 @@ public:
   std::optional<EditorContext> last_context;
   ProposalListing proposals;
   LayoutSnapshot layout;
-  std::vector<Row> history;
+  // Active viewport aliases for the Lua API. Rows are owned by scroll_caches.
+  std::span<const Row> history;
+  uint64_t scroll_rpc_count{};
   uint32_t scroll{};
   std::string focus = "editor", notice;
   bool refresh_buffer{};
@@ -72,7 +98,10 @@ public:
   void set_cursor(size_t cursor);
   void paste_terminal(SessionId, std::string utf8);
   void save(std::string path);
-  void scroll_terminal(int lines);
+  void scroll_terminal(SessionId, double lines);
+  void scroll_terminal(int lines) { scroll_terminal(screen.session_id, lines); }
+  uint32_t scroll_for(SessionId) const;
+  std::span<const Row> history_for(SessionId) const;
   void resize(int cols, int rows, int cw, int ch);
   void resize_session(SessionId, int cols, int rows, int cw, int ch);
   void claim_terminal_resize(SessionId id = {});

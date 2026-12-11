@@ -1,9 +1,18 @@
 #include "client/workspace.hpp"
 #include <algorithm>
+#include <cmath>
 #include <csignal>
+#include <iterator>
 #include <sys/socket.h>
 #include <sys/wait.h>
 namespace side2::ui {
+namespace {
+// Both request types use the same ordered socket. Tag asynchronous reads so
+// their replies wake the UI even while it is idle between input events.
+constexpr uint64_t scroll_request_bit = uint64_t{1} << 63;
+constexpr uint32_t scroll_chunk = 512, scroll_limit = 4096,
+                   prefetch_margin = 64;
+} // namespace
 void Workspace::init_connection() {
   try {
     timeval hs{6, 0};
@@ -101,7 +110,9 @@ void Workspace::read_loop() {
                    [&] { return packets.size() < 32 || !failure.empty(); });
       if (!failure.empty())
         return;
-      bool notify = !p.request_id.value && !wake_pending;
+      bool notify =
+          (!p.request_id.value || (p.request_id.value & scroll_request_bit)) &&
+          !wake_pending;
       wake_pending |= notify;
       packets.push_back(std::move(p));
       lock.unlock();
@@ -119,6 +130,32 @@ void Workspace::read_loop() {
   }
 }
 Message Workspace::request(Message m) {
+  if (auto *key = std::get_if<TerminalKeyEvent>(&m))
+    reset_scroll(key->session_id);
+  else if (auto *input = std::get_if<TerminalInputBytes>(&m))
+    reset_scroll(input->session_id);
+  else if (auto *paste = std::get_if<TerminalPaste>(&m))
+    reset_scroll(paste->session_id);
+  if (auto *blocks = std::get_if<TerminalBlocksRead>(&m)) {
+    // Wheel events change row placement in the link overlay, but the command
+    // blocks themselves can be reused until the terminal changes.
+    auto sid = blocks->session_id;
+    auto limit = blocks->max_blocks;
+    auto sc = screens.find(sid);
+    if (sc != screens.end()) {
+      auto gen = sc->second.generation;
+      auto it = block_cache.find(sid);
+      if (it != block_cache.end() && it->second.generation == gen &&
+          it->second.max_blocks == limit)
+        return it->second.data;
+      auto result = request_sync(std::move(m));
+      block_cache[sid] = {gen, limit, std::get<TerminalBlocks>(result)};
+      return result;
+    }
+  }
+  return request_sync(std::move(m));
+}
+Message Workspace::request_sync(Message m) {
   RequestId id{++serial};
   send_packet(socket.fd, {id, std::move(m)});
   for (;;) {
@@ -132,6 +169,10 @@ Message Workspace::request(Message m) {
     changed.notify_all();
     if (!p.request_id.value) {
       apply(p.message);
+      continue;
+    }
+    if (p.request_id.value & scroll_request_bit) {
+      receive_scroll(p);
       continue;
     }
     if (p.request_id != id)
@@ -157,7 +198,10 @@ void Workspace::drain() {
     packets.pop_front();
     lock.unlock();
     changed.notify_all();
-    apply(p.message);
+    if (p.request_id.value & scroll_request_bit)
+      receive_scroll(p);
+    else
+      apply(p.message);
   }
   bool more = false;
   {
@@ -183,6 +227,12 @@ void Workspace::drain() {
 void Workspace::frame(TerminalFrame f) {
   auto sid = f.session_id;
   auto &slot = screens[sid];
+  if (f.is_full_snapshot && (slot.cols != f.cols || slot.rows != f.rows ||
+                             slot.active_screen != f.active_screen)) {
+    scroll_caches.erase(sid);
+    if (sid == screen.session_id)
+      sync_active_history();
+  }
   if (f.is_full_snapshot || slot.session_id != sid) {
     slot = std::move(f);
   } else if (f.generation > slot.generation) {
@@ -192,6 +242,14 @@ void Workspace::frame(TerminalFrame f) {
     for (auto &row : f.changed)
       if (row.y < slot.changed.size())
         slot.changed[row.y] = std::move(row);
+  }
+  auto cache = scroll_caches.find(sid);
+  if (cache != scroll_caches.end() && cache->second.valid &&
+      !cache->second.wanted && cache->second.generation != slot.generation) {
+    // Preserve sub-line input even when a busy live terminal updates between
+    // two small wheel events.
+    cache->second.valid = false;
+    cache->second.rows.clear();
   }
   // After killing the selected PTY, a background frame must not claim focus.
   if (sid == screen.session_id || (!screen.session_id.value && !terminal_exited))
@@ -235,6 +293,7 @@ void Workspace::apply(Message &m) {
     if (sid != screen.session_id)
       unread.insert(sid);
   } else if (auto s = std::get_if<TerminalSignal>(&m)) {
+    block_cache.erase(s->session_id);
     if (s->session_id != screen.session_id) {
       unread.insert(s->session_id);
       if (s->kind == SignalKind::Notification || s->kind == SignalKind::Bell)
@@ -329,8 +388,8 @@ void Workspace::terminal(SessionId id) {
       request(TerminalClearFlags{screen.session_id});
     } catch (...) {
     }
-  history.clear();
-  scroll = last_cw = last_ch = 0;
+  sync_active_history();
+  last_cw = last_ch = 0;
 }
 SessionId Workspace::terminal_create(const std::string &cwd,
                                      const std::vector<std::string> &argv,
@@ -345,11 +404,13 @@ SessionId Workspace::terminal_create(const std::string &cwd,
   attention.erase(sid);
   statuses[sid] = {sid, false, false, true, -1};
   terminal_exited = false;
-  history.clear();
-  scroll = last_cw = last_ch = 0;
+  sync_active_history();
+  last_cw = last_ch = 0;
   return sid;
 }
 void Workspace::forget_terminal(SessionId sid) {
+  scroll_caches.erase(sid);
+  block_cache.erase(sid);
   waiting_for_exit.erase(sid);
   screens.erase(sid);
   statuses.erase(sid);
@@ -360,7 +421,7 @@ void Workspace::forget_terminal(SessionId sid) {
   last_sent_resize.erase(sid);
   if (screen.session_id == sid) {
     screen = {};
-    history.clear();
+    history = {};
     scroll = last_cw = last_ch = 0;
     terminal_exited = true;
   }
@@ -520,23 +581,192 @@ void Workspace::resize_session(SessionId id, int cols, int rows, int cw,
   } catch (const Problem &) {
     return;
   }
+  scroll_caches.erase(id);
+  if (id == screen.session_id)
+    sync_active_history();
   last_sent_resize[id] = want;
   if (id == screen.session_id) {
     last_cw = want.cw;
     last_ch = want.ch;
   }
 }
-void Workspace::scroll_terminal(int lines) {
-  auto id = screen.session_id;
-  auto total =
-      std::get<ScrollbackRows>(request(TerminalScrollbackRead{id, 0, 1})).total;
-  scroll = std::clamp<int64_t>(int64_t(scroll) + lines, 0, total);
-  history.clear();
-  if (scroll)
-    history =
-        std::get<ScrollbackRows>(request(TerminalScrollbackRead{
-                                     id, uint32_t(total - scroll),
-                                     std::min<unsigned>(scroll, screen.rows)}))
-            .rows;
+bool Workspace::ScrollCache::covers(uint32_t offset, uint32_t height) const {
+  if (!valid || offset > total)
+    return false;
+  auto first = total - offset;
+  return first >= start &&
+         size_t(first - start) + std::min(offset, height) <= rows.size();
+}
+uint32_t Workspace::scroll_for(SessionId sid) const {
+  auto it = scroll_caches.find(sid);
+  return it == scroll_caches.end() ? 0 : it->second.shown;
+}
+std::span<const Row> Workspace::history_for(SessionId sid) const {
+  auto it = scroll_caches.find(sid);
+  if (it == scroll_caches.end() || !it->second.shown)
+    return {};
+  const auto &c = it->second;
+  auto first = c.total - c.shown;
+  return std::span(c.rows).subspan(
+      first - c.start, std::min<uint32_t>(c.shown, screens.at(sid).rows));
+}
+void Workspace::sync_active_history() {
+  scroll = scroll_for(screen.session_id);
+  history = history_for(screen.session_id);
+}
+void Workspace::reset_scroll(SessionId sid) {
+  auto it = scroll_caches.find(sid);
+  if (it == scroll_caches.end())
+    return;
+  auto &c = it->second;
+  c.shown = c.wanted = 0;
+  c.remainder = 0;
+  c.pending = {}; // A late read must not reopen a viewport closed by typing.
+  if (c.generation != screens.at(sid).generation) {
+    c.valid = false;
+    c.rows.clear(); // Keep the last total as a hint for the next tail read.
+  }
+  if (sid == screen.session_id)
+    sync_active_history();
+}
+void Workspace::scroll_terminal(SessionId sid, double lines) {
+  if (!screens.contains(sid) || !std::isfinite(lines) || lines == 0)
+    return;
+  auto &c = scroll_caches[sid];
+  double delta =
+      std::clamp(c.remainder + lines, -double(UINT32_MAX), double(UINT32_MAX));
+  auto whole = int64_t(delta);
+  c.remainder = delta - whole;
+  if ((!c.wanted && delta < 0) || (c.valid && c.wanted == c.total && delta > 0))
+    c.remainder = 0;
+  if (!whole)
+    return;
+  c.wanted = uint32_t(std::clamp<int64_t>(int64_t(c.wanted) + whole, 0,
+                                          c.valid ? c.total : UINT32_MAX));
+  if (!c.wanted) {
+    reset_scroll(sid);
+    return;
+  }
+  update_scroll(sid, c, whole > 0 ? 1 : -1);
+}
+void Workspace::update_scroll(SessionId sid, ScrollCache &c, int direction) {
+  const auto &frame = screens.at(sid);
+  // The wire request can ask for 512, but the daemon also limits each reply
+  // to 32768 cells. Plan the start so even a wide PTY gets the entire viewport.
+  const auto chunk =
+      std::min(scroll_chunk, 32768u / std::max<unsigned>(1, frame.cols));
+  const auto want = std::min(c.wanted, c.total);
+  const auto first = c.total - want;
+  const auto end = first + std::min<unsigned>(frame.rows, want);
+  const auto cached_end = c.start + c.rows.size();
+  const bool hit = c.covers(want, frame.rows);
+  if (hit) {
+    c.shown = want;
+    if (sid == screen.session_id)
+      sync_active_history();
+  }
+  if (c.pending.value || !c.wanted)
+    return;
+  uint32_t start;
+  bool older =
+      hit && direction > 0 && c.start && first - c.start <= prefetch_margin;
+  bool newer = hit && direction < 0 && cached_end < c.total &&
+               cached_end - end <= prefetch_margin;
+  if (hit && !older && !newer)
+    return;
+  if (!hit || c.generation != frame.generation) {
+    auto before = (chunk - std::min<unsigned>(frame.rows, chunk)) / 2;
+    start = std::min(first > before ? first - before : 0,
+                     c.total > chunk ? c.total - chunk : 0);
+  } else if (older) {
+    start = c.start > chunk ? c.start - chunk : 0;
+  } else {
+    start = uint32_t(cached_end);
+  }
+  RequestId id{scroll_request_bit | ++serial};
+  send_packet(socket.fd,
+              {id, TerminalScrollbackRead{sid, start, scroll_chunk}});
+  ++scroll_rpc_count;
+  c.pending = id;
+  c.fetch_start = start;
+  c.fetch_generation = frame.generation;
+}
+void Workspace::receive_scroll(Packet &packet) {
+  auto it = std::find_if(scroll_caches.begin(), scroll_caches.end(),
+                         [&](const auto &entry) {
+                           return entry.second.pending == packet.request_id;
+                         });
+  if (it == scroll_caches.end())
+    return; // Resized or retired while in flight.
+  auto &[sid, c] = *it;
+  c.pending = {};
+  auto *reply = std::get_if<ScrollbackRows>(&packet.message);
+  if (!reply || reply->session_id != sid) {
+    if (auto *err = std::get_if<ErrorResponse>(&packet.message))
+      notice = err->message;
+    c.wanted = c.shown;
+    return;
+  }
+  const auto &frame = screens.at(sid);
+  auto start = c.fetch_start;
+  auto end = start + reply->rows.size();
+  auto cached_end = c.start + c.rows.size();
+  auto total = uint32_t(std::min<uint64_t>(reply->total, UINT32_MAX));
+  // While browsing history, pin the top row if additional output appended
+  // since the last read. At the live edge a new scroll starts from the new
+  // tail.
+  auto anchored = c.wanted;
+  if (c.valid && anchored && total > c.total)
+    anchored += total - c.total;
+  anchored = std::min(anchored, total);
+  bool merge = c.valid && c.generation == c.fetch_generation &&
+               c.fetch_generation == frame.generation && c.total == total &&
+               start <= cached_end && end >= c.start;
+  if (!merge && c.covers(c.wanted, frame.rows) &&
+      (total - anchored < start ||
+       total - anchored + std::min<uint32_t>(anchored, frame.rows) > end)) {
+    // Output or a direction reversal overtook a speculative read. Keep the
+    // displayed snapshot until a request can replace its whole viewport.
+    return;
+  }
+  c.wanted = anchored;
+  if (!merge) {
+    c.start = start;
+    c.rows = std::move(reply->rows);
+    c.shown = 0;
+  } else {
+    auto incoming = std::make_move_iterator(reply->rows.begin());
+    bool prepend = start < c.start;
+    if (end > cached_end)
+      c.rows.insert(c.rows.end(), incoming + (cached_end - start),
+                    std::make_move_iterator(reply->rows.end()));
+    if (prepend) {
+      c.rows.insert(c.rows.begin(), incoming, incoming + (c.start - start));
+      c.start = start;
+    }
+    // Bound both the row count and the number of cells kept for wide PTYs.
+    auto limit = std::min(scroll_limit,
+                          8 * (32768u / std::max<unsigned>(1, frame.cols)));
+    if (c.rows.size() > limit) {
+      if (prepend)
+        c.rows.resize(limit);
+      else {
+        auto trim = c.rows.size() - limit;
+        c.rows.erase(c.rows.begin(), c.rows.begin() + trim);
+        c.start += trim;
+      }
+    }
+  }
+  c.total = total;
+  c.generation = c.fetch_generation;
+  c.valid = true;
+  if (!c.covers(c.shown, frame.rows))
+    c.shown = 0;
+  if (sid == screen.session_id)
+    sync_active_history();
+  if (c.wanted)
+    update_scroll(sid, c, 0);
+  else
+    reset_scroll(sid);
 }
 } // namespace side2::ui
