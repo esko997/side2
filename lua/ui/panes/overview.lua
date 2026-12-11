@@ -1,167 +1,239 @@
 local ui = side2.ui
 local T = ui.load("toolkit.lua")
+local nav = ui.load("navigation.lua")
+local templates = ui.load("templates.lua")
 local spaces = side2.spaces
+local M = {}
+local filters = {"All", "Working", "Attention"}
+local gap = 12
 
-local function collect_cards()
-    local ws = spaces.state()
-    local space_by_id = {}
-    for _, sp in ipairs(ws.spaces or {}) do space_by_id[sp.id] = sp end
-    local alive_set = {}
-    for _, sum in ipairs(side2.state.summaries() or {}) do
-        if sum.alive then alive_set[sum.id] = true end
+local function nonempty(s)
+    return s and s ~= "" and s or nil
+end
+
+local function host_list()
+    local hosts = side2.hosts and side2.hosts.all_spaces and side2.hosts.all_spaces()
+    if hosts and #hosts > 0 then return hosts end
+    local statuses = {}
+    for _, summary in ipairs(side2.state.summaries() or {}) do
+        local st = spaces.status(summary.id) or {}
+        st.alive = summary.alive
+        st.attention, st.unread = st.attention or summary.attention, st.unread or summary.unread
+        statuses[summary.id] = st
     end
+    return {{id = "local", label = "Local", active = true, workspace = spaces.state(), statuses = statuses}}
+end
+
+-- Both views consume host-scoped metadata. Only visible overview cards fetch
+-- a screen, and only from the host to which the terminal API is attached.
+function M.collect_cards(include_unmounted)
     local cards = {}
-    for _, tab in ipairs(ws.tabs or {}) do
-        local sp = space_by_id[tab.space_id]
-        for idx, n in ipairs(tab.nodes or {}) do
-            if not n.is_split and n.kind == "terminal" then
-                local st = (n.session_id and n.session_id > 0) and spaces.status(n.session_id) or {}
-                local alive = n.session_id and alive_set[n.session_id] or false
-                local status = "exited"
-                if st.attention then status = "attention"
+    for _, host in ipairs(host_list()) do
+        local ws = host.workspace
+        if ws and (not host.status or host.status == "connected") then
+            local by_id, mounted = {}, {}
+            for _, sp in ipairs(ws.spaces or {}) do by_id[sp.id] = sp end
+            local statuses = host.statuses or {}
+            local function add(sp, tab, leaf, node)
+                local sid = node.session_id or 0
+                local st = statuses[sid] or {}
+                local keep = node.keep or {}
+                local alive = st.alive and st.agent_state ~= "exited" and sid > 0
+                local attention = st.attention or st.unread or st.agent_state == "blocked"
+                local status
+                if st.agent_state == "blocked" then status = "blocked"
+                elseif st.attention then status = "attention"
                 elseif st.unread then status = "unread"
-                elseif alive then status = "running"
-                elseif n.keep and (n.keep.external_session_id ~= "" or n.keep.enabled) then status = "recoverable" end
-                local tail = {}
-                if n.session_id and n.session_id > 0 and alive then
-                    local rows = side2.terminal.visible_lines(n.session_id) or {}
-                    for i = #rows, 1, -1 do
-                        local txt = (rows[i].text or ""):gsub("%s+$", "")
-                        if txt ~= "" then
-                            table.insert(tail, 1, txt)
-                            if #tail >= 6 then break end
-                        end
+                elseif alive then status = st.agent_state ~= "unknown" and nonempty(st.agent_state) or "running"
+                elseif keep.enabled or nonempty(keep.external_session_id) then status = "recoverable"
+                else status = "exited" end
+                cards[#cards + 1] = {
+                    host_id = host.id, host_label = nonempty(host.label) or host.id, host_active = host.active,
+                    space = sp, tab = tab, leaf_idx = leaf, session_id = sid,
+                    status = status, alive = alive, attention = attention, agent_state = st.agent_state,
+                    detail = nonempty(st.agent_detail), harness = nonempty(st.agent_harness) or nonempty(keep.harness) or "shell",
+                    key = table.concat({host.id, tab and tab.id or "-", leaf or "-", sid}, "/"),
+                }
+            end
+            for _, tab in ipairs(ws.tabs or {}) do
+                for _, i in ipairs(nav.leaves(tab)) do
+                    local node = tab.nodes[i]
+                    if node.kind == "terminal" and not templates.is_tool(node) then
+                        mounted[node.session_id or 0] = true
+                        add(by_id[tab.space_id], tab, i, node)
                     end
                 end
-                cards[#cards + 1] = {
-                    space = sp,
-                    tab = tab,
-                    leaf_idx = idx,
-                    node = n,
-                    status = status,
-                    alive = alive,
-                    tail = tail,
-                }
+            end
+            if include_unmounted then
+                for id, st in pairs(statuses) do
+                    if st.alive and not mounted[id] then
+                        add(by_id[ws.active_space_id], nil, nil, {session_id = id})
+                    end
+                end
             end
         end
     end
     return cards
 end
 
-return {
-    init = function(s)
-        s.open = false
+function M.jump(c)
+    if side2.state.info().host ~= c.host_id then
+        if not (side2.hosts and side2.hosts.select and side2.hosts.select(c.host_id)) then return false end
+    end
+    if not c.tab then
+        local node = {host = c.host_id, kind = "terminal", session_id = c.session_id, title = "Terminal " .. c.session_id}
+        local _, sp, active = nav.active()
+        if active then return ui.load("pane_windows.lua").show(node, "home") end
+        -- An unmounted live PTY can outlast the last tab in its Space.
+        if sp and spaces.status(c.session_id).alive then
+            local id = spaces.tab_create(sp.id, templates.layout(node, {node}, 1))
+            local _, _, opened = nav.active()
+            return opened and opened.id == id and nav.focus_leaf(opened, 1)
+        end
+        return false
+    end
+    -- Recheck the slot before selecting it. Another client may have closed or
+    -- rearranged it between the last paint and this key/click.
+    for _, tab in ipairs(spaces.state().tabs or {}) do
+        if tab.id == c.tab.id and c.space and tab.space_id == c.space.id then
+            local n = tab.nodes[c.leaf_idx]
+            if not n or n.is_split or n.kind ~= "terminal" or (n.session_id or 0) ~= c.session_id then return false end
+            spaces.select(c.space.id)
+            spaces.tab_select(c.space.id, tab.id)
+            return nav.focus_leaf(tab, c.leaf_idx)
+        end
+    end
+    return false
+end
+
+-- Maximize the square-ish card size that fits the viewport. When fitting all
+-- rows would make the previews illegible, keep a readable width and scroll.
+function M.grid_layout(w, h, n)
+    local aspect, min_w = 1.25, 220
+    local max_cols = math.max(1, math.min(n, math.floor((w + gap) / (min_w + gap))))
+    local cols, width = 1, 0
+    for k = 1, max_cols do
+        local rows = math.max(1, math.ceil(n / k))
+        local fit = math.min((w + gap) / k - gap, ((h + gap) / rows - gap) * aspect, 520)
+        if fit > width then cols, width = k, fit end
+    end
+    if width < min_w then
+        cols = max_cols
+        width = math.min(min_w, (w + gap) / cols - gap)
+    end
+    width = math.max(1, math.floor(width))
+    local height = math.max(1, math.floor(width / aspect + 0.5))
+    return cols, width, height, math.max(0, math.ceil(n / cols) * (height + gap) - gap)
+end
+
+function M.init(s)
+    s.open, s.scroll, s.content_h, s.filter = false, 0, 0, 1
+end
+
+function M.toggle(s)
+    s.open, s.scroll, s.filter = not s.open, 0, 1
+end
+
+function M.on_event(s, ev)
+    if not s.open then return false end
+    if ev.kind == "key" then
+        if ev.key == "Escape" then s.open = false end
+        local idx = tonumber(ev.key)
+        if filters[idx] then s.filter, s.scroll = idx, 0 end
+    elseif s.grid_rect then T.scroll_wheel(s, s.grid_rect, s.content_h, ev) end
+    return true
+end
+
+local function preview(d, c, x, y, w, h, lh)
+    local th = T.theme
+    d.rect(x, y, w, h, th.terminal_bg, 5)
+    d.push_clip(x, y, w, h)
+    local rows = c.alive and c.host_active and side2.terminal.visible_lines(c.session_id) or {}
+    local lines, capacity = {}, math.max(1, math.floor((h - 10) / lh))
+    for i = #rows, 1, -1 do
+        local line = (rows[i].text or ""):gsub("%s+$", "")
+        if line ~= "" then
+            lines[#lines + 1] = line
+            if #lines >= capacity then break end
+        end
+    end
+    if #lines == 0 then
+        local msg = c.detail or (c.status == "recoverable" and "Recoverable session")
+            or (not c.alive and "Session exited") or (c.host_active and "Waiting for output…")
+            or "Open on " .. c.host_label
+        d.text(x + 7, y + 5, T.truncate(msg, w - 14), th.muted)
+    else
+        local draw = d.mono_text or d.text
+        for i = #lines, 1, -1 do
+            draw(x + 7, y + 5 + (#lines - i) * lh, lines[i], th.ink)
+        end
+    end
+    d.pop_clip()
+end
+
+local function draw_card(d, c, x, y, w, h, lh)
+    local th = T.theme
+    local hit = ui.hit("ov_card_" .. c.key, x, y, w, h)
+    if hit.hovered then ui.set_cursor("pointer") end
+    T.panel({x = x, y = y, w = w, h = h}, hit.hovered and th.hover_bg or th.panel_bg,
+        c.attention and th.attention or hit.hovered and th.accent or th.panel_border)
+    d.push_clip(x, y, w, h)
+    local pill = math.min(d.measure_text(c.host_label) + 14, math.floor(w * 0.46))
+    d.rect(x + 8, y + 8, pill, lh + 4, th.accent_dim, 4)
+    d.text(x + 15, y + 10, T.truncate(c.host_label, pill - 12), th.accent)
+    local status = T.truncate(c.status:upper(), w - pill - 30)
+    d.text(x + w - 10 - d.measure_text(status), y + 10, status, c.attention and th.attention or th.muted)
+    local title = (c.space and c.space.name or "Space") .. " / " .. c.tab.title
+    d.text(x + 10, y + lh + 19, T.truncate(title, w - 20), th.ink)
+    local py = y + lh * 2 + 26
+    if y + h - py > 8 and w > 18 then preview(d, c, x + 8, py, w - 16, y + h - py - 8, lh) end
+    d.pop_clip()
+    return hit.clicked
+end
+
+function M.draw(s, d, r)
+    if not s.open then return end
+    s.filter = s.filter or 1
+    local th = T.theme
+    local _, lh = d.measure_text("M")
+    ui.hit("backdrop", r.x, r.y, r.w, r.h)
+    d.rect(r.x, r.y, r.w, r.h, th.rail_bg)
+    d.text(r.x + 16, r.y + 10, "Mission Control", th.ink)
+    if T.button("ov_close", {x = r.x + r.w - 94, y = r.y + 5, w = 82, h = lh + 10},
+        "Close (Esc)", {bg = th.hover_bg}).clicked then s.open = false; return end
+    local x = r.x + 16
+    for i, name in ipairs(filters) do
+        local label = i .. "  " .. name
+        local w = d.measure_text(label) + 18
+        if T.button("ov_filter_" .. i, {x = x, y = r.y + lh + 22, w = w, h = lh + 10},
+            label, {active = s.filter == i, bg = th.panel_bg}).clicked then s.filter, s.scroll = i, 0 end
+        x = x + w + 6
+    end
+    local top = lh * 2 + 44
+    local grid = {x = r.x + 12, y = r.y + top, w = math.max(1, r.w - 24), h = math.max(1, r.h - top - 10)}
+    s.grid_rect = grid
+    local cards = {}
+    for _, c in ipairs(M.collect_cards()) do
+        if s.filter == 1 or (s.filter == 2 and c.alive and c.agent_state == "working")
+            or (s.filter == 3 and c.attention) then cards[#cards + 1] = c end
+    end
+    local cols, w, h, content_h = M.grid_layout(grid.w - 8, grid.h, #cards)
+    s.content_h = content_h
+    if #cards == 0 then
         s.scroll = 0
-        s.content_h = 0
-    end,
-
-    toggle = function(s)
-        s.open = not s.open
-        s.scroll = 0
-    end,
-
-    on_event = function(s, ev)
-        if not s.open then return false end
-        if ev.kind == "key" and ev.key == "Escape" then
-            s.open = false
-            return true
+        d.text(grid.x + 4, grid.y + 12, "No matching terminals.", th.muted)
+        return
+    end
+    local left = grid.x + math.floor((grid.w - 8 - cols * w - (cols - 1) * gap) / 2)
+    T.scroll_area("ov_scroll", s, grid, content_h, function(scroll)
+        local first_row = math.floor(scroll / (h + gap))
+        local last_row = math.floor((scroll + grid.h) / (h + gap))
+        for i = first_row * cols + 1, math.min(#cards, (last_row + 1) * cols) do
+            local cx = left + ((i - 1) % cols) * (w + gap)
+            local cy = grid.y + math.floor((i - 1) / cols) * (h + gap) - scroll
+            if draw_card(d, cards[i], cx, cy, w, h, lh) and M.jump(cards[i]) then s.open = false; return end
         end
-        if s.grid_rect and T.scroll_wheel(s, s.grid_rect, s.content_h, ev) then
-            return true
-        end
-        return ev.kind == "key" or ev.kind == "text"
-    end,
+    end)
+end
 
-    draw = function(s, d, r)
-        if not s.open then return end
-        local th = T.theme
-        local _, lh = d.measure_text("M")
-        d.rect(r.x, r.y, r.w, r.h, 0x090d12ee)
-
-        local header_h = lh + 26
-        d.rect(r.x, r.y, r.w, header_h, th.rail_bg)
-        d.rect(r.x, r.y + header_h - 1, r.w, 1, th.divider)
-        d.text(r.x + 20, r.y + math.floor((header_h - lh) / 2), "MISSION CONTROL · Live Terminals & Agents", th.ink)
-        local close_b = T.button("ov_close", {x = r.x + r.w - 94, y = r.y + 6, w = 78, h = header_h - 12}, "Close (Esc)", {
-            bg = th.hover_bg, fg = th.muted,
-        })
-        if close_b.clicked then s.open = false; return end
-
-        local cards = collect_cards()
-        local pad = 18
-        local grid_r = {x = r.x + pad, y = r.y + header_h + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - header_h - pad * 2)}
-        s.grid_rect = grid_r
-
-        if #cards == 0 then
-            d.text(grid_r.x + 12, grid_r.y + 12, "No terminal or agent sessions open.", th.muted)
-            return
-        end
-
-        local cols = grid_r.w >= 980 and 3 or (grid_r.w >= 580 and 2 or 1)
-        local gap = 14
-        local card_w = math.floor((grid_r.w - gap * (cols - 1)) / cols)
-        local card_h = lh * 8 + 44
-        local num_rows = math.ceil(#cards / cols)
-        s.content_h = num_rows * (card_h + gap) + 8
-
-        T.scroll_area("ov_scroll", s, grid_r, s.content_h, function(scroll)
-            for i, c in ipairs(cards) do
-                local row_i = math.floor((i - 1) / cols)
-                local col_i = (i - 1) % cols
-                local cx = grid_r.x + col_i * (card_w + gap)
-                local cy = grid_r.y + row_i * (card_h + gap) - scroll
-                if cy + card_h >= grid_r.y and cy <= grid_r.y + grid_r.h then
-                    local hit = ui.hit("ov_card_" .. i, cx, cy, card_w, card_h)
-                    if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
-                    d.shadow(cx, cy, card_w, card_h, 8, 6, th.shadow)
-                    local border_col = c.status == "attention" and th.attention
-                        or (hit.hovered and th.accent or th.panel_border)
-                    T.panel({x = cx, y = cy, w = card_w, h = card_h},
-                        hit.hovered and 0x1e2832ff or th.panel_bg, border_col, 8)
-
-                    -- Card header
-                    local sp_name = c.space and c.space.name or "Space"
-                    local badge_w = math.min(110, d.measure_text(sp_name) + 14)
-                    d.rect(cx + 10, cy + 10, badge_w, lh + 4, th.accent_dim, 4)
-                    d.text(cx + 17, cy + 12, T.truncate(sp_name, badge_w - 12), th.accent)
-
-                    local title_x = cx + 18 + badge_w
-                    local status_lbl = c.status:upper()
-                    local sw = d.measure_text(status_lbl) + 14
-                    d.text(title_x, cy + 12, T.truncate(c.tab.title, math.max(20, card_w - badge_w - sw - 34)), th.ink)
-                    T.status_dot(cx + card_w - sw - 8, cy + 12 + math.floor(lh / 2), 4, c.status)
-                    d.text(cx + card_w - sw, cy + 12, status_lbl, th.muted)
-
-                    -- Terminal tail preview
-                    local py = cy + lh + 22
-                    local ph = card_h - lh - 32
-                    d.rect(cx + 10, py, card_w - 20, ph, th.terminal_bg, 6)
-                    d.push_clip(cx + 14, py + 4, math.max(1, card_w - 28), math.max(1, ph - 8))
-                    if #c.tail == 0 then
-                        local msg = c.status == "recoverable"
-                            and ("Recoverable: " .. (c.node.keep.harness ~= "" and c.node.keep.harness or "shell") .. " (click to resume)")
-                            or (c.alive and "(waiting for output…)" or "(session exited)")
-                        d.text(cx + 16, py + 8, T.truncate(msg, card_w - 32), th.dim)
-                    else
-                        for li, line in ipairs(c.tail) do
-                            local draw_fn = d.mono_text or d.text
-                            draw_fn(cx + 16, py + 6 + (li - 1) * lh, T.truncate(line, card_w - 32), 0xb8c8d2ff)
-                        end
-                    end
-                    d.pop_clip()
-
-                    if hit.clicked and c.space then
-                        spaces.select(c.space.id)
-                        spaces.tab_select(c.space.id, c.tab.id)
-                        if c.node.session_id and c.node.session_id > 0 then
-                            spaces.clear_flags(c.node.session_id)
-                        end
-                        side2.state.focus("terminal")
-                        s.open = false
-                        return
-                    end
-                end
-            end
-        end)
-    end,
-}
+return M
