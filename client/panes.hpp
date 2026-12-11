@@ -25,6 +25,8 @@ struct EditorFolds {
   std::optional<std::string>
       folded_text; // Only retained while there are closed headers.
   std::vector<uint32_t> visible;
+  std::optional<uint32_t> passive_top;
+  double wheel_remainder{};
   uint32_t line_at(size_t offset) const;
   int row_at(uint32_t line) const;
   void project();
@@ -95,6 +97,6 @@ struct Panes {
   bool paste_clipboard();
   void text(std::string_view);
   void key(const SDL_KeyboardEvent &);
-  void wheel(float x, float y, int lines);
+  void wheel(float x, float y, double lines);
 };
 } // namespace side2::ui

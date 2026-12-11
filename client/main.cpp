@@ -439,7 +439,7 @@ int run(const Options &o) {
             e.wheel.y * (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1);
         if (ui.event("wheel", x, y, amount, "", SDL_GetModState()))
           break;
-        panes.wheel(x, y, std::lround(amount * 3));
+        panes.wheel(x, y, double(amount) * 3);
         break;
       }
       case SDL_EVENT_KEY_DOWN: {
@@ -651,6 +651,35 @@ int run(const Options &o) {
     }
     win.dirty = true;
   };
+  // Keep distinct Lua hit targets and windows separate. Dispatch each burst
+  // before later input (especially a key that snaps the terminal to bottom).
+  std::vector<SDL_Event> wheel_events;
+  auto flush_wheels = [&] {
+    for (auto &wheel : wheel_events)
+      process(wheel);
+    wheel_events.clear();
+  };
+  auto dispatch = [&](SDL_Event &e) {
+    if (e.type != SDL_EVENT_MOUSE_WHEEL) {
+      if (e.type != wake && e.type != SDL_EVENT_MOUSE_MOTION)
+        flush_wheels();
+      process(e);
+      return;
+    }
+    auto &w = e.wheel;
+    auto same_target = [&](const SDL_Event &other) {
+      return other.wheel.windowID == w.windowID &&
+             other.wheel.mouse_x == w.mouse_x &&
+             other.wheel.mouse_y == w.mouse_y &&
+             other.wheel.direction == w.direction;
+    };
+    auto it =
+        std::find_if(wheel_events.begin(), wheel_events.end(), same_target);
+    if (it == wheel_events.end())
+      wheel_events.push_back(e);
+    else
+      it->wheel.y += w.y;
+  };
   size_t count = windows.all.size();
   while (!windows.all.empty()) {
     // Pane pop-outs belong to the workspace windows. Closing the last
@@ -849,14 +878,15 @@ int run(const Options &o) {
     SDL_Event e;
     if (o.frames || retry || delay >= 0) {
       if (SDL_WaitEventTimeout(&e, delay >= 0 ? std::min(delay, 16) : 16))
-        process(e);
+        dispatch(e);
     } else {
       if (!SDL_WaitEvent(&e))
         throw std::runtime_error(SDL_GetError());
-      process(e);
+      dispatch(e);
     }
     while (running && SDL_PollEvent(&e))
-      process(e);
+      dispatch(e);
+    flush_wheels();
   }
   return 0;
 }

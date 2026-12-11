@@ -337,8 +337,9 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   int caret_row = folds.row_at(caret_line);
   int total_lines = int(folds.visible.size());
   int visible = std::max(1, int(box.h / std::max(1.f, f.line)));
-  int top = active ? folds.row_at(std::max(0, editor_top))
-                   : std::max(0, caret_row - visible / 2);
+  int top = active              ? folds.row_at(std::max(0, editor_top))
+            : folds.passive_top ? folds.row_at(*folds.passive_top)
+                                : std::max(0, caret_row - visible / 2);
   int left_px = active ? editor_left : 0;
   // Line-number gutter: reserve digits for the last line (min 3) plus padding,
   // then lay the text out in the remaining box. Numbers are painted after the
@@ -631,20 +632,19 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id,
         scene.rect({x, y + f.ascent / 2, width, 1}, fg);
     }
   };
-  if (active)
-    for (auto &r : ws.history)
-      draw(r);
+  for (const auto &r : ws.history_for(t.session_id))
+    draw(r);
   for (auto &r : t.changed) {
     if (out >= t.rows)
       break;
     draw(r);
   }
-  if (active && ws.scroll > 0 && box.w > 12 && box.h > 20) {
+  const auto scroll = ws.scroll_for(t.session_id);
+  if (scroll > 0 && box.w > 12 && box.h > 20) {
     scene.rect({box.x + box.w - 4, box.y + 4, 3, std::min(32.f, box.h * 0.25f)},
                0x94dec399, 1.5f);
   }
-  if ((!active || !ws.scroll) && t.cursor.visible &&
-      (!active || ws.focus == "terminal")) {
+  if (!scroll && t.cursor.visible && (!active || ws.focus == "terminal")) {
     Rect caret{box.x + t.cursor.x * f.cell, box.y + t.cursor.y * f.line,
                float(f.cell), float(f.line)};
     if (t.cursor.style == 0)
@@ -995,16 +995,35 @@ void Panes::key(const SDL_KeyboardEvent &k) {
     ws.set_cursor(to);
   follow = true;
 }
-void Panes::wheel(float x, float y, int lines) {
-  auto &ws = *ws_ptr;
-  if (terminal_box.contains(x, y))
-    ws.scroll_terminal(lines);
-  else if (editor_box.contains(x, y)) {
-    auto &folds = folds_for(ws.buffer);
-    int row = folds.row_at(std::max(0, editor_top));
-    editor_top = int(folds.visible[std::clamp(row - lines, 0,
-                                              int(folds.visible.size()) - 1)]);
-    follow = false;
+void Panes::wheel(float x, float y, double lines) {
+  if (!std::isfinite(lines) || lines == 0)
+    return;
+  auto &workspace = ws();
+  for (auto it = mounted.rbegin(); it != mounted.rend(); ++it) {
+    if (!it->box.contains(x, y))
+      continue;
+    if (it->kind == PaneKind::Terminal) {
+      workspace.scroll_terminal(it->session_id, lines);
+    } else if (it->kind == PaneKind::Editor && !it->rows.empty()) {
+      auto &folds = fold_cache.at(it->buffer_id);
+      bool active = it->buffer_id == workspace.buffer.buffer_id;
+      auto top = active ? uint32_t(std::max(0, editor_top))
+                        : folds.passive_top.value_or(it->rows.front());
+      double delta = std::clamp(folds.wheel_remainder + lines, -1e9, 1e9);
+      int step = int(delta);
+      folds.wheel_remainder = delta - step;
+      if (step) {
+        auto row = std::clamp(folds.row_at(top) - step, 0,
+                              int(folds.visible.size()) - 1);
+        if (active) {
+          editor_top = int(folds.visible[row]);
+          follow = false;
+        } else {
+          folds.passive_top = folds.visible[row];
+        }
+      }
+    }
+    return;
   }
 }
 } // namespace side2::ui

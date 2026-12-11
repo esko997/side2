@@ -687,6 +687,104 @@ void terminal_kill(Fixture &f) {
         "already exited session removed immediately");
 }
 
+void terminal_scroll_cache(Fixture &f) {
+  ui::Workspace ws(f.socket, [] {});
+  auto sid = ws.terminal_create(
+      f.root,
+      {"/bin/sh", "-c",
+       "i=0; while [ $i -lt 1500 ]; do printf 'line-%04d\\n' $i; "
+       "i=$((i+1)); done; echo READY; read extra; echo APPENDED; sleep 60"},
+      40, 12);
+  auto wait = [&](auto ready, const char *why) {
+    auto deadline = std::chrono::steady_clock::now() + 4s;
+    do {
+      ws.drain();
+      if (ready())
+        return;
+      std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    check(false, why);
+  };
+  wait([&] { return contains(ws.screen, "READY"); },
+       "numbered scrollback ready");
+  Client observer(f.socket);
+  auto read = [&](uint32_t first, uint32_t count) {
+    return observer.call<ScrollbackRows>(
+        TerminalScrollbackRead{sid, first, count});
+  };
+  auto total = uint32_t(read(0, 1).total);
+  check(total > 1000, "history spans several chunks");
+  auto verify = [&](uint32_t offset) {
+    auto view = ws.history_for(sid);
+    auto expected =
+        read(total - offset, std::min<uint32_t>(offset, ws.screen.rows));
+    check(view.size() == expected.rows.size(), "visible history height");
+    for (size_t i = 0; i < view.size(); ++i)
+      check(view[i].y == expected.rows[i].y &&
+                ascii(view[i]) == ascii(expected.rows[i]),
+            "visible scrollback rows match daemon");
+  };
+
+  for (int i = 0; i < 4; ++i)
+    ws.scroll_terminal(sid, .25);
+  // Do not drain yet. More wheel input coalesces behind the one pending read.
+  ws.scroll_terminal(100);
+  ws.scroll_terminal(-100);
+  check(!ws.scroll && ws.scroll_rpc_count == 1,
+        "cold wheel never waits for a reply");
+  wait([&] { return ws.scroll == 1; }, "fractional wheel scroll");
+  auto warm = ws.scroll_rpc_count;
+  check(warm <= 2, "cold read discovers total and fetches tail");
+  for (int i = 0; i < 20; ++i)
+    ws.scroll_terminal(10);
+  verify(201);
+  for (int i = 0; i < 20; ++i)
+    ws.scroll_terminal(-9);
+  verify(21);
+  check(ws.scroll_rpc_count == warm, "cached steps perform zero scroll RPCs");
+  ws.scroll_terminal(440); // Within 64 rows of the top of the 512-row tail.
+  check(ws.scroll == 461 && ws.scroll_rpc_count == warm + 1,
+        "prefetch before edge");
+  ws.request(
+      TerminalList{}); // Interleave an ordinary RPC with the async prefetch.
+  ws.scroll_terminal(160);
+  check(ws.scroll == 621 && ws.scroll_rpc_count == warm + 1,
+        "prefetch covers next page");
+  verify(621);
+
+  auto second = ws.terminal_create(f.root, {"/bin/sleep", "60"});
+  ws.scroll_terminal(sid, -10);
+  check(!ws.scroll && ws.history.empty() && ws.scroll_for(sid) == 611 &&
+            ws.screen.session_id == second,
+        "background scrolling preserves focus");
+  ws.terminal(sid);
+  check(ws.scroll == 611 && ws.history.size() == 12,
+        "switch restores viewport");
+  ws.request(TerminalInputBytes{sid, "go\n"});
+  check(!ws.scroll && ws.history.empty(), "terminal input snaps to bottom");
+  wait([&] { return contains(ws.screen, "APPENDED"); }, "new output observed");
+  auto old_total = total;
+  total = uint32_t(read(0, 1).total);
+  check(total > old_total, "new output extends history");
+  ws.scroll_terminal(50);
+  wait([&] { return ws.scroll == 50; }, "tail refreshed after new output");
+  verify(50);
+  ws.resize_session(sid, 160, 10, 8, 16);
+  check(ws.scroll_for(sid) == 0 && ws.history.empty(),
+        "resize drops stale rows");
+  wait([&] { return ws.screen.cols == 160; }, "wide terminal frame ready");
+  total = uint32_t(read(0, 1).total);
+  warm = ws.scroll_rpc_count;
+  ws.scroll_terminal(45);
+  wait([&] { return ws.scroll == 45; }, "tail fits a cell-limited reply");
+  verify(45);
+  check(ws.scroll_rpc_count <= warm + 2,
+        "wide terminal fetches the tail directly");
+  ws.scroll_terminal(600);
+  ws.request(TerminalInputBytes{sid, "x"});
+  check(!ws.scroll && ws.history.empty(),
+        "late reply cannot reopen a canceled scroll");
+}
 void multi_client_resize_no_pingpong(Fixture &f) {
   ui::Workspace a(f.socket, [] {});
   ui::Workspace b(f.socket, [] {});
@@ -1458,6 +1556,7 @@ int main(int argc, char **argv) {
     else if (suite == "client_input") {
       rapid_editor_input(f);
       terminal_kill(f);
+      terminal_scroll_cache(f);
       multi_client_resize_no_pingpong(f);
     }
 #endif
