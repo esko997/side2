@@ -1,0 +1,1316 @@
+-- Polished chat view for native agent harnesses (Claude Code, Codex, Antigravity).
+--
+-- Renders a transcript-backed conversation over a harness terminal leaf instead
+-- of the raw PTY. The agent keeps running in its terminal; this view only reads
+-- the transcript the CLI writes (lua/ui/harness_transcript.lua) and types into
+-- the PTY when you submit from the composer. Alt+V (harness.toggle_view, chords
+-- `Space f v` / `Alt+Space v`) or the Chat / Terminal pill switch views.
+--
+-- Integration (lua/ui/init.lua, terminal branch of draw_split_tree):
+--
+--     local HV = ui.load("panes/harness_view.lua")
+--     if HV.is_active(sid, node, summaries[sid]) then
+--         HV.draw_leaf(s, d, r, sid, node, summaries[sid], info)   -- chat view, returns true
+--     else
+--         d.terminal(...); ui.mount("terminal_links_" .. node_idx, ...)
+--         HV.draw_leaf(s, d, r, sid, node, summaries[sid], info)   -- "Chat" pill, returns false
+--     end
+--
+-- and once at startup / reload: HV.register(s). M.on_event(s, ev) is an optional
+-- root-level hook (Alt+V fallback when no command registry exists).
+--
+-- This file is both a helper module (ui.load) and the mounted pane (ui.mount):
+-- mounted pane states carry `_hv = true`, and everything shared lives in
+-- side2._harness_ui so both instances (and reloads) see the same views.
+
+local d = side2.draw
+local ui = side2.ui
+local T = ui.load("toolkit.lua")
+local HT = ui.load("harness_transcript.lua")
+
+local M = {}
+
+local SELF_PATH = (SIDE2_UI_DIR or "lua/ui") .. "/panes/harness_view.lua"
+local POLL_MS = 300
+local RERESOLVE_S = 5
+
+local shared = side2._harness_ui or {}
+side2._harness_ui = shared
+shared.views = shared.views or {}       -- sid -> {mode = "chat" | "raw"}
+shared.readers = shared.readers or {}   -- sid -> {key, harness, path, how, reader, tried}
+shared.overrides = shared.overrides or {} -- sid -> transcript path (tests / manual)
+shared.history = shared.history or {}   -- sid -> sent prompts
+shared.seen = shared.seen or {}         -- sids drawn since the last poll tick
+shared.pill_rects = shared.pill_rects or {} -- sid -> raw-mode Chat/Terminal pill rect
+shared.nodes = shared.nodes or {}       -- sid -> last drawn leaf node (toggle fallback)
+shared.gen = (shared.gen or 0) + 1      -- poll loops from older module loads stop
+local GEN = shared.gen
+shared.loop = false
+
+---------------------------------------------------------------------------
+-- small helpers
+---------------------------------------------------------------------------
+local function settings() return side2._settings or {} end
+
+local function after(ms, fn)
+    local a = (ui and ui.after) or (side2.system and side2.system.after)
+    if a then a(ms, fn) else fn() end
+end
+
+local function now() return os.time() end
+
+local function with_alpha(c, a)
+    return math.floor(c / 256) * 256 + a
+end
+
+local function color(c)
+    if type(c) == "string" then return T.theme[c] or T.theme.ink end
+    return c
+end
+
+local function api_info()
+    local ok, info = pcall(function() return side2.state.info() end)
+    return ok and info or {}
+end
+
+local function status_of(sid)
+    if side2.spaces and side2.spaces.status then
+        local ok, st = pcall(side2.spaces.status, sid)
+        if ok and type(st) == "table" then return st end
+    end
+    return {}
+end
+
+local function send_fn()
+    if side2.spaces and side2.spaces.send then return side2.spaces.send end
+    if side2.terminal and side2.terminal.send then return side2.terminal.send end
+end
+
+local function clipboard_get()
+    local fns = {
+        side2.editor and side2.editor.clipboard_get,
+        side2.clipboard and side2.clipboard.get,
+    }
+    for _, fn in pairs(fns) do
+        if type(fn) == "function" then
+            local ok, v = pcall(fn)
+            if ok and type(v) == "string" then return v end
+        end
+    end
+    return ""
+end
+
+local function clipboard_set(text)
+    if side2.clipboard and side2.clipboard.set then pcall(side2.clipboard.set, text) end
+end
+
+local function harness_color(h)
+    if h == "claude" then return T.theme.attention
+    elseif h == "codex" then return T.theme.unread
+    elseif h == "agy" then return T.theme.recoverable end
+    return T.theme.accent
+end
+
+local function short_id(id)
+    if type(id) ~= "string" or id == "" then return "" end
+    return #id > 8 and id:sub(1, 8) or id
+end
+
+---------------------------------------------------------------------------
+-- view state / offer rules
+---------------------------------------------------------------------------
+local function view(sid)
+    local v = shared.views[sid]
+    if not v then
+        v = {mode = settings().harness_ui_default and "chat" or "raw"}
+        shared.views[sid] = v
+    end
+    return v
+end
+
+local function is_remote()
+    local info = api_info()
+    return info.host ~= nil and info.host ~= "" and info.host ~= "local"
+end
+
+function M.harness_of(node, summary, status)
+    local h = HT.detect_harness(node, summary)
+    if h then return h end
+    status = status or {}
+    return HT.canonical(status.agent_harness)
+end
+
+function M.should_offer(node, summary)
+    if type(node) ~= "table" or node.is_split or node.kind == "editor" then return false end
+    if node.pane_name and node.pane_name ~= "" then return false end
+    if summary and summary.alive == false then return false end
+    if is_remote() then return false end -- transcripts live on the remote host
+    local sid = node.session_id
+    local st = (sid and sid ~= 0) and status_of(sid) or {}
+    return M.harness_of(node, summary, st) ~= nil
+end
+
+function M.is_active(sid, node, summary)
+    return M.should_offer(node, summary) and view(sid).mode == "chat"
+end
+
+function M.set_mode(sid, mode)
+    view(sid).mode = mode == "chat" and "chat" or "raw"
+    return view(sid).mode
+end
+
+function M.mode(sid) return view(sid).mode end
+
+function M.toggle(sid)
+    local v = view(sid)
+    v.mode = v.mode == "chat" and "raw" or "chat"
+    return v.mode
+end
+
+-- Test / manual hooks.
+function M.set_override(sid, path) shared.overrides[sid] = path; shared.readers[sid] = nil end
+function M.set_home(path) shared.home = path; shared.readers = {} end
+M.shared = shared
+
+---------------------------------------------------------------------------
+-- transcript readers
+---------------------------------------------------------------------------
+local function ext_session_id(node, summary, status)
+    local keep = node and node.keep or {}
+    for _, v in ipairs({keep.external_session_id, summary and summary.external_session_id,
+        status.external_session_id, status.agent_external_session_id}) do
+        if type(v) == "string" and v ~= "" then return v end
+    end
+    return ""
+end
+
+local function leaf_cwd(node, summary)
+    local keep = node and node.keep or {}
+    if type(keep.cwd) == "string" and keep.cwd ~= "" then return keep.cwd end
+    if summary and type(summary.cwd) == "string" and summary.cwd ~= "" then return summary.cwd end
+    local ok, ws = pcall(function() return side2.spaces.state() end)
+    if ok and ws then
+        for _, sp in ipairs(ws.spaces or {}) do
+            if sp.id == ws.active_space_id and sp.cwd and sp.cwd ~= "" then return sp.cwd end
+        end
+    end
+    return (ui.cwd and ui.cwd()) or ""
+end
+
+-- Returns the reader slot for a leaf, resolving / re-resolving its path.
+function M.reader_for(sid, node, summary)
+    local status = status_of(sid)
+    local h = M.harness_of(node, summary, status)
+    if not h then return nil end
+    local ext = ext_session_id(node, summary, status)
+    local cwd = leaf_cwd(node, summary)
+    local override = shared.overrides[sid]
+    local key = table.concat({h, ext, cwd, override or ""}, "|")
+    local rs = shared.readers[sid]
+    if rs and rs.key == key then
+        local stale = (not rs.reader and now() - rs.tried >= 3)
+            or (rs.how == "cwd" and now() - rs.tried >= RERESOLVE_S)
+        if not stale then return rs end
+    end
+    local path, how = HT.resolve_path(h, {
+        external_session_id = ext, cwd = cwd, override = override, home = shared.home,
+    })
+    if rs and rs.key == key and rs.path == path and rs.reader then
+        rs.tried = now()
+        return rs
+    end
+    rs = {key = key, harness = h, path = path, how = how, tried = now(), cwd = cwd, ext = ext}
+    if path then
+        rs.reader = HT.new_reader(h, path)
+        rs.reader:poll()
+    end
+    shared.readers[sid] = rs
+    return rs
+end
+
+local function poll_all()
+    for sid, args in pairs(shared.seen) do
+        local rs = M.reader_for(sid, args[1], args[2])
+        if rs and rs.reader then rs.reader:poll() end
+    end
+    shared.seen = {}
+end
+M.poll_all = poll_all
+
+local function ensure_loop()
+    if shared.loop then return end
+    shared.loop = true
+    local function tick()
+        if shared.gen ~= GEN then return end
+        if next(shared.seen) == nil then shared.loop = false; return end
+        poll_all()
+        after(POLL_MS, tick)
+    end
+    after(POLL_MS, tick)
+end
+
+---------------------------------------------------------------------------
+-- text measurement + wrapping (cached; proportional UI font and mono font)
+---------------------------------------------------------------------------
+local wcache, wcache_n, font_key = {}, 0, nil
+
+local function check_font()
+    local mw, lh = d.measure_text("Mg")
+    local cw, mlh = 7, lh
+    if d.measure_mono then cw, mlh = d.measure_mono("M") end
+    local key = ("%g/%g/%g/%g"):format(mw, lh, cw, mlh or lh)
+    if key ~= font_key then
+        font_key = key
+        wcache, wcache_n = {}, 0
+    end
+    return lh, cw, (mlh or lh), key
+end
+
+local function tw(s)
+    local w = wcache[s]
+    if w then return w end
+    w = d.measure_text(s)
+    if wcache_n > 20000 then wcache, wcache_n = {}, 0 end
+    wcache[s] = w
+    wcache_n = wcache_n + 1
+    return w
+end
+
+local function utf8_len(s)
+    local _, n = s:gsub("[^\128-\191]", "")
+    return n
+end
+
+local function utf8_next(s, i) -- byte index of the char after the one starting at i
+    i = i + 1
+    while i <= #s do
+        local b = s:byte(i)
+        if b < 128 or b >= 192 then break end
+        i = i + 1
+    end
+    return i
+end
+
+-- Bytes of tok that fit into avail pixels (at least one character).
+local function fit_bytes(tok, avail)
+    local first = utf8_next(tok, 1) - 1
+    if tw(tok:sub(1, first)) > avail then return first end
+    local lo, hi = first, #tok
+    while lo < hi do
+        local mid = math.floor((lo + hi + 1) / 2)
+        while mid > lo and (tok:byte(mid + 1) or 0) >= 128 and (tok:byte(mid + 1) or 0) < 192 do mid = mid - 1 end
+        if mid <= lo then break end
+        if d.measure_text(tok:sub(1, mid)) <= avail then lo = mid else hi = mid - 1 end
+    end
+    return math.max(first, lo)
+end
+
+-- Greedy word wrap of one line; returns {{a, b}, ...} 1-based inclusive byte
+-- ranges (trailing spaces stay on the row they follow).
+local function wrap_ranges(str, maxw)
+    local n = #str
+    if n == 0 then return {{1, 0}} end
+    maxw = math.max(8, maxw)
+    local rows = {}
+    local row_s, row_w, pos, last_break = 1, 0, 1, nil
+    while pos <= n do
+        local s, e = str:find("^%s+", pos)
+        local space = s ~= nil
+        if not s then s, e = str:find("^%S+", pos) end
+        local tok = str:sub(s, e)
+        local w = tw(tok)
+        if space then
+            row_w = row_w + w
+            last_break = e
+            pos = e + 1
+        elseif row_w + w <= maxw then
+            row_w = row_w + w
+            pos = e + 1
+        elseif row_s < s and last_break and last_break >= row_s then
+            rows[#rows + 1] = {row_s, last_break}
+            row_s, row_w, last_break = s, 0, nil
+        else
+            local fit = fit_bytes(tok, maxw - row_w)
+            rows[#rows + 1] = {row_s, s + fit - 1}
+            row_s, row_w, last_break = s + fit, 0, nil
+            pos = row_s
+        end
+    end
+    rows[#rows + 1] = {row_s, n}
+    return rows
+end
+M._wrap_ranges = wrap_ranges
+
+local function wrap(text, maxw)
+    local out = {}
+    for line in ((text or "") .. "\n"):gmatch("(.-)\r?\n") do
+        line = line:gsub("\t", "    ")
+        if line == "" or tw(line) <= maxw then
+            out[#out + 1] = line
+        else
+            for _, r in ipairs(wrap_ranges(line, maxw)) do
+                out[#out + 1] = (line:sub(r[1], r[2]):gsub("%s+$", ""))
+            end
+        end
+    end
+    return out
+end
+M._wrap = wrap
+
+local function wrap_mono(text, cols, max_rows)
+    cols = math.max(8, cols)
+    local out, more = {}, 0
+    for line in ((text or "") .. "\n"):gmatch("(.-)\r?\n") do
+        line = line:gsub("\t", "    "):gsub("\27%[[%d;]*%a", "")
+        if #out >= max_rows then
+            more = more + 1
+        elseif utf8_len(line) <= cols then
+            out[#out + 1] = line
+        else
+            local i = 1
+            while i <= #line and #out < max_rows do
+                local j, count = i, 0
+                while j <= #line and count < cols do j = utf8_next(line, j); count = count + 1 end
+                out[#out + 1] = line:sub(i, j - 1)
+                i = j
+            end
+            if i <= #line then more = more + 1 end
+        end
+    end
+    while #out > 0 and out[#out] == "" do out[#out] = nil end
+    return out, more
+end
+
+---------------------------------------------------------------------------
+-- markdown-lite → blocks
+---------------------------------------------------------------------------
+local function inline(s)
+    s = s:gsub("%*%*(.-)%*%*", "%1"):gsub("__(.-)__", "%1")
+    s = s:gsub("`([^`]+)`", "%1")
+    s = s:gsub("%[([^%]]+)%]%(([^%)]+)%)", "%1")
+    return s
+end
+
+local function md_blocks(text)
+    local blocks = {}
+    local code
+    for line in ((text or "") .. "\n"):gmatch("(.-)\r?\n") do
+        if code then
+            if line:match("^%s*```") then
+                blocks[#blocks + 1] = code
+                code = nil
+            else
+                code.lines[#code.lines + 1] = line
+            end
+        else
+            local lang = line:match("^%s*```%s*([%w_+%-%.]*)")
+            if lang then
+                code = {kind = "code", lang = lang, lines = {}}
+            elseif line:match("^%s*|") then
+                local last = blocks[#blocks]
+                if last and last.kind == "table" then last.lines[#last.lines + 1] = line
+                else blocks[#blocks + 1] = {kind = "table", lines = {line}} end
+            else
+                local hashes, head = line:match("^(#+)%s+(.*)$")
+                if hashes then
+                    blocks[#blocks + 1] = {kind = "heading", text = inline(head), level = #hashes}
+                else
+                    local bullet, rest = line:match("^(%s*[-*+]%s+)(.*)$")
+                    if not bullet then bullet, rest = line:match("^(%s*%d+[.)]%s+)(.*)$") end
+                    if bullet then
+                        local mark = bullet:match("^%s*[-*+]") and (bullet:match("^(%s*)") .. "•  ") or bullet
+                        blocks[#blocks + 1] = {kind = "bullet", mark = mark, text = inline(rest)}
+                    else
+                        local last = blocks[#blocks]
+                        if line:match("^%s*$") then
+                            blocks[#blocks + 1] = {kind = "gap"}
+                        elseif last and last.kind == "para" then
+                            last.text = last.text .. "\n" .. inline(line)
+                        else
+                            blocks[#blocks + 1] = {kind = "para", text = inline(line)}
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if code then blocks[#blocks + 1] = code end
+    return blocks
+end
+M._md_blocks = md_blocks
+
+---------------------------------------------------------------------------
+-- entry layout → cached draw ops (positions relative to the entry origin)
+---------------------------------------------------------------------------
+-- ops: {k="rect"|"border"|"text"|"mono"|"hit"|"circle", ...}; colors are theme
+-- keys (strings) or numbers, resolved at draw time so themes repaint live.
+
+local function layout_code(ops, lines, y, w, ctx, uid, n)
+    local pad = 10
+    local cols = math.floor((w - pad * 2) / ctx.cw)
+    local rows, more = wrap_mono(table.concat(lines, "\n"), cols, 60)
+    local h = #rows * ctx.mlh + pad * 2 - 4 + (more > 0 and ctx.mlh or 0)
+    ops[#ops + 1] = {k = "border", x = 0, y = y, w = w, h = h, bg = "input_bg", r = 6, bc = "divider"}
+    for i, row in ipairs(rows) do
+        ops[#ops + 1] = {k = "mono", x = pad, y = y + pad - 2 + (i - 1) * ctx.mlh, s = row, c = "ink"}
+    end
+    if more > 0 then
+        ops[#ops + 1] = {k = "text", x = pad, y = y + pad - 2 + #rows * ctx.mlh, s = ("… %d more lines"):format(more), c = "dim"}
+    end
+    ops[#ops + 1] = {k = "copy", id = ("copy_%d_%d"):format(uid, n), x = w - 58, y = y + 4, w = 52, h = ctx.lh + 4,
+        text = table.concat(lines, "\n")}
+    return h
+end
+
+local function layout_markdown(ops, text, y, w, ctx, uid, fg)
+    local start = y
+    local n = 0
+    for _, b in ipairs(md_blocks(text)) do
+        if b.kind == "gap" then
+            y = y + math.floor(ctx.lh * 0.5)
+        elseif b.kind == "para" then
+            for _, row in ipairs(wrap(b.text, w)) do
+                ops[#ops + 1] = {k = "text", x = 0, y = y, s = row, c = fg}
+                y = y + ctx.lh
+            end
+            y = y + 2
+        elseif b.kind == "heading" then
+            y = y + 4
+            for _, row in ipairs(wrap(b.text, w)) do
+                ops[#ops + 1] = {k = "text", x = 0, y = y, s = row, c = "ink", bold = true}
+                y = y + ctx.lh
+            end
+            y = y + 4
+        elseif b.kind == "bullet" then
+            local mw = tw(b.mark)
+            local rows = wrap(b.text, w - mw)
+            ops[#ops + 1] = {k = "text", x = 0, y = y, s = b.mark, c = "accent"}
+            for _, row in ipairs(rows) do
+                ops[#ops + 1] = {k = "text", x = mw, y = y, s = row, c = fg}
+                y = y + ctx.lh
+            end
+        elseif b.kind == "code" or b.kind == "table" then
+            n = n + 1
+            y = y + 4
+            y = y + layout_code(ops, b.lines, y, w, ctx, uid, n) + 6
+        end
+    end
+    return y - start
+end
+
+local function layout_entry(e, w, ctx, st, prev)
+    local ops = {}
+    local h = 0
+    local lh = ctx.lh
+    if e.role == "user" then
+        local maxw = math.max(120, math.floor(w * 0.82))
+        local rows = wrap(e.text, maxw - 28)
+        local bw = 0
+        for _, row in ipairs(rows) do bw = math.max(bw, tw(row)) end
+        bw = math.min(maxw, bw + 28)
+        local bh = #rows * lh + 16
+        local bx = w - bw
+        ops[#ops + 1] = {k = "border", x = bx, y = 0, w = bw, h = bh, bg = "active_bg", r = 10, bc = "accent_dim"}
+        for i, row in ipairs(rows) do
+            ops[#ops + 1] = {k = "text", x = bx + 14, y = 8 + (i - 1) * lh, s = row, c = "ink"}
+        end
+        h = bh
+    elseif e.role == "assistant" then
+        h = layout_markdown(ops, e.text, 0, w, ctx, e.uid, "ink")
+    elseif e.role == "thinking" then
+        local open = st.expanded[e.uid]
+        local has = e.text ~= ""
+        local label = "✻ Thinking"
+        if e.duration_ms and e.duration_ms > 0 then label = label .. ("  %.1fs"):format(e.duration_ms / 1000) end
+        if has then label = (open and "▾ " or "▸ ") .. label end
+        ops[#ops + 1] = {k = "text", x = 0, y = 0, s = label, c = "dim"}
+        if has then ops[#ops + 1] = {k = "hit", id = "think_" .. e.uid, x = 0, y = 0, w = tw(label) + 12, h = lh, act = "expand", uid = e.uid} end
+        h = lh
+        if open and has then
+            local rows = wrap(e.text, w - 14)
+            ops[#ops + 1] = {k = "rect", x = 2, y = lh + 4, w = 2, h = #rows * lh, c = "divider"}
+            for i, row in ipairs(rows) do
+                ops[#ops + 1] = {k = "text", x = 12, y = lh + 4 + (i - 1) * lh, s = row, c = "muted"}
+            end
+            h = lh + 8 + #rows * lh
+        end
+    elseif e.role == "tool" then
+        local open = st.expanded[e.uid]
+        local hh = lh + 12
+        local glyph, gcol = "◌", "attention"
+        if e.done then
+            if e.is_error then glyph, gcol = "✗", "exited" else glyph, gcol = "✓", "running" end
+        end
+        local body = {}
+        local bh = 0
+        if open then
+            local cols = math.floor((w - 32) / ctx.cw)
+            local function section(title, text, max_rows)
+                if not text or text == "" then return end
+                body[#body + 1] = {k = "text", x = 12, y = hh + bh + 4, s = title, c = "dim"}
+                bh = bh + lh + 6
+                local rows, more = wrap_mono(text, cols, max_rows)
+                local boxh = #rows * ctx.mlh + 12 + (more > 0 and ctx.mlh or 0)
+                body[#body + 1] = {k = "rect", x = 10, y = hh + bh, w = w - 20, h = boxh, c = "input_bg", r = 5}
+                for i, row in ipairs(rows) do
+                    body[#body + 1] = {k = "mono", x = 18, y = hh + bh + 6 + (i - 1) * ctx.mlh, s = row,
+                        c = (title == "Output" and e.is_error) and "exited" or "ink"}
+                end
+                if more > 0 then
+                    body[#body + 1] = {k = "text", x = 18, y = hh + bh + 6 + #rows * ctx.mlh, s = ("… %d more lines"):format(more), c = "dim"}
+                end
+                bh = bh + boxh + 4
+            end
+            section("Input", e.input, 14)
+            section("Output", e.output or (e.done and "" or "(running…)"), 18)
+            bh = bh + 6
+        end
+        h = hh + bh
+        ops[#ops + 1] = {k = "border", x = 0, y = 0, w = w, h = h, bg = "panel_bg", r = 7, bc = open and "border_hi" or "divider"}
+        ops[#ops + 1] = {k = "hit", id = "tool_" .. e.uid, x = 0, y = 0, w = w, h = hh, act = "expand", uid = e.uid, hover = true}
+        ops[#ops + 1] = {k = "text", x = 10, y = 6, s = glyph, c = gcol}
+        local name = e.name or "tool"
+        local nx = 10 + tw(glyph) + 8
+        ops[#ops + 1] = {k = "text", x = nx, y = 6, s = name, c = "accent", bold = true}
+        local sx = nx + tw(name) + 10
+        local chev = open and "▾" or "▸"
+        local room = w - sx - tw(chev) - 20
+        if e.summary and e.summary ~= "" and room > 30 then
+            ops[#ops + 1] = {k = "text", x = sx, y = 6, s = T.truncate(e.summary, room), c = "muted"}
+        end
+        ops[#ops + 1] = {k = "text", x = w - tw(chev) - 10, y = 6, s = chev, c = "dim"}
+        for _, op in ipairs(body) do ops[#ops + 1] = op end
+    elseif e.role == "system" then
+        local rows = wrap(e.text, w - 16)
+        local more = #rows - 4
+        ops[#ops + 1] = {k = "rect", x = 0, y = 0, w = 2, h = math.min(#rows, 4) * lh, c = "panel_border"}
+        for i = 1, math.min(#rows, 4) do
+            ops[#ops + 1] = {k = "text", x = 10, y = (i - 1) * lh, s = rows[i], c = "dim"}
+        end
+        h = math.min(#rows, 4) * lh
+        if more > 0 then
+            ops[#ops + 1] = {k = "text", x = 10, y = h, s = ("… %d more lines"):format(more), c = "dim"}
+            h = h + lh
+        end
+    else -- meta
+        local s = "— " .. (e.text or "") .. " —"
+        ops[#ops + 1] = {k = "text", x = math.floor((w - tw(s)) / 2), y = 0, s = s, c = "dim"}
+        h = lh
+    end
+    return {h = h, ops = ops}
+end
+
+local function gap_before(e, prev)
+    if not prev then return 0 end
+    if prev.role == "header" then return 6 end
+    if e.role == "tool" and prev.role == "tool" then return 4 end
+    if e.role == "user" or prev.role == "user" then return 16 end
+    if e.role == "assistant" and prev.role == "assistant" then return 8 end
+    return 10
+end
+
+local function visible(e, entries, i)
+    -- Empty reasoning stubs are noise, except as the live "thinking" tail.
+    if e.role == "thinking" and e.text == "" then return i == #entries end
+    return true
+end
+
+---------------------------------------------------------------------------
+-- draw helpers
+---------------------------------------------------------------------------
+local function run_ops(st, ops, ox, oy, clip)
+    for _, op in ipairs(ops) do
+        local k = op.k
+        local y = oy + op.y
+        if k == "text" then
+            if y + 40 >= clip.y and y <= clip.y + clip.h then d.text(ox + op.x, y, op.s, color(op.c), op.bold) end
+        elseif k == "mono" then
+            if y + 40 >= clip.y and y <= clip.y + clip.h then
+                if d.mono_text then d.mono_text(ox + op.x, y, op.s, color(op.c)) else d.text(ox + op.x, y, op.s, color(op.c)) end
+            end
+        elseif k == "rect" then
+            d.rect(ox + op.x, y, op.w, op.h, color(op.c), op.r or 0)
+        elseif k == "border" then
+            d.border(ox + op.x, y, op.w, op.h, color(op.bg), op.r or 6, 1, color(op.bc))
+        elseif k == "circle" then
+            d.circle(ox + op.x, y, op.r, color(op.c))
+        elseif k == "hit" then
+            local hy = math.max(y, clip.y)
+            local hh = math.min(y + op.h, clip.y + clip.h) - hy
+            if hh > 0 then
+                st.hit_rects[op.id] = {x = ox + op.x, y = hy, w = op.w, h = hh}
+                local hit = ui.hit(op.id, ox + op.x, hy, op.w, hh)
+                if hit.hovered then
+                    if ui.set_cursor then ui.set_cursor("pointer") end
+                    if op.hover then d.rect(ox + op.x + 1, y + 1, op.w - 2, op.h - 2, with_alpha(T.theme.hover_bg, 0x99), 6) end
+                end
+                if hit.clicked and op.act == "expand" then
+                    st.expanded[op.uid] = not st.expanded[op.uid]
+                    st.relayout = true
+                end
+            end
+        elseif k == "copy" then
+            if y >= clip.y and y + op.h <= clip.y + clip.h then
+                local hit = ui.hit(op.id, ox + op.x, y, op.w, op.h)
+                local copied = st.copied == op.id
+                if hit.hovered or copied then
+                    if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+                    d.rect(ox + op.x, y, op.w, op.h, T.theme.hover_bg, 4)
+                    local lbl = copied and "Copied" or "Copy"
+                    d.text(ox + op.x + math.floor((op.w - tw(lbl)) / 2), y + 2, lbl, copied and T.theme.running or T.theme.muted)
+                end
+                if hit.clicked then
+                    clipboard_set(op.text)
+                    st.copied = op.id
+                end
+            end
+        end
+    end
+end
+
+local function pill(id, x, y, label, fg, bg, border)
+    local w = tw(label) + 18
+    local _, lh = d.measure_text("M")
+    local h = lh + 6
+    local hit = ui.hit(id, x, y, w, h)
+    d.border(x, y, w, h, hit.hovered and T.theme.hover_bg or bg, math.floor(h / 2), 1, border or bg)
+    d.text(x + 9, y + 3, label, fg)
+    if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+    return hit, w, h
+end
+
+local function toggle_shortcut()
+    local c = side2.commands and side2.commands.get and side2.commands.get("harness.toggle_view")
+    local sc = c and c.shortcut or ""
+    return sc ~= "" and sc or "Alt+V"
+end
+
+local function focus_leaf(sid)
+    pcall(function()
+        if side2.state.terminal then side2.state.terminal(sid) end
+        side2.state.focus("terminal")
+        local ws = side2.spaces.state()
+        local sp
+        for _, x in ipairs(ws.spaces or {}) do if x.id == ws.active_space_id then sp = x end end
+        for _, tab in ipairs(ws.tabs or {}) do
+            if sp and tab.id == sp.active_tab_id then
+                for i, n in ipairs(tab.nodes or {}) do
+                    if not n.is_split and n.session_id == sid and tab.active_leaf ~= i then
+                        local templates = ui.load("templates.lua")
+                        side2.spaces.tab_update(tab.id, templates.layout(tab, tab.nodes, i))
+                    end
+                end
+            end
+        end
+    end)
+end
+
+---------------------------------------------------------------------------
+-- composer
+---------------------------------------------------------------------------
+local function comp_insert(c, s)
+    c.text = c.text:sub(1, c.cursor) .. s .. c.text:sub(c.cursor + 1)
+    c.cursor = c.cursor + #s
+end
+
+local function comp_delete(c, a, b) -- delete bytes (a, b], 0-based exclusive/inclusive
+    if b <= a then return end
+    c.text = c.text:sub(1, a) .. c.text:sub(b + 1)
+    c.cursor = a
+end
+
+local function prev_char(s, i)
+    if i <= 0 then return 0 end
+    i = i - 1
+    while i > 0 do
+        local b = s:byte(i + 1)
+        if b < 128 or b >= 192 then break end
+        i = i - 1
+    end
+    return i
+end
+
+local function next_char(s, i)
+    if i >= #s then return #s end
+    return utf8_next(s, i + 1) - 1
+end
+
+local function word_back(s, i)
+    while i > 0 and s:sub(i, i):match("%s") do i = i - 1 end
+    while i > 0 and not s:sub(i, i):match("%s") do i = i - 1 end
+    return i
+end
+
+local function word_fwd(s, i)
+    while i < #s and s:sub(i + 1, i + 1):match("%s") do i = i + 1 end
+    while i < #s and not s:sub(i + 1, i + 1):match("%s") do i = i + 1 end
+    return i
+end
+
+local function line_bounds(s, i) -- 0-based start (bytes before line) and end of the line containing cursor i
+    local a = i
+    while a > 0 and s:sub(a, a) ~= "\n" do a = a - 1 end
+    local b = i
+    while b < #s and s:sub(b + 1, b + 1) ~= "\n" do b = b + 1 end
+    return a, b
+end
+
+-- Submit text to the agent PTY: body first, Enter ~60 ms later so Ink/TUI
+-- harnesses do not treat the CR as part of a paste. Multi-line prompts go in a
+-- bracketed paste so embedded newlines do not submit early.
+function M.submit(sid, text)
+    local send = send_fn()
+    if not send or not text or text:match("^%s*$") then return false end
+    local body = text
+    if body:find("\n", 1, true) then body = "\27[200~" .. body .. "\27[201~" end
+    send(sid, body)
+    after(60, function() send(sid, "\r") end)
+    local hist = shared.history[sid] or {}
+    shared.history[sid] = hist
+    if hist[#hist] ~= text then hist[#hist + 1] = text end
+    while #hist > 100 do table.remove(hist, 1) end
+    return true
+end
+
+local function history_step(st, sid, dir)
+    local hist = shared.history[sid] or {}
+    if #hist == 0 then return false end
+    local c = st.comp
+    if not st.hist_idx then
+        if dir > 0 then return false end
+        st.hist_draft = c.text
+        st.hist_idx = #hist + 1
+    end
+    local idx = st.hist_idx + dir
+    if idx < 1 then return true end
+    if idx > #hist then
+        st.hist_idx = nil
+        c.text = st.hist_draft or ""
+    else
+        st.hist_idx = idx
+        c.text = hist[idx]
+    end
+    c.cursor = #c.text
+    return true
+end
+
+local function composer_key(st, sid, ev)
+    local c = st.comp
+    local k = ev.key
+    local ctrl = ev.ctrl and not ev.alt and not ev.super
+    if ev.alt or ev.super then return false end
+    if k == "Return" or k == "Keypad Enter" then
+        if ev.shift then
+            comp_insert(c, "\n")
+        elseif not c.text:match("^%s*$") then
+            local text = c.text
+            if M.submit(sid, text) then
+                st.pending = {text = text, users = st.user_count or 0}
+                c.text, c.cursor = "", 0
+                st.hist_idx = nil
+                st.follow = true
+            end
+        end
+        return true
+    elseif k == "Escape" then
+        if c.text ~= "" then c.text, c.cursor = "", 0; st.hist_idx = nil; return true end
+        return false -- reaches the agent (interrupt)
+    elseif k == "Backspace" then
+        if ctrl then comp_delete(c, word_back(c.text, c.cursor), c.cursor)
+        else comp_delete(c, prev_char(c.text, c.cursor), c.cursor) end
+        return true
+    elseif k == "Delete" then
+        comp_delete(c, c.cursor, next_char(c.text, c.cursor))
+        return true
+    elseif k == "Left" then
+        c.cursor = ctrl and word_back(c.text, c.cursor) or prev_char(c.text, c.cursor)
+        return true
+    elseif k == "Right" then
+        c.cursor = ctrl and word_fwd(c.text, c.cursor) or next_char(c.text, c.cursor)
+        return true
+    elseif k == "Home" then
+        c.cursor = (line_bounds(c.text, c.cursor))
+        return true
+    elseif k == "End" then
+        local _, b = line_bounds(c.text, c.cursor)
+        c.cursor = b
+        return true
+    elseif k == "Up" or k == "Down" then
+        local a, b = line_bounds(c.text, c.cursor)
+        if k == "Up" then
+            if a == 0 then return history_step(st, sid, -1) or true end
+            local pa = line_bounds(c.text, a - 1)
+            c.cursor = math.min(a - 1, pa + (c.cursor - a))
+        else
+            if b >= #c.text then return history_step(st, sid, 1) or true end
+            local _, nb = line_bounds(c.text, b + 1)
+            c.cursor = math.min(nb, b + 1 + (c.cursor - a))
+        end
+        return true
+    elseif k == "PageUp" or k == "PageDown" then
+        local step = math.max(40, (st.stream_r and st.stream_r.h or 200) - 40)
+        st.scroll = (st.scroll or 0) + (k == "PageUp" and -step or step)
+        st.follow = false
+        st.check_follow = true
+        return true
+    elseif (ctrl and k == "V") or (ev.shift and k == "Insert") then
+        local clip = clipboard_get():gsub("\r\n", "\n")
+        if clip ~= "" then comp_insert(c, clip) end
+        return true
+    elseif ctrl and k == "W" then
+        comp_delete(c, word_back(c.text, c.cursor), c.cursor)
+        return true
+    elseif ctrl and k == "U" then
+        local a = line_bounds(c.text, c.cursor)
+        comp_delete(c, a, c.cursor)
+        return true
+    elseif ctrl and k == "K" then
+        local _, b = line_bounds(c.text, c.cursor)
+        comp_delete(c, c.cursor, math.max(b, c.cursor + (b == c.cursor and 1 or 0)))
+        return true
+    elseif ctrl and k == "A" then
+        c.cursor = (line_bounds(c.text, c.cursor))
+        return true
+    elseif ctrl and k == "E" then
+        local _, b = line_bounds(c.text, c.cursor)
+        c.cursor = b
+        return true
+    elseif k == "Tab" or ev.ctrl then
+        return false -- Shift+Tab mode switches, Ctrl+C interrupts, global Ctrl chords
+    end
+    return true -- swallow plain keys (their text arrives as a "text" event)
+end
+
+-- Visual rows of the composer: {{a, b, s}} with 0-based byte offsets a..b.
+local function composer_rows(text, maxw)
+    local rows = {}
+    local base = 0
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+        if line == "" then
+            rows[#rows + 1] = {a = base, b = base, s = ""}
+        else
+            for _, r in ipairs(wrap_ranges(line, maxw)) do
+                rows[#rows + 1] = {a = base + r[1] - 1, b = base + r[2], s = line:sub(r[1], r[2])}
+            end
+        end
+        base = base + #line + 1
+    end
+    return rows
+end
+
+local function draw_composer(st, sid, r, focused, ctx)
+    local th = T.theme
+    local c = st.comp
+    local lh = ctx.lh
+    local inner_w = r.w - 24 - 70
+    local rows = composer_rows(c.text, inner_w)
+    local hit = ui.hit("composer", r.x, r.y, r.w, r.h)
+    if hit.hovered and ui.set_cursor then ui.set_cursor("text") end
+    d.border(r.x, r.y, r.w, r.h, th.input_bg, 10, 1, focused and th.accent or th.panel_border)
+    local tx, ty = r.x + 12, r.y + 9
+    local max_rows = math.max(1, math.floor((r.h - 18) / lh))
+    -- cursor row
+    -- cursor row: last row starting at or before the cursor (a cursor on a
+    -- soft-wrap boundary belongs to the following row)
+    local crow = 1
+    for i, row in ipairs(rows) do
+        if row.a <= c.cursor then crow = i else break end
+    end
+    st.comp_top = st.comp_top or 1
+    if crow < st.comp_top then st.comp_top = crow end
+    if crow > st.comp_top + max_rows - 1 then st.comp_top = crow - max_rows + 1 end
+    st.comp_top = math.max(1, math.min(st.comp_top, math.max(1, #rows - max_rows + 1)))
+    d.push_clip(r.x + 2, r.y + 2, r.w - 76, r.h - 4)
+    if c.text == "" then
+        d.text(tx, ty, ("Message %s…   Enter send · Shift+Enter newline · %s terminal"):format(ctx.label, toggle_shortcut()), th.dim)
+    end
+    for i = st.comp_top, math.min(#rows, st.comp_top + max_rows - 1) do
+        local row = rows[i]
+        local y = ty + (i - st.comp_top) * lh
+        if row.s ~= "" then d.text(tx, y, (row.s:gsub("%s+$", "")), th.ink) end
+        if focused and i == crow then
+            local cx = tx + d.measure_text(c.text:sub(row.a + 1, c.cursor))
+            d.rect(cx, y, 2, lh, th.accent, 1)
+        end
+    end
+    d.pop_clip()
+    local can_send = not c.text:match("^%s*$")
+    local b = T.button("composer_send", {x = r.x + r.w - 66, y = r.y + r.h - lh - 16, w = 56, h = lh + 8}, "Send", {
+        bg = can_send and th.accent_dim or th.hover_bg, fg = can_send and th.accent or th.dim, radius = 6,
+    })
+    if b.clicked and can_send then
+        local text = c.text
+        if M.submit(sid, text) then
+            st.pending = {text = text, users = st.user_count or 0}
+            c.text, c.cursor = "", 0
+            st.follow = true
+        end
+    end
+    if hit.clicked then focus_leaf(sid) end
+    return #rows
+end
+
+---------------------------------------------------------------------------
+-- pane: init / draw / on_event
+---------------------------------------------------------------------------
+function M.init(st)
+    st._hv = true
+    st.scroll = 0
+    st.follow = true
+    st.expanded = {}
+    st.comp = {text = "", cursor = 0}
+    st.cache = {}
+end
+
+local STATUS = {
+    working = {"Working", "running"}, blocked = {"Needs input", "attention"},
+    idle = {"Idle", "muted"}, exited = {"Exited", "exited"}, unknown = {"Idle", "muted"},
+}
+
+local function draw_header(st, sid, r, ctx, rs, status_key)
+    local th = T.theme
+    local lh = ctx.lh
+    d.rect(r.x, r.y, r.w, r.h, th.header_bg)
+    d.rect(r.x, r.y + r.h - 1, r.w, 1, th.divider)
+    local y = r.y + math.floor((r.h - lh) / 2)
+    -- harness badge
+    local bw = tw(ctx.label) + 26
+    d.border(r.x + 10, y - 3, bw, lh + 6, with_alpha(ctx.hcolor, 0x22), math.floor((lh + 6) / 2), 1, with_alpha(ctx.hcolor, 0x88))
+    d.circle(r.x + 21, y + math.floor(lh / 2), 4, ctx.hcolor)
+    d.text(r.x + 30, y, ctx.label, th.ink, true)
+    local x = r.x + 10 + bw + 10
+    -- right side: Raw PTY button, status pill
+    local raw_label = "Raw PTY (" .. toggle_shortcut() .. ")"
+    local rw = tw(raw_label) + 20
+    local rb = T.button("hv_raw", {x = r.x + r.w - rw - 8, y = y - 4, w = rw, h = lh + 8}, raw_label, {
+        bg = th.hover_bg, fg = th.muted, radius = 6,
+    })
+    if rb.clicked then
+        M.set_mode(sid, "raw")
+        focus_leaf(sid)
+    end
+    local sdef = STATUS[status_key] or STATUS.unknown
+    local slabel = sdef[1]
+    local scol = th[sdef[2]] or th.muted
+    local sw = tw(slabel) + 28
+    local sx = r.x + r.w - rw - 16 - sw
+    d.border(sx, y - 3, sw, lh + 6, with_alpha(scol, 0x1c), math.floor((lh + 6) / 2), 1, with_alpha(scol, 0x66))
+    d.circle(sx + 12, y + math.floor(lh / 2), 4, scol)
+    d.text(sx + 21, y, slabel, scol)
+    -- model · session
+    local meta = rs and rs.reader and rs.reader.meta or {}
+    local bits = {}
+    if meta.model then bits[#bits + 1] = meta.model end
+    local id = (rs and rs.ext ~= "" and rs.ext) or meta.session_id
+    if id then bits[#bits + 1] = short_id(id) end
+    if rs and rs.how == "cwd" then bits[#bits + 1] = "latest in " .. T.short_path(rs.cwd) end
+    local info = table.concat(bits, "  ·  ")
+    local room = sx - x - 10
+    if info ~= "" and room > 40 then d.text(x, y, T.truncate(info, room), th.dim) end
+end
+
+-- Pane draw: mounted by M.draw_leaf via ui.mount.
+function M.draw(st, dd, r, sid, node, summary, info)
+    if not st._hv then M.init(st) end
+    local th = T.theme
+    local lh, cw, mlh = check_font()
+    st.sid, st.rect = sid, r
+    shared.seen[sid] = {node, summary}
+    local rs = M.reader_for(sid, node, summary)
+    ensure_loop()
+    local reader = rs and rs.reader
+    local harness = rs and rs.harness or M.harness_of(node, summary, status_of(sid)) or "claude"
+    local ctx = {lh = lh, cw = cw, mlh = mlh, label = HT.LABELS[harness] or harness, hcolor = harness_color(harness)}
+    info = info or api_info()
+    local focused = info.focus == "terminal" and info.session == sid
+    st.focused = focused
+
+    -- status
+    local status = status_of(sid)
+    local skey = status.agent_state
+    if not skey or skey == "unknown" then skey = reader and reader.meta.status_hint or "idle" end
+    if summary and summary.alive == false then skey = "exited" end
+
+    d.rect(r.x, r.y, r.w, r.h, th.editor_bg)
+    if focused then d.rect(r.x, r.y, r.w, 2, th.accent) end
+
+    local hh = lh + 18
+    local comp_rows = st.comp_rows or 1
+    local comp_h = math.min(8, math.max(2, comp_rows)) * lh + 18
+    local pad = 14
+    local header_r = {x = r.x, y = r.y, w = r.w, h = hh}
+    local comp_r = {x = r.x + pad, y = r.y + r.h - comp_h - pad, w = r.w - pad * 2, h = comp_h}
+    local banner_h = skey == "blocked" and (lh + 16) or 0
+    local stream_r = {x = r.x, y = r.y + hh, w = r.w, h = math.max(10, comp_r.y - (r.y + hh) - 8 - banner_h)}
+    st.stream_r = stream_r
+
+    draw_header(st, sid, header_r, ctx, rs, skey)
+
+    -- stream layout
+    local content_w = math.max(80, stream_r.w - pad * 2 - 8)
+    local entries = reader and reader.entries or {}
+    local cache = st.cache
+    if cache.w ~= content_w or cache.font ~= font_key or cache.reader ~= reader then
+        st.cache = {w = content_w, font = font_key, reader = reader, items = {}}
+        cache = st.cache
+    end
+    local items = cache.items
+    local y = 12
+    local laid = {}
+    if reader and (reader.dropped > 0 or reader.truncated_head) then
+        laid[#laid + 1] = {y = y, l = {h = lh, ops = {{k = "text", x = math.floor((content_w - tw("Earlier history not shown")) / 2), y = 0,
+            s = "Earlier history not shown", c = "dim"}}}}
+        y = y + lh + 12
+    end
+    local prev
+    local users = 0
+    local turn_header = {h = lh, ops = {
+        {k = "circle", x = 5, y = math.floor(lh / 2), r = 4, c = ctx.hcolor},
+        {k = "text", x = 16, y = 0, s = ctx.label, c = "muted", bold = true},
+    }}
+    for i, e in ipairs(entries) do
+        if e.role == "user" then users = users + 1 end
+        if visible(e, entries, i) then
+            -- agent turn header before the first reply item after a prompt
+            if e.role ~= "user" and e.role ~= "meta" and e.role ~= "system" and (not prev or prev.role == "user") then
+                y = y + (prev and 16 or 0)
+                laid[#laid + 1] = {y = y, l = turn_header}
+                y = y + lh
+                prev = {role = "header"}
+            end
+            local ex = st.expanded[e.uid] and true or false
+            local c = items[e.uid]
+            if not c or c.v ~= e.v or c.ex ~= ex or c.prev_role ~= (prev and prev.role) then
+                c = layout_entry(e, content_w, ctx, st, prev)
+                c.v, c.ex, c.prev_role = e.v, ex, prev and prev.role
+                items[e.uid] = c
+            end
+            y = y + gap_before(e, prev)
+            laid[#laid + 1] = {y = y, l = c}
+            y = y + c.h
+            prev = e
+        end
+    end
+    st.user_count = users
+    -- optimistic bubble for a just-sent prompt until the transcript shows it
+    if st.pending and users > st.pending.users then st.pending = nil end
+    if st.pending then
+        local pl = layout_entry({role = "user", text = st.pending.text, uid = -1}, content_w, ctx, st, prev)
+        y = y + 16
+        laid[#laid + 1] = {y = y, l = pl, faded = true}
+        y = y + pl.h
+    end
+    -- live working indicator
+    if skey == "working" and (not prev or prev.role ~= "thinking" or prev.text ~= "") then
+        y = y + 10
+        local dots = ("●"):rep(1 + (math.floor(os.clock() * 3) % 3))
+        laid[#laid + 1] = {y = y, l = {h = lh, ops = {{k = "text", x = 0, y = 0, s = ctx.label .. " is working " .. dots, c = "dim"}}}}
+        y = y + lh
+    end
+    local content_h = y + 16
+
+    -- empty state
+    if not reader then
+        local msg = ("Waiting for %s transcript…"):format(ctx.label)
+        local sub
+        if rs and rs.ext and rs.ext ~= "" then sub = "session " .. short_id(rs.ext)
+        elseif rs and rs.cwd and rs.cwd ~= "" then sub = "newest session in " .. T.short_path(rs.cwd) end
+        local cy = stream_r.y + math.floor(stream_r.h / 2) - lh
+        d.text(stream_r.x + math.floor((stream_r.w - tw(msg)) / 2), cy, msg, th.muted)
+        if sub then d.text(stream_r.x + math.floor((stream_r.w - tw(sub)) / 2), cy + lh + 6, sub, th.dim) end
+    end
+
+    -- scrolling
+    local max_scroll = math.max(0, content_h - stream_r.h)
+    if st.follow then st.scroll = max_scroll end
+    st.scroll = math.max(0, math.min(max_scroll, st.scroll or 0))
+    if st.check_follow then
+        st.check_follow = false
+        st.follow = st.scroll >= max_scroll - 2
+    end
+    st.max_scroll, st.content_h = max_scroll, content_h
+    if not st.follow and st.seen_h and content_h > st.seen_h then st.unseen = true end
+    if st.follow then st.unseen = false; st.seen_h = content_h end
+
+    st.hit_rects = {}
+    d.push_clip(stream_r.x, stream_r.y, stream_r.w, stream_r.h)
+    local ox = stream_r.x + pad
+    local oy = stream_r.y - st.scroll
+    for _, it in ipairs(laid) do
+        local top = oy + it.y
+        if top + it.l.h >= stream_r.y and top <= stream_r.y + stream_r.h then
+            run_ops(st, it.l.ops, ox, top, stream_r)
+            if it.faded then d.rect(ox, top, content_w, it.l.h, with_alpha(th.editor_bg, 0x77)) end
+        end
+    end
+    if st.relayout then st.relayout = false end
+    -- scrollbar
+    if max_scroll > 0 then
+        local th_h = math.max(24, math.floor(stream_r.h * stream_r.h / content_h))
+        local ty = stream_r.y + math.floor((stream_r.h - th_h) * st.scroll / max_scroll)
+        d.rect(stream_r.x + stream_r.w - 6, ty, 4, th_h, th.scrollbar, 2)
+    end
+    d.pop_clip()
+
+    -- jump to latest
+    st.jump_r = nil
+    if not st.follow and max_scroll - st.scroll > 4 then
+        local lbl = st.unseen and "↓ New messages" or "↓ Jump to latest"
+        local w = tw(lbl) + 24
+        local jx = stream_r.x + math.floor((stream_r.w - w) / 2)
+        local jy = stream_r.y + stream_r.h - lh - 18
+        d.shadow(jx, jy, w, lh + 10, 8, 8, th.shadow)
+        local hit = pill("hv_jump", jx, jy, lbl, st.unseen and th.accent or th.ink, th.panel_bg, th.border_hi)
+        st.jump_r = {x = jx, y = jy, w = w, h = lh + 10}
+        if hit.clicked then st.follow = true end
+    end
+
+    -- blocked banner
+    if banner_h > 0 then
+        local br = {x = comp_r.x, y = comp_r.y - banner_h - 4, w = comp_r.w, h = banner_h}
+        d.border(br.x, br.y, br.w, br.h, with_alpha(th.attention, 0x1e), 8, 1, with_alpha(th.attention, 0x88))
+        local msg = "Waiting for approval in the terminal"
+        d.text(br.x + 12, br.y + 8, T.truncate(msg, br.w - 150), th.attention)
+        local bl = "Open terminal"
+        local b = T.button("hv_blocked_raw", {x = br.x + br.w - tw(bl) - 30, y = br.y + 4, w = tw(bl) + 22, h = lh + 8}, bl, {
+            bg = th.hover_bg, fg = th.ink, radius = 6,
+        })
+        if b.clicked then M.set_mode(sid, "raw"); focus_leaf(sid) end
+    end
+
+    st.comp_rows = draw_composer(st, sid, comp_r, focused, ctx)
+    st.comp_r = comp_r
+end
+
+function M.on_event(st, ev)
+    if not st or not st._hv then
+        -- Root-level hook: Alt+V fallback when there is no command registry.
+        if not (side2.commands and side2.commands.get and side2.commands.get("harness.toggle_view"))
+            and ev.kind == "key" and ev.alt and not ev.ctrl and (ev.key == "V" or ev.key == "v") then
+            return M.toggle_focused() ~= nil
+        end
+        return false
+    end
+    local r = st.rect
+    if not r then return false end
+    local sid = st.sid
+    if ev.kind == "wheel" then
+        if not T.inside(r, ev.x, ev.y) then return false end
+        if st.stream_r and T.inside(st.stream_r, ev.x, ev.y) then
+            local max_scroll = st.max_scroll or 0
+            if max_scroll > 0 then
+                st.scroll = math.max(0, math.min(max_scroll, (st.scroll or 0) - math.floor((ev.delta or 0) * 48)))
+                st.follow = st.scroll >= max_scroll - 2
+            end
+        end
+        return true -- never scroll the hidden PTY underneath
+    elseif ev.kind == "down" then
+        if T.menu_open and T.menu_open() then return false end
+        if (ev.button or 1) == 1 and T.inside(r, ev.x, ev.y) then
+            focus_leaf(sid)
+            return true
+        end
+        return false
+    elseif ev.kind == "key" or ev.kind == "text" then
+        local info = api_info()
+        if not (info.focus == "terminal" and info.session == sid) then return false end
+        if M.mode(sid) ~= "chat" then return false end
+        if ev.kind == "text" then
+            local s = ev.key or ev.text or ""
+            if s == "" then return true end
+            comp_insert(st.comp, s)
+            st.hist_idx = nil
+            return true
+        end
+        return composer_key(st, sid, ev)
+    end
+    return false
+end
+
+---------------------------------------------------------------------------
+-- leaf entrypoint + raw-mode pill
+---------------------------------------------------------------------------
+function M.draw_pill(dd, r, sid)
+    local th = T.theme
+    local _, lh = d.measure_text("M")
+    local seg = {"Chat", "Terminal"}
+    local w1, w2 = tw(seg[1]) + 16, tw(seg[2]) + 16
+    local w, h = w1 + w2 + 4, lh + 6
+    local x, y = r.x + r.w - w - 12, r.y + 8
+    if r.w < w + 40 or r.h < h + 20 then return nil end
+    local hit = ui.hit("hv_pill_" .. sid, x, y, w, h)
+    local hot = hit.hovered
+    if hot and ui.set_cursor then ui.set_cursor("pointer") end
+    local a = hot and 0xf0 or 0xa0
+    d.border(x, y, w, h, with_alpha(th.panel_bg, a), math.floor(h / 2), 1, with_alpha(hot and th.accent or th.panel_border, a))
+    d.text(x + 10, y + 3, seg[1], hot and th.accent or with_alpha(th.muted, a))
+    d.rect(x + w1 + 1, y + 2, w2 + 1, h - 4, with_alpha(th.active_bg, a), math.floor((h - 4) / 2))
+    d.text(x + w1 + 9, y + 3, seg[2], with_alpha(th.ink, a))
+    if hit.clicked then
+        M.set_mode(sid, "chat")
+        focus_leaf(sid)
+    end
+    local rect = {x = x, y = y, w = w, h = h}
+    shared.pill_rects = shared.pill_rects or {}
+    shared.pill_rects[sid] = rect
+    return rect
+end
+
+function M.draw_leaf(s, dd, r, sid, node, summary, info)
+    if not M.should_offer(node, summary) then return false end
+    shared.nodes[sid] = node
+    -- self-heal if init.lua has not registered the toggle (or commands reloaded)
+    if side2.commands and side2.commands.get and not side2.commands.get("harness.toggle_view") then M.register(s) end
+    if view(sid).mode == "chat" then
+        ui.mount("harness_view_" .. tostring(sid), r, SELF_PATH, sid, node, summary, info)
+        return true
+    end
+    M.draw_pill(dd, r, sid)
+    return false
+end
+
+---------------------------------------------------------------------------
+-- commands
+---------------------------------------------------------------------------
+-- Toggle the focused harness terminal (falls back to the active tab's leaf).
+function M.toggle_focused()
+    local info = api_info()
+    local sid = info.focus == "terminal" and info.session or nil
+    local node
+    local ok, ws = pcall(function() return side2.spaces.state() end)
+    if ok and ws then
+        local sp
+        for _, x in ipairs(ws.spaces or {}) do if x.id == ws.active_space_id then sp = x end end
+        for _, tab in ipairs(ws.tabs or {}) do
+            if sp and tab.id == sp.active_tab_id then
+                for _, n in ipairs(tab.nodes or {}) do
+                    if not n.is_split and sid and n.session_id == sid then node = n end
+                end
+                if not node then
+                    local n = tab.nodes and tab.nodes[tab.active_leaf or 0]
+                    if n and not n.is_split and n.kind ~= "editor" then node = n; sid = n.session_id end
+                end
+            end
+        end
+    end
+    if not sid or sid == 0 then return nil end
+    node = node or shared.nodes[sid] or {kind = "terminal", session_id = sid}
+    if not M.should_offer(node, nil) and view(sid).mode ~= "chat" then return nil end
+    local mode = M.toggle(sid)
+    focus_leaf(sid)
+    return mode
+end
+
+function M.register(s)
+    local C = side2.commands
+    if not C or not C.register then return end
+    C.register("harness.toggle_view", {
+        title = "Toggle Agent Chat View / Raw Terminal",
+        category = "Agents",
+        shortcut = "Alt+V",
+        chords = {"Space f v", "Alt+Space v"},
+        run = function() return M.toggle_focused() ~= nil end,
+    })
+end
+
+return M
