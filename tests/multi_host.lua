@@ -66,7 +66,7 @@ app.draw = function(s, w, h, id)
     elseif s._stage == "wait_drop" then
         if rh.status == "reconnecting" then
             -- Must have safely fallen back to local host without crashing!
-            assert(side2.hosts.active_label() == "Local", "fell back to local on disconnect")
+            assert(side2.state.info().host == "local", "fell back to local on disconnect")
             assert(#(side2.spaces.state().spaces or {}) >= 1, "local spaces remain live")
             local f = assert(io.open(gate_dir .. "/revive-remote", "w"))
             f:write("1")

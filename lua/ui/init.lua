@@ -7,6 +7,7 @@ local W = ui.load("pane_windows.lua")
 local Z = ui.load("pane_zoom.lua")
 local P = ui.load("pane_popout.lua")
 local HV = ui.load("panes/harness_view.lua")
+local CS = ui.load("config_sync.lua")
 
 local default_split = 0.5
 
@@ -477,6 +478,9 @@ local function register_shell_commands(s)
         if hm and hm.register_commands then hm.register_commands(s, C) end
     end)
     pcall(function()
+        if CS and CS.register_commands then CS.register_commands(s, C) end
+    end)
+    pcall(function()
         if HV and HV.register then HV.register(s) end
     end)
     pcall(function()
@@ -698,6 +702,7 @@ return {
         Z = ui.load("pane_zoom.lua")
         P = ui.load("pane_popout.lua")
         HV = ui.load("panes/harness_view.lua")
+        CS = ui.load("config_sync.lua")
         register_shell_commands(s)
         pcall(function()
             local smod = ui.load("panes/settings.lua")
@@ -763,6 +768,7 @@ return {
     draw = function(s, w, h, win_id)
         local th = T.theme
         if s.crt then d.push_shader("shaders/effects/crt.frag") end
+        if CS and CS.poll then pcall(CS.poll, s) end
         local summaries = {}
         for _, sum in ipairs(api.summaries() or {}) do
             summaries[sum.id] = sum
