@@ -6,7 +6,11 @@
 #include "daemon/terminal.hpp"
 #include "daemon/watcher.hpp"
 #include "shared/embedded_assets.hpp"
+#include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -25,6 +29,308 @@
 namespace side2 {
 namespace {
 constexpr size_t queue_limit = 24 * 1024 * 1024;
+namespace fs = std::filesystem;
+const fs::path claude_root = ".claude/projects";
+const fs::path codex_root = ".codex/sessions";
+const fs::path agy_root = ".gemini/antigravity-cli/brain";
+const fs::path agy_history = ".gemini/antigravity-cli/history.jsonl";
+
+bool inside(const fs::path &path, const fs::path &root) {
+  auto rel = path.lexically_relative(root);
+  return !rel.empty() && rel != "." && *rel.begin() != "..";
+}
+
+fs::path transcript_home() {
+  const char *env = getenv("HOME");
+  std::error_code ec;
+  if (env && fs::path(env).is_absolute()) {
+    auto home = fs::canonical(env, ec);
+    if (!ec)
+      return home;
+  }
+  throw Problem(ErrorCode::Io, "daemon HOME unavailable");
+}
+
+struct TranscriptFile {
+  fs::path path;
+  Fd fd;
+  struct stat info{};
+};
+
+TranscriptFile open_transcript(const fs::path &home, const fs::path &path,
+                               bool history = false) {
+  if (!path.is_absolute() || path.native().find('\0') != std::string::npos)
+    throw Problem(ErrorCode::Invalid, "invalid transcript path");
+  std::error_code ec;
+  auto real = fs::weakly_canonical(path, ec);
+  if (ec || (history ? real != home / agy_history
+                     : !(inside(real, home / claude_root) ||
+                         inside(real, home / codex_root) ||
+                         inside(real, home / agy_root))))
+    throw Problem(ErrorCode::Invalid, "path outside transcript roots");
+
+  // Pin each directory during descent. A rename or symlink substitution
+  // between canonicalization and open must never redirect the final read.
+  Fd fd(open(home.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  if (fd.fd < 0)
+    throw Problem(ErrorCode::Io, "cannot open daemon HOME");
+  auto rel = real.lexically_relative(home);
+  for (auto it = rel.begin(); it != rel.end(); ++it) {
+    int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    if (std::next(it) != rel.end())
+      flags |= O_DIRECTORY;
+    Fd next(openat(fd.fd, it->c_str(), flags));
+    if (next.fd < 0) {
+      auto code = errno == ENOENT                      ? ErrorCode::Missing
+                  : errno == ELOOP || errno == ENOTDIR ? ErrorCode::Invalid
+                                                       : ErrorCode::Io;
+      throw Problem(code, "cannot open transcript path");
+    }
+    fd = std::move(next);
+  }
+  TranscriptFile file{real, std::move(fd)};
+  if (fstat(file.fd.fd, &file.info) != 0)
+    throw Problem(ErrorCode::Io, "cannot stat transcript");
+  if (!S_ISREG(file.info.st_mode))
+    throw Problem(ErrorCode::Invalid, "expected regular transcript file");
+  return file;
+}
+
+TranscriptChunk tail_transcript(const TranscriptTail &req) {
+  auto file = open_transcript(transcript_home(), req.path);
+  auto limit = std::clamp(req.max_bytes, 1u, 1048576u);
+  TranscriptChunk out;
+  out.file_size = uint64_t(file.info.st_size);
+  out.truncated = req.offset > out.file_size;
+  out.next_offset =
+      out.truncated ? out.file_size - std::min<uint64_t>(limit, out.file_size)
+                    : req.offset;
+  out.data.resize(std::min<uint64_t>(limit, out.file_size - out.next_offset));
+  size_t used = 0;
+  while (used < out.data.size()) {
+    auto n = pread(file.fd.fd, out.data.data() + used, out.data.size() - used,
+                   static_cast<off_t>(out.next_offset));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0)
+      throw Problem(ErrorCode::Io, "cannot read transcript");
+    if (!n)
+      break;
+    out.next_offset += n;
+    used += n;
+  }
+  out.data.resize(used);
+  return out;
+}
+
+// Read only the metadata line for a rollout. History may contain several
+// entries, so stream it with bounded memory and skip oversized records.
+template <class Visit>
+void json_lines(const Fd &fd, bool first_only, Visit visit) {
+  constexpr size_t max_line = 4 * 1024 * 1024;
+  std::array<char, 8192> chunk;
+  std::string line;
+  bool oversized = false;
+  auto finish_line = [&] {
+    if (!oversized && !line.empty()) {
+      auto record = Json::parse(line, nullptr, false);
+      if (record.is_object())
+        visit(record);
+    }
+    line.clear();
+    oversized = false;
+  };
+  for (;;) {
+    auto n = read(fd.fd, chunk.data(), chunk.size());
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      if (n == 0)
+        finish_line();
+      return;
+    }
+    std::string_view rest(chunk.data(), size_t(n));
+    while (!rest.empty()) {
+      auto end = rest.find('\n');
+      auto part = rest.substr(0, end);
+      if (line.size() + part.size() > max_line) {
+        if (first_only)
+          return;
+        oversized = true;
+      }
+      if (!oversized)
+        line.append(part);
+      if (end == rest.npos)
+        break;
+      finish_line();
+      if (first_only)
+        return;
+      rest.remove_prefix(end + 1);
+    }
+  }
+}
+
+std::string string_field(const Json &j, const char *key) {
+  auto it = j.find(key);
+  return it != j.end() && it->is_string() ? it->get<std::string>() : "";
+}
+
+std::string workspace_path(const fs::path &path) {
+  if (!path.is_absolute())
+    return {};
+  auto s = path.lexically_normal().string();
+  while (s.size() > 1 && s.back() == '/')
+    s.pop_back();
+  if (s == "/var/home" || s.starts_with("/var/home/"))
+    s.erase(0, 4);
+  return s;
+}
+
+bool single_name(const std::string &id) {
+  return !id.empty() && id != "." && id != ".." && id.find('/') == id.npos &&
+         id.find('\0') == id.npos;
+}
+
+template <class Visit> void entries(const fs::path &dir, Visit visit) {
+  std::error_code ec;
+  if (fs::symlink_status(dir, ec).type() != fs::file_type::directory)
+    return;
+  fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+  for (fs::directory_iterator end; !ec && it != end; it.increment(ec))
+    visit(*it);
+}
+
+struct Candidate {
+  fs::path path;
+  std::string id;
+  fs::file_time_type mtime;
+};
+
+TranscriptPath find_transcript(const TranscriptFind &req) {
+  const auto &h = req.harness, &id = req.external_session_id;
+  auto cwd = workspace_path(req.cwd);
+  if ((!id.empty() && !single_name(id)) || (id.empty() && cwd.empty()) ||
+      (h != "claude" && h != "codex" && h != "agy"))
+    return {};
+  auto home = transcript_home();
+  std::vector<Candidate> candidates;
+  auto add = [&](const fs::path &p, const std::string &candidate_id) {
+    std::error_code ec;
+    auto mtime = fs::last_write_time(p, ec);
+    if (!ec)
+      candidates.push_back({p, candidate_id, mtime});
+  };
+  if (h == "claude") {
+    auto project_key = [](std::string s) {
+      for (char &c : s)
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9')))
+          c = '-';
+      return s;
+    };
+    auto key = project_key(cwd);
+    auto alias = cwd == "/home" || cwd.starts_with("/home/")
+                     ? project_key("/var" + cwd)
+                     : key;
+    entries(home / claude_root, [&](const auto &project) {
+      if (!id.empty()) {
+        add(project.path() / (id + ".jsonl"), id);
+      } else if (project.path().filename() == key ||
+                 project.path().filename() == alias) {
+        entries(project.path(), [&](const auto &file) {
+          if (file.path().extension() == ".jsonl")
+            add(file.path(), file.path().stem().string());
+        });
+      }
+    });
+  } else if (h == "codex") {
+    std::vector<fs::path> dirs{home / codex_root};
+    for (size_t digits : {4, 2, 2}) {
+      std::vector<fs::path> next;
+      for (const auto &dir : dirs)
+        entries(dir, [&](const auto &e) {
+          auto name = e.path().filename().string();
+          if (name.size() == digits &&
+              name.find_first_not_of("0123456789") == name.npos)
+            next.push_back(e.path());
+        });
+      dirs = std::move(next);
+    }
+    for (const auto &day : dirs)
+      entries(day, [&](const auto &file) {
+        auto p = file.path();
+        auto stem = p.stem().string();
+        constexpr std::string_view prefix = "rollout-";
+        constexpr size_t stamp_end =
+            prefix.size() + sizeof("YYYY-MM-DDTHH-MM-SS") - 1;
+        if (p.extension() != ".jsonl" || !stem.starts_with(prefix))
+          return;
+        // Normal rollout names encode the complete ID after a timestamp.
+        // An exact ID needs no metadata read, even while the file is new.
+        std::string cid;
+        if (stem.size() > stamp_end && stem[stamp_end] == '-')
+          cid = stem.substr(stamp_end + 1);
+        if (id.empty() || cid == id ||
+            (cid.empty() && stem.ends_with("-" + id)))
+          add(p, cid);
+      });
+  } else {
+    auto conversation = [&](const std::string &cid) {
+      if (single_name(cid))
+        add(home / agy_root / cid / ".system_generated/logs/transcript.jsonl",
+            cid);
+    };
+    if (!id.empty())
+      conversation(id);
+    else {
+      std::set<std::string> seen;
+      try {
+        auto file = open_transcript(home, home / agy_history, true);
+        json_lines(file.fd, false, [&](const Json &line) {
+          auto cid = string_field(line, "conversationId");
+          if (workspace_path(string_field(line, "workspace")) == cwd &&
+              seen.insert(cid).second)
+            conversation(cid);
+        });
+      } catch (const Problem &) {
+        return {};
+      }
+    }
+  }
+
+  std::sort(candidates.begin(), candidates.end(),
+            [](const auto &a, const auto &b) {
+              return std::tie(a.mtime, a.path) > std::tie(b.mtime, b.path);
+            });
+  for (auto &candidate : candidates) {
+    try {
+      auto file = open_transcript(home, candidate.path);
+      if (h == "codex" && (id.empty() || candidate.id != id)) {
+        std::string matched;
+        json_lines(file.fd, true, [&](const Json &meta) {
+          auto payload = meta.find("payload");
+          if (string_field(meta, "type") != "session_meta" ||
+              payload == meta.end() || !payload->is_object())
+            return;
+          auto cid = string_field(*payload, "id");
+          if (cid.empty())
+            cid = candidate.id;
+          if (id.empty() ? workspace_path(string_field(*payload, "cwd")) == cwd
+                         : cid == id)
+            matched = std::move(cid);
+        });
+        if (matched.empty())
+          continue;
+        candidate.id = std::move(matched);
+      }
+      return {file.path.string(), h, candidate.id};
+    } catch (const Problem &) {
+      // A candidate may disappear or be a symlink out of the allowed roots.
+    }
+  }
+  return {};
+}
+
 struct Client {
   Fd socket;
   uint64_t cookie{};
@@ -53,6 +359,15 @@ class Server {
   std::unique_ptr<Mcp> mcp;
   uint64_t next_client{};
   std::map<SessionId, std::unique_ptr<HeldTerminal>> terminals;
+  struct IdentityProbe {
+    ForegroundAgent process;
+    uint64_t next_probe_ms{};
+    std::optional<Generation> screen_generation;
+    std::string screen_harness;
+    std::pair<std::string, std::string> published;
+  };
+  std::map<SessionId, IdentityProbe> probes;
+  uint64_t identity_tick_ms{};
   std::map<int, SessionId> masters;
   std::map<SessionId, TerminalExited> pending_exit;
   struct DelayedInput {
@@ -121,6 +436,35 @@ class Server {
                         std::chrono::steady_clock::now().time_since_epoch())
                         .count());
   }
+  // Keep guesses outside the holder's tracker. Its registered identity is
+  // authoritative and participates in stale-hook rejection.
+  AgentStatusUpdate resolved_status(HeldTerminal &t) {
+    auto &probe = probes[t.summary.session_id];
+    auto now = now_ms();
+    if (t.summary.alive && now >= probe.next_probe_ms) {
+      pid_t root = t.is_held() ? holder_pty_child(t.fd.fd) : t.local_pid();
+      probe.process = inspect_pty_foreground(root);
+      probe.next_probe_ms = now + 1000;
+    }
+    if (probe.screen_generation != t.summary.generation) {
+      probe.screen_harness =
+          visible_agent_harness(frame_plain_lines(t.current_screen()));
+      probe.screen_generation = t.summary.generation;
+    }
+    return with_detected_identity(t.current_agent_status(), probe.process,
+                                  probe.screen_harness);
+  }
+  AgentStatusUpdate publish_agent(HeldTerminal &t,
+                                  bool only_if_changed = false) {
+    auto ag = resolved_status(t);
+    auto &published = probes[t.summary.session_id].published;
+    auto identity = std::make_pair(ag.harness, ag.external_session_id);
+    if (!only_if_changed || identity != published) {
+      published = std::move(identity);
+      emit(ag);
+    }
+    return ag;
+  }
   void flush_client_frames(Client &c, bool force = false) {
     if (c.pending_frames.empty() || c.drop || c.closing || !c.ready)
       return;
@@ -185,8 +529,7 @@ class Server {
       }
     }
     if (res.agent_updated) {
-      const auto &ag = t.current_agent_status();
-      emit(ag);
+      const auto ag = publish_agent(t);
       if (ag.state == AgentState::Blocked && !t.attention) {
         t.attention = true;
         status_changed = true;
@@ -232,13 +575,14 @@ class Server {
   }
   Message handle(Client &c, Message &message) {
     if (auto *h = std::get_if<Hello>(&message)) {
-      if (h->version < protocol_version || h->version > fold_server_revision)
+      if (h->version < protocol_version ||
+          h->version > transcript_server_revision)
         throw Problem(ErrorCode::Version, "unsupported protocol version");
       if (c.ready)
         throw Problem(ErrorCode::Invalid, "duplicate Hello");
       c.bridge = h->client_name == "side2-mcp";
       c.ready = true;
-      return Welcome{id, fold_server_revision, list(), store.list(),
+      return Welcome{id, transcript_server_revision, list(), store.list(),
                      store.layout()};
     }
     if (!c.ready)
@@ -280,7 +624,7 @@ class Server {
             c.attached.insert(sid);
             c.last_sent[sid] = initial.generation;
             emit(TerminalStatusUpdate{sid, false, false, true, -1});
-            emit(t.current_agent_status());
+            publish_agent(t);
             return TerminalCreated{sid, std::move(initial)};
           } else if constexpr (std::is_same_v<T, TerminalBlocksRead>) {
             auto &t = term(m.session_id);
@@ -341,6 +685,7 @@ class Server {
               for (auto &[fd, p] : clients)
                 p.attached.erase(m.session_id);
               terminals.erase(m.session_id);
+              probes.erase(m.session_id);
             }
             return Ack{};
           } else if constexpr (std::is_same_v<T, BufferOpen>) {
@@ -479,15 +824,14 @@ class Server {
             if (auto it = terminals.find(m.session_id); it != terminals.end()) {
               it->second->set_agent_identity(m.harness, m.external_session_id);
               arm(*it->second);
-              emit(it->second->current_agent_status());
+              publish_agent(*it->second);
             }
             return Ack{};
           } else if constexpr (std::is_same_v<T, AgentReport>) {
             auto &t = term(m.session_id);
             t.apply_agent_report(m);
             drain_holder_pushes(t);
-            const auto &ag = t.current_agent_status();
-            emit(ag);
+            const auto ag = publish_agent(t);
             if (ag.state == AgentState::Blocked && !t.attention) {
               t.attention = true;
               emit(TerminalStatusUpdate{t.summary.session_id, true, t.unread,
@@ -495,10 +839,32 @@ class Server {
                                         t.summary.exit_status});
             }
             return ag;
+          } else if constexpr (std::is_same_v<T, TranscriptFind>) {
+            auto req = m;
+            if (auto it = terminals.find(req.session_id);
+                it != terminals.end()) {
+              auto &t = *it->second;
+              auto ag = resolved_status(t);
+              if (req.harness.empty())
+                req.harness = ag.harness;
+              if (req.external_session_id.empty() && req.harness == ag.harness)
+                req.external_session_id = ag.external_session_id;
+              if (req.cwd.empty() && req.external_session_id.empty() &&
+                  !req.harness.empty()) {
+                req.cwd = probes[req.session_id].process.cwd;
+                if (req.cwd.empty() && t.summary.alive) {
+                  req.cwd = t.blocks(1).cwd;
+                  drain_holder_pushes(t);
+                }
+              }
+            }
+            return find_transcript(req);
+          } else if constexpr (std::is_same_v<T, TranscriptTail>) {
+            return tail_transcript(m);
           } else if constexpr (std::is_same_v<T, AgentStatusList>) {
             AgentStatusListing out;
             for (auto &[sid, t] : terminals)
-              out.items.push_back(t->current_agent_status());
+              out.items.push_back(resolved_status(*t));
             return out;
           } else if constexpr (std::is_same_v<T, TerminalClearFlags>) {
             auto &t = term(m.session_id);
@@ -622,7 +988,7 @@ class Server {
     t.mark_local_exited(exit_status);
     emit(it->second, sid);
     emit(TerminalStatusUpdate{sid, t.attention, t.unread, false, exit_status});
-    emit(t.current_agent_status());
+    publish_agent(t);
     pending_exit.erase(it);
   }
   void handle_pty(int fd, uint32_t events) {
@@ -805,6 +1171,21 @@ public:
         }
       }
       int timeout = lsp->timeout();
+      if (!clients.empty() && !terminals.empty()) {
+        auto now = now_ms();
+        if (now >= identity_tick_ms) {
+          identity_tick_ms = now + 1000;
+          for (auto &[sid, t] : terminals) {
+            if (!t->summary.alive)
+              continue;
+            publish_agent(*t, true);
+            identity_tick_ms =
+                std::min(identity_tick_ms, probes[sid].next_probe_ms);
+          }
+        }
+        int wait = static_cast<int>(identity_tick_ms - now);
+        timeout = timeout < 0 ? wait : std::min(timeout, wait);
+      }
       if (any_pending)
         timeout = timeout < 0 ? 16 : std::min(timeout, 16);
       if (!delayed_inputs.empty()) {

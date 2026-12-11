@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <sys/types.h>
 
 namespace side2 {
 
@@ -27,6 +28,19 @@ std::optional<AgentReport> parse_osc7501_payload(SessionId sid,
 
 // Extract visible plain text lines from a TerminalFrame for screen classification.
 std::vector<std::string> frame_plain_lines(const TerminalFrame &frame);
+
+struct ForegroundAgent {
+  std::string harness, external_session_id, cwd;
+};
+
+// root is the forkpty session leader. For detached terminals, the holder
+// socket identifies the owner of that child across daemon restarts.
+pid_t holder_pty_child(int holder_socket);
+ForegroundAgent inspect_pty_foreground(pid_t root);
+std::string visible_agent_harness(const std::vector<std::string> &lines);
+AgentStatusUpdate with_detected_identity(AgentStatusUpdate authoritative,
+                                         const ForegroundAgent &process,
+                                         const std::string &screen_harness);
 
 // Unified per-session agent status tracker implementing strict precedence:
 //   exited > explicit OSC 7501 / AgentReport (monotonic seq)

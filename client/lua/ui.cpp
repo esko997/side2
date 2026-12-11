@@ -35,6 +35,12 @@ std::string str(lua_State *l, int i) {
 void push(lua_State *l, std::string_view s) {
   lua_pushlstring(l, s.data(), s.size());
 }
+void push_agent_identity(lua_State *l, const AgentStatusUpdate &agent) {
+  push(l, agent.harness);
+  lua_setfield(l, -2, "agent_harness");
+  push(l, agent.external_session_id);
+  lua_setfield(l, -2, "external_session_id");
+}
 Scene &canvas(lua_State *l) {
   if (!ui(l).scene)
     luaL_error(l, "drawing is only available during draw");
@@ -136,6 +142,8 @@ enum Op {
   RegSession,
   ClearFlags,
   TermStatus,
+  FindTranscript,
+  TailTranscript,
   HostList,
   HostAdd,
   HostRemove,
@@ -407,11 +415,11 @@ void push_row(lua_State *l, const Row &row, uint32_t y) {
   lua_setfield(l, -2, "text");
 }
 int binding(lua_State *l) {
+  auto op = Op(lua_tointeger(l, lua_upvalueindex(2)));
   // Unwind native exceptions before lua_error transfers control back to pcall.
   try {
     auto &u = ui(l);
     auto &ws = u.panes->ws();
-    auto op = Op(lua_tointeger(l, lua_upvalueindex(2)));
     switch (op) {
     case VisibleLines: {
       SessionId id{uint64_t(luaL_checkinteger(l, 1))};
@@ -800,8 +808,7 @@ int binding(lua_State *l) {
               lua_setfield(l, -2, "agent_state");
               push(l, ag->second.detail);
               lua_setfield(l, -2, "agent_detail");
-              push(l, ag->second.harness);
-              lua_setfield(l, -2, "agent_harness");
+              push_agent_identity(l, ag->second);
               push(l, ag->second.source);
               lua_setfield(l, -2, "agent_source");
             }
@@ -1141,6 +1148,9 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "exit_status");
         lua_pushnumber(l, t.generation.value);
         lua_setfield(l, -2, "generation");
+        if (auto ag = ws.agent_statuses.find(t.session_id);
+            ag != ws.agent_statuses.end())
+          push_agent_identity(l, ag->second);
         lua_pushboolean(l, ws.unread.contains(t.session_id));
         lua_setfield(l, -2, "unread");
         lua_pushboolean(l, ws.attention.contains(t.session_id));
@@ -1533,6 +1543,54 @@ int binding(lua_State *l) {
     case ClearFlags:
       ws.clear_flags({uint64_t(luaL_checkinteger(l, 1))});
       return 0;
+    case FindTranscript:
+    case TailTranscript: {
+      if (ws.welcome.version < transcript_server_revision)
+        throw Problem(ErrorCode::Version,
+                      "daemon does not support transcript reads");
+      if (op == FindTranscript) {
+        auto optional = [&](int arg) {
+          return lua_isnoneornil(l, arg) ? std::string{} : str(l, arg);
+        };
+        auto result = std::get<TranscriptPath>(
+            ws.request(TranscriptFind{{uint64_t(luaL_checkinteger(l, 1))},
+                                      optional(2),
+                                      optional(3),
+                                      optional(4)}));
+        if (result.path.empty()) {
+          lua_pushnil(l);
+          return 1;
+        }
+        lua_newtable(l);
+        push(l, result.path);
+        lua_setfield(l, -2, "path");
+        push(l, result.harness);
+        lua_setfield(l, -2, "harness");
+        push(l, result.external_session_id);
+        lua_setfield(l, -2, "external_session_id");
+        return 1;
+      }
+      auto offset = luaL_optnumber(l, 2, 0);
+      auto size = luaL_optnumber(l, 3, 262144);
+      if (!std::isfinite(offset) || offset < 0 || offset >= 0x1p64 ||
+          offset != std::floor(offset))
+        throw Problem(ErrorCode::Invalid, "invalid transcript offset");
+      if (!std::isfinite(size))
+        throw Problem(ErrorCode::Invalid, "invalid transcript read size");
+      auto result = std::get<TranscriptChunk>(ws.request(
+          TranscriptTail{str(l, 1), uint64_t(offset),
+                         uint32_t(std::clamp<double>(size, 1, 1048576))}));
+      lua_newtable(l);
+      push(l, result.data);
+      lua_setfield(l, -2, "data");
+      lua_pushnumber(l, result.next_offset);
+      lua_setfield(l, -2, "next_offset");
+      lua_pushnumber(l, result.file_size);
+      lua_setfield(l, -2, "file_size");
+      lua_pushboolean(l, result.truncated);
+      lua_setfield(l, -2, "truncated");
+      return 1;
+    }
     case TermStatus: {
       SessionId sid{uint64_t(luaL_checkinteger(l, 1))};
       auto it = ws.statuses.find(sid);
@@ -1553,8 +1611,7 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "agent_state");
         push(l, ag->second.detail);
         lua_setfield(l, -2, "agent_detail");
-        push(l, ag->second.harness);
-        lua_setfield(l, -2, "agent_harness");
+        push_agent_identity(l, ag->second);
         push(l, ag->second.source);
         lua_setfield(l, -2, "agent_source");
       } else {
@@ -1907,7 +1964,13 @@ int binding(lua_State *l) {
     if (u.hosts && u.hosts->active_id() != "local" &&
         !u.panes->ws().healthy()) {
       u.hosts->notify_disconnect(u.hosts->active_id(), e.what());
-      return 0;
+      if (op != FindTranscript && op != TailTranscript)
+        return 0;
+    }
+    if (op == FindTranscript || op == TailTranscript) {
+      lua_pushnil(l);
+      lua_pushstring(l, e.what());
+      return 2;
     }
     lua_pushstring(l, e.what());
   }
@@ -2048,6 +2111,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
   table(L, this, "state",
         {{"sessions", Sessions},
          {"summaries", Summary},
+         {"transcript_find", FindTranscript},
+         {"transcript_tail", TailTranscript},
          {"buffers", Buffers},
          {"terminal", Attach},
          {"terminal_create", TermCreate},

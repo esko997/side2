@@ -2,6 +2,11 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace side2 {
 namespace {
@@ -113,7 +118,215 @@ bool has_braille_spinner(std::string_view s) {
   }
   return false;
 }
+
+std::filesystem::path proc(pid_t pid) {
+  return std::filesystem::path("/proc") / std::to_string(pid);
+}
+
+std::vector<pid_t> children(pid_t pid) {
+  std::ifstream in(proc(pid) / "task" / std::to_string(pid) / "children");
+  std::vector<pid_t> result;
+  pid_t child;
+  while (result.size() < 64 && in >> child && child > 0)
+    result.push_back(child);
+  return result;
+}
+
+struct TtyProcess {
+  pid_t group{}, session{}, foreground{};
+  int tty{};
+};
+
+TtyProcess tty_process(pid_t pid) {
+  // comm can contain whitespace and parentheses, unlike the numeric fields.
+  std::ifstream file(proc(pid) / "stat");
+  std::string stat;
+  std::getline(file, stat, '\0');
+  auto end = stat.rfind(')');
+  if (end == std::string::npos)
+    return {};
+  std::istringstream fields(stat.substr(end + 1));
+  char state;
+  pid_t parent;
+  TtyProcess p;
+  if (fields >> state >> parent >> p.group >> p.session >> p.tty >>
+      p.foreground)
+    return p;
+  return {};
+}
+
+std::string process_cwd(pid_t pid) {
+  std::error_code ec;
+  return std::filesystem::read_symlink(proc(pid) / "cwd", ec).string();
+}
+
+ForegroundAgent command_identity(pid_t pid) {
+  // Only inspect the selected PTY's foreground job, never the global process
+  // list or its environment. Keep unrelated arguments out of diagnostics.
+  std::ifstream in(proc(pid) / "cmdline", std::ios::binary);
+  std::string raw(32768, '\0');
+  in.read(raw.data(), raw.size());
+  raw.resize(size_t(in.gcount()));
+  std::vector<std::string_view> args;
+  for (size_t pos = 0; pos < raw.size();) {
+    auto end = raw.find('\0', pos);
+    if (end == raw.npos)
+      break;
+    args.emplace_back(raw.data() + pos, end - pos);
+    pos = end + 1;
+  }
+  if (args.empty())
+    return {};
+  auto basename = [](std::string_view path) {
+    return path.substr(path.rfind('/') + 1);
+  };
+  auto name = basename(args.front());
+  size_t command = 0;
+  if ((name == "node" || name == "nodejs" || name == "bun") &&
+      args.size() > 1) {
+    command = 1;
+    name = basename(args[1]);
+    if (name == "cli.js" &&
+        args[1].find("/@anthropic-ai/claude-code/") != args[1].npos)
+      name = "claude";
+    if (name.ends_with(".js"))
+      name.remove_suffix(3);
+  }
+  auto known = [](std::string_view h) {
+    return h == "claude" || h == "codex" || h == "agy";
+  };
+  // Native CLIs can rewrite argv[0] to a title or a version. The executable
+  // link survives that change (Claude's standalone installer uses versions/).
+  std::string executable_name;
+  if (!known(name)) {
+    std::error_code ec;
+    auto exe = std::filesystem::read_symlink(proc(pid) / "exe", ec);
+    auto dir = exe.parent_path();
+    executable_name =
+        dir.filename() == "versions" && dir.parent_path().filename() == "claude"
+            ? "claude"
+            : exe.filename().string();
+    if (!known(executable_name))
+      return {};
+    name = executable_name;
+    command = 0;
+  }
+  constexpr std::string_view id_chars =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+  ForegroundAgent found{std::string(name), {}, process_cwd(pid)};
+  for (size_t i = command + 1; i < args.size(); ++i) {
+    auto arg = args[i];
+    std::string_view id;
+    if (arg == "--")
+      break;
+    if (arg == "--resume" || arg == "--conversation" ||
+        (name == "codex" && arg == "resume")) {
+      if (i + 1 < args.size())
+        id = args[i + 1];
+    } else if (arg.starts_with("--conversation=") ||
+               arg.starts_with("--resume=")) {
+      id = arg.substr(arg.find('=') + 1);
+    }
+    if (!id.empty() && !id.starts_with('-') && id.size() <= 256 &&
+        id.find_first_not_of(id_chars) == id.npos) {
+      found.external_session_id = id;
+      break;
+    }
+  }
+  return found;
+}
 } // namespace
+
+pid_t holder_pty_child(int fd) {
+  ucred cred{};
+  socklen_t len = sizeof cred;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) || cred.pid <= 0 ||
+      cred.uid != geteuid())
+    return -1;
+  for (pid_t child : children(cred.pid)) {
+    auto p = tty_process(child);
+    if (p.session == child && p.tty)
+      return child;
+  }
+  return -1;
+}
+
+ForegroundAgent inspect_pty_foreground(pid_t root) {
+  if (root <= 0)
+    return {};
+  auto tty = tty_process(root);
+  if (tty.session != root || !tty.tty)
+    return {};
+  ForegroundAgent fallback{{}, {}, process_cwd(root)};
+  if (tty.foreground <= 0)
+    return fallback;
+  // A non-job-control shell and pipelines may share a process group. Walk
+  // only this session, preferring the foreground group leader and its child.
+  std::vector<pid_t> work{tty.foreground};
+  if (root != tty.foreground)
+    work.push_back(root);
+  for (size_t i = 0; i < work.size(); ++i) {
+    pid_t pid = work[i];
+    auto p = tty_process(pid);
+    if (p.session != root || p.tty != tty.tty)
+      continue;
+    if (p.group == tty.foreground) {
+      auto agent = command_identity(pid);
+      if (!agent.external_session_id.empty())
+        return agent;
+      if (!agent.harness.empty() && fallback.harness.empty())
+        fallback = std::move(agent);
+      else if (pid == tty.foreground && fallback.harness.empty()) {
+        auto cwd = process_cwd(pid);
+        if (!cwd.empty())
+          fallback.cwd = std::move(cwd);
+      }
+    } else if (pid != root) {
+      continue;
+    }
+    for (pid_t child : children(pid))
+      if (work.size() < 64 &&
+          std::find(work.begin(), work.end(), child) == work.end())
+        work.push_back(child);
+  }
+  return fallback;
+}
+
+std::string visible_agent_harness(const std::vector<std::string> &lines) {
+  // A branded banner outweighs another model mentioned in a conversation
+  // or a shared mode label in the footer.
+  std::string model;
+  bool accept_edits = false;
+  for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+    auto s = to_lower(*it);
+    if (s.find("claude code") != s.npos)
+      return "claude";
+    if (s.find("openai codex") != s.npos || s.find("ask codex") != s.npos)
+      return "codex";
+    if (s.find("antigravity") != s.npos)
+      return "agy";
+    accept_edits |= s.find("accept-edits") != s.npos;
+    if (model.empty()) {
+      if (s.find("gemini 4") != s.npos)
+        model = "agy";
+      else if (s.find("gpt-6") != s.npos)
+        model = "codex";
+      else if (s.find("opus ") != s.npos || s.find("sonnet ") != s.npos)
+        model = "claude";
+    }
+  }
+  return model.empty() && accept_edits ? "agy" : model;
+}
+
+AgentStatusUpdate with_detected_identity(AgentStatusUpdate status,
+                                         const ForegroundAgent &process,
+                                         const std::string &screen_harness) {
+  if (status.harness.empty())
+    status.harness = process.harness.empty() ? screen_harness : process.harness;
+  if (status.external_session_id.empty() && status.harness == process.harness)
+    status.external_session_id = process.external_session_id;
+  return status;
+}
 
 const char *agent_state_name(AgentState s) {
   switch (s) {
@@ -402,7 +615,8 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
 
   // 2. Harness-aware screen classifier (working vs idle — NEVER collapses
   //    arbitrary shell output into idle!)
-  bool known_harness = !harness.empty();
+  bool known_harness =
+      !harness.empty() || !visible_agent_harness(recent).empty();
   for (const auto &line : recent) {
     if (contains_ci(line, "claude code") || contains_ci(line, "codex") ||
         contains_ci(line, "antigravity") || contains_ci(line, "esc to interrupt"))
