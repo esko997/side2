@@ -233,7 +233,7 @@ local function register_shell_commands(s)
         title = "Save Active Buffer",
         category = "Edit",
         when = "editor",
-        chords = {"Space f s", "Alt+Space f s", "Ctrl+X Ctrl+S"},
+        chords = {"Space f s", "Alt+Space f s"},
         run = function()
             pcall(side2.editor.save, "")
         end,
@@ -562,6 +562,7 @@ local function draw_split_tree(s, tab, node_idx, r, summaries, mounted_editors)
         end
         local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
         d.editor(bid, inner.x, inner.y, inner.w, inner.h)
+        ui.mount("diff_gutter_" .. node_idx, inner, SIDE2_UI_DIR .. "/panes/diff_gutter.lua", bid, info.editor_top)
         mounted_editors[#mounted_editors + 1] = inner
     else
         local sid = node.session_id or 0

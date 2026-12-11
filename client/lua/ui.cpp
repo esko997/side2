@@ -1250,6 +1250,9 @@ int binding(lua_State *l) {
       return 0;
     case ReloadDaemon:
       ws.request(DaemonReload{});
+      for (auto &[_, w] : u.windows.all)
+        w.panes.highlight_cache.clear();
+      u.windows.invalidate();
       return 0;
     case FsList: {
       namespace fs = std::filesystem;
@@ -1712,6 +1715,7 @@ int binding(lua_State *l) {
       field("reloads", u.reloads);
       field("generation", ws.screen.generation.value);
       field("scroll", ws.scroll);
+      field("editor_top", u.panes ? u.panes->editor_top : 0);
       field("session", ws.screen.session_id.value);
       field("buffer", ws.buffer.buffer_id.value);
       field("cell", u.font ? u.font->cell : 8);

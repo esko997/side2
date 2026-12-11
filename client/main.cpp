@@ -519,8 +519,12 @@ int run(const Options &o) {
           break;
         // Fallback chords for minimal scripts / default muscle memory.
         if (ctrl && shift && k.scancode == SDL_SCANCODE_M) {
-          if (!k.repeat)
+          if (!k.repeat) {
             active_ws.request(DaemonReload{});
+            for (auto &[_, w] : windows.all)
+              w.panes.highlight_cache.clear();
+            windows.invalidate();
+          }
         } else if (ctrl && shift && k.scancode == SDL_SCANCODE_C) {
           if (!k.repeat) {
             if (!panes.copy_selection()) {
