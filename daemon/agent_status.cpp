@@ -383,7 +383,6 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
       "permission requested",
       "waiting for approval",
       "waiting for confirmation",
-      "esc to cancel",
       "yes, allow",
       "[y/n]",
       "[y/n/a]",
