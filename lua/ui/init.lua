@@ -3,6 +3,7 @@ local spaces = side2.spaces
 local T = ui.load("toolkit.lua")
 local templates = ui.load("templates.lua")
 local nav = ui.load("navigation.lua")
+local W = ui.load("pane_windows.lua")
 
 local default_split = 0.5
 
@@ -453,6 +454,14 @@ local function register_shell_commands(s)
         end,
     })
     register_pass_e_commands(s, C)
+    pcall(function()
+        local ps = ui.load("panes/pane_switcher.lua")
+        if ps and ps.register then ps.register() end
+    end)
+    pcall(function()
+        local h = ui.load("herdr.lua")
+        if h and h.register_commands then h.register_commands(s, C) end
+    end)
 end
 
 local function draw_recoverable_card(s, tab, leaf_idx, node, r)
@@ -503,7 +512,7 @@ local function draw_recoverable_card(s, tab, leaf_idx, node, r)
     end
 end
 
-local function draw_split_tree(s, tab, node_idx, r, summaries, mounted_editors)
+local function draw_split_tree(s, ws, sp, tab, node_idx, r, summaries, mounted_editors)
     local th = T.theme
     local node = tab.nodes and tab.nodes[node_idx]
     if not node then return end
@@ -523,8 +532,8 @@ local function draw_split_tree(s, tab, node_idx, r, summaries, mounted_editors)
             div_r = {x = r.x, y = r.y + h1, w = r.w, h = 4}
             r2 = {x = r.x, y = r.y + h1 + 4, w = r.w, h = math.max(24, r.h - h1 - 4)}
         end
-        draw_split_tree(s, tab, node.first, r1, summaries, mounted_editors)
-        draw_split_tree(s, tab, node.second, r2, summaries, mounted_editors)
+        draw_split_tree(s, ws, sp, tab, node.first, r1, summaries, mounted_editors)
+        draw_split_tree(s, ws, sp, tab, node.second, r2, summaries, mounted_editors)
 
         -- Draggable splitter divider
         local hit_r = node.vertical
@@ -552,6 +561,11 @@ local function draw_split_tree(s, tab, node_idx, r, summaries, mounted_editors)
     end
 
     -- Leaf view
+    local active_space_id = sp and sp.id
+    if W.mount_tool(tab, node_idx, r, s) then
+        W.draw_portal_badge(d, r, node, active_space_id, ws)
+        return
+    end
     local pad = 8
     local info = api.info()
     if node.kind == "editor" then
@@ -577,10 +591,11 @@ local function draw_split_tree(s, tab, node_idx, r, summaries, mounted_editors)
                 d.rect(r.x, r.y, r.w, 2, th.accent)
             end
             local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
-            d.terminal(sid, inner.x, inner.y, inner.w, inner.h)
+            d.terminal(sid, inner.x, inner.y, inner.w, inner.h, W.drives_terminal_size(tab, node_idx, ws))
             ui.mount("terminal_links_" .. node_idx, inner, SIDE2_UI_DIR .. "/overlays/terminal_links.lua", sid, summaries[sid], info)
         end
     end
+    W.draw_portal_badge(d, r, node, active_space_id, ws)
 end
 
 return {
@@ -636,6 +651,7 @@ return {
         T = ui.load("toolkit.lua")
         templates = ui.load("templates.lua")
         nav = ui.load("navigation.lua")
+        W = ui.load("pane_windows.lua")
         register_shell_commands(s)
         if s.default_split ~= default_split then
             s.split = math.max(0.1, math.min(0.9, default_split))
@@ -685,6 +701,7 @@ return {
                 return true
             end
         end
+        W.note_leaf_click(s, ev)
         return false
     end,
 
@@ -765,7 +782,7 @@ return {
             h = math.max(1, body_h - tabbar_h - results_h),
         }
         s.content_r = content_r
-        local _, active_sp, active_tab = active_space_and_tab()
+        local active_ws, active_sp, active_tab = active_space_and_tab()
         local cur_bid = info.buffer
         if cur_bid and cur_bid > 0 and cur_bid ~= s.last_active_buf then
             s.last_active_buf = cur_bid
@@ -789,7 +806,7 @@ return {
                         active_leaf = target_idx, nodes = nodes,
                         labels = active_tab.labels, meta = active_tab.meta,
                     })
-                    _, active_sp, active_tab = active_space_and_tab()
+                    active_ws, active_sp, active_tab = active_space_and_tab()
                 end
             end
         end
@@ -806,7 +823,7 @@ return {
                 and not active_tab.nodes[active_tab.active_leaf].is_split then
                 root_idx = active_tab.active_leaf
             end
-            draw_split_tree(s, active_tab, root_idx, content_r, summaries, mounted_editors)
+            draw_split_tree(s, active_ws, active_sp, active_tab, root_idx, content_r, summaries, mounted_editors)
         else
             -- Empty Space state
             local bw, bh = 160, lh + 16
@@ -866,6 +883,8 @@ return {
         ui.mount("inbox", {x = 0, y = 0, w = w, h = h})
         ui.mount("task_review", {x = 0, y = 0, w = w, h = h})
         ui.mount("settings", {x = 0, y = 0, w = w, h = h})
+        ui.mount("pane_switcher", {x = 0, y = 0, w = w, h = h})
+        ui.mount("herdr_picker", {x = 0, y = 0, w = w, h = h})
         ui.mount("question", {x = 0, y = 0, w = w, h = h})
         ui.mount("inspector", {x = 0, y = 0, w = w, h = h})
         ui.mount("whichkey", {x = 0, y = 0, w = w, h = h})

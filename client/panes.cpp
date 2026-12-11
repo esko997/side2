@@ -1,4 +1,5 @@
 #include "client/panes.hpp"
+#include "client/theme.hpp"
 #include <ghostty/vt/key/event.h>
 namespace side2::ui {
 namespace {
@@ -65,10 +66,7 @@ Tint paint(Color c, Tint fallback) {
   };
   if (c.tag == ColorTag::RGB)
     return rgb(c.r, c.g, c.b);
-  constexpr Tint palette[] = {0x171a20ff, 0xe06c75ff, 0x98c379ff, 0xe5c07bff,
-                              0x61afefff, 0xc678ddff, 0x56b6c2ff, 0xabb2bfff,
-                              0x667080ff, 0xff858eff, 0xb0db92ff, 0xf8d99aff,
-                              0x86caffff, 0xdc9aefff, 0x7cd8dfff, 0xe6eaf1ff};
+  const auto &palette = theme().ansi;
   int i = c.index;
   if (i < 16)
     return palette[i];
@@ -452,25 +450,15 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
       float right =
           width_to(selection_end) + (selection_end > end ? f.cell : 0);
       scene.rect({box.x - left_px + left, y, right - left, float(f.line)},
-                 0x39546bff);
+                 theme().editor_selection);
     }
     auto line_text = expand(s.substr(offset, end - offset));
-    constexpr Tint ink = 0xdde4eaff;
+    const Tint ink = theme().editor_fg;
     std::vector<Tint> colors;
     while (span != highlights.spans.end() && span->end_byte <= offset)
       ++span;
     if (span != highlights.spans.end() && span->start_byte < end) {
-      constexpr Tint palette[] = {
-          0xc792eaff, // Keyword  (vivid violet)
-          0x4fd6beff, // Type     (crisp teal)
-          0x82aaffff, // Function (sky blue)
-          0xc3e88dff, // String   (fresh green)
-          0x697b8cff, // Comment  (slate)
-          0xff9e64ff, // Number   (warm orange)
-          0x89ddffff, // Operator (ice cyan)
-          0x7dcfffff, // Property (azure)
-          0xf7768eff  // Constant (coral)
-      };
+      const auto &palette = theme().syntax;
       int col = 0;
       for (size_t i = offset; i < end;) {
         while (span != highlights.spans.end() && span->end_byte <= i)
@@ -528,13 +516,15 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
     if (gutter > 0)
       gutter_rows.push_back({y, line + 1});
     if (active && ws.focus == "editor" && caret_line == line)
-      scene.rect({box.x + cx - left_px, y, 2, float(f.line)}, 0x89d6baff);
+      scene.rect({box.x + cx - left_px, y, 2, float(f.line)},
+                 theme().editor_cursor);
     if (end == s.size())
       break;
   }
   if (gutter > 0) {
-    scene.rect({full.x, full.y, gutter, full.h}, 0x161c22ff);
-    scene.rect({full.x + gutter - 1, full.y, 1, full.h}, 0x26313bff);
+    scene.rect({full.x, full.y, gutter, full.h}, theme().gutter_bg);
+    scene.rect({full.x + gutter - 1, full.y, 1, full.h},
+               theme().gutter_separator);
     for (auto [gy, number] : gutter_rows) {
       if (gy >= full.y + full.h)
         break;
@@ -543,9 +533,10 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
       bool current = number == caret_line + 1;
       if (folds.ranges.contains(number - 1))
         f.text(&scene, full.x + gutter - 1.35f * f.cell, gy,
-               folds.closed.contains(number - 1) ? "▸" : "▾", 0x94b4c8ff);
+               folds.closed.contains(number - 1) ? "▸" : "▾",
+               theme().gutter_current);
       f.text(&scene, full.x + gutter - f.cell * 1.5f - w, gy, label,
-             current ? 0xc8d3dcff : 0x56646fff);
+             current ? theme().gutter_current : theme().gutter_fg);
     }
   }
   if (total_lines > visible && box.w > 12 && box.h > 20) {
@@ -558,18 +549,25 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   }
   scene.pop();
 }
-void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
+void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id,
+                     std::optional<bool> allow_resize) {
   auto &ws = *ws_ptr;
   bool active = !id.value || id == ws.screen.session_id;
   const TerminalFrame *ptr = active ? &ws.screen : ws.screen_for(id);
   if (!ptr || !ptr->session_id.value)
     return;
   const auto &t = *ptr;
+  bool duplicate_view = std::any_of(
+      mounted.begin(), mounted.end(), [&](const MountedView &m) {
+        return m.kind == PaneKind::Terminal && m.session_id == t.session_id;
+      });
   mounted.push_back({PaneKind::Terminal, t.session_id, {}, box});
   if (active)
     terminal_box = box;
   scene.push(box);
-  if (drives_size)
+  bool can_resize =
+      drives_size && (allow_resize.has_value() ? *allow_resize : !duplicate_view);
+  if (can_resize)
     ws.resize_session(t.session_id, int(box.w / std::max(1.f, f.cell)),
                       int(box.h / std::max(1.f, f.line)),
                       int(std::lround(f.cell * f.dpr)),
@@ -591,6 +589,10 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
       sy1 = term_sel_ay;
     }
   }
+  const Tint term_fg = theme().terminal_fg;
+  const Tint term_bg = theme().terminal_bg;
+  const Tint term_sel = theme().terminal_selection;
+  const Tint term_cur = theme().terminal_cursor;
   int out = 0;
   auto draw = [&](const Row &row) {
     int row_idx = out++;
@@ -598,16 +600,16 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
     for (size_t i = 0; i < row.cells.size(); ++i) {
       auto &c = row.cells[i];
       float x = box.x + i * f.cell;
-      Tint fg = paint(c.fg, 0xdde4eaff), bg = paint(c.bg, 0x11161bff);
+      Tint fg = paint(c.fg, term_fg), bg = paint(c.bg, term_bg);
       if (c.attrs & Inverse)
         std::swap(fg, bg);
-      if (bg != 0x11161bff)
+      if (bg != term_bg)
         scene.rect({x, y, float(f.cell), float(f.line)}, bg);
       if (has_sel && row_idx >= sy0 && row_idx <= sy1) {
         int c0 = row_idx == sy0 ? sx0 : 0;
         int c1 = row_idx == sy1 ? sx1 : int(row.cells.size()) - 1;
         if (int(i) >= c0 && int(i) <= c1)
-          scene.rect({x, y, float(f.cell), float(f.line)}, 0x94dec344);
+          scene.rect({x, y, float(f.cell), float(f.line)}, term_sel);
       }
     }
     for (size_t i = 0; i < row.cells.size(); ++i) {
@@ -615,8 +617,8 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
       if (c.wide >= 2)
         continue;
       float x = box.x + i * f.cell;
-      Tint fg = (c.attrs & Inverse) ? paint(c.bg, 0x11161bff)
-                                    : paint(c.fg, 0xdde4eaff);
+      Tint fg = (c.attrs & Inverse) ? paint(c.bg, term_bg)
+                                    : paint(c.fg, term_fg);
       if (c.attrs & Faint)
         fg = (fg & 0xffffff00) | 140;
       float width = f.cell * (c.wide == 1 ? 2 : 1);
@@ -651,8 +653,9 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id) {
       caret.y += caret.h - 2;
       caret.h = 2;
     }
-    Tint caret_tint = active ? (t.cursor.style == 1 ? 0x91e8c366 : 0x91e8c3ff)
-                             : 0x91e8c333;
+    Tint caret_tint =
+        active ? with_alpha(term_cur, t.cursor.style == 1 ? 0x66 : 0xff)
+               : with_alpha(term_cur, 0x33);
     if (t.cursor.style == 3 || !active) {
       scene.rect({caret.x, caret.y, caret.w, 1}, caret_tint);
       scene.rect({caret.x, caret.y + caret.h - 1, caret.w, 1}, caret_tint);

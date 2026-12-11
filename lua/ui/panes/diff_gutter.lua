@@ -121,8 +121,36 @@ function M.draw(s,d,r,bid,top)
         return count<=rows and n-1 or math.floor((n-1)*rows/count)
     end
     local x=r.x+r.w-math.min(r.w,lh)
-    if not s.groups or s.rows~=rows or s.top~=top then
-        s.groups,s.rows,s.top,s.open={},rows,top,nil
+    local sl = side2.editor and side2.editor.screen_lines and side2.editor.screen_lines(bid) or nil
+    if sl and #sl > 0 then
+        local sig = table.concat(sl, ",")
+        if not s.groups or s.rows~=rows or s.sl_sig~=sig then
+            s.groups,s.rows,s.top,s.sl_sig,s.open={},rows,top,sig,nil
+            local line_rows = {}
+            local limit = math.min(rows, #sl)
+            for row=0,limit-1 do
+                local src = sl[row+1] + 1
+                local list = line_rows[src]
+                if not list then list = {}; line_rows[src] = list end
+                list[#list+1] = row
+            end
+            for i,h in ipairs(s.hunks) do
+                local first=math.min(count,h.b)
+                local last=math.min(count,math.max(h.b,h.be))
+                for src=first,last do
+                    local list = line_rows[src]
+                    if list then
+                        for _,row in ipairs(list) do
+                            local group=s.groups[row]
+                            if not group then group={}; s.groups[row]=group end
+                            group[#group+1]=i
+                        end
+                    end
+                end
+            end
+        end
+    elseif not s.groups or s.rows~=rows or s.top~=top or s.sl_sig~=nil then
+        s.groups,s.rows,s.top,s.sl_sig,s.open={},rows,top,nil,nil
         for i,h in ipairs(s.hunks) do
             local first=row_for(math.min(count,h.b))
             local last=row_for(math.min(count,math.max(h.b,h.be)))

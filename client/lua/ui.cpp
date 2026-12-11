@@ -1,4 +1,5 @@
 #include "client/lua/ui.hpp"
+#include "client/theme.hpp"
 #include "shared/embedded_assets.hpp"
 #include <algorithm>
 #include <cmath>
@@ -141,6 +142,7 @@ enum Op {
   ListFonts,
   GetFont,
   SetFont,
+  SetTheme,
   ConfigDir,
   ConfigRead,
   ConfigWrite,
@@ -1178,8 +1180,12 @@ int binding(lua_State *l) {
       auto &c = canvas(l);
       auto id = uint64_t(luaL_checknumber(l, 1));
       auto r = rect(l, 2);
-      if (op == Terminal)
-        u.panes->terminal(c, *u.font, r, {id});
+      if (op == Terminal) {
+        std::optional<bool> allow_resize;
+        if (!lua_isnoneornil(l, 6))
+          allow_resize = lua_toboolean(l, 6) != 0;
+        u.panes->terminal(c, *u.font, r, {id}, allow_resize);
+      }
       if (op == Editor)
         u.panes->editor(c, *u.font, r, {id});
       break;
@@ -1685,6 +1691,31 @@ int binding(lua_State *l) {
       u.windows.invalidate();
       return 0;
     }
+    case SetTheme: {
+      luaL_checktype(l, 1, LUA_TTABLE);
+      ThemePalette copy = theme();
+      lua_pushnil(l);
+      while (lua_next(l, 1) != 0) {
+        if (lua_type(l, -2) == LUA_TSTRING) {
+          size_t kn = 0;
+          const char *kp = lua_tolstring(l, -2, &kn);
+          std::string_view key(kp, kn);
+          if (key == "name" && lua_type(l, -1) == LUA_TSTRING) {
+            copy.name = str(l, -1);
+          } else if (key == "dark" && lua_type(l, -1) == LUA_TBOOLEAN) {
+            copy.dark = lua_toboolean(l, -1) != 0;
+          } else if (lua_type(l, -1) == LUA_TNUMBER) {
+            double v = lua_tonumber(l, -1);
+            if (std::isfinite(v) && v >= 0.0)
+              theme_assign(copy, key, Tint(static_cast<uint64_t>(v)));
+          }
+        }
+        lua_pop(l, 1);
+      }
+      theme() = std::move(copy);
+      u.windows.invalidate();
+      return 0;
+    }
     case ConfigDir: {
       const char *xdg = getenv("XDG_CONFIG_HOME");
       const char *home = getenv("HOME");
@@ -1870,6 +1901,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"list_fonts", ListFonts},
          {"get_font", GetFont},
          {"set_font", SetFont},
+         {"set_theme", SetTheme},
          {"config_dir", ConfigDir},
          {"config_read", ConfigRead},
          {"config_write", ConfigWrite}});

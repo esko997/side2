@@ -84,7 +84,8 @@ struct Panes {
   size_t vertical_motion(size_t pos, bool down);
   size_t drag_view{};
   void editor(Scene &, Font &, Rect, BufferId id = {});
-  void terminal(Scene &, Font &, Rect, SessionId id = {});
+  void terminal(Scene &, Font &, Rect, SessionId id = {},
+                std::optional<bool> allow_resize = std::nullopt);
   bool pointer_down(float x, float y, int clicks, Font &);
   bool pointer_move(float x, float y, Font &);
   void pointer_up();

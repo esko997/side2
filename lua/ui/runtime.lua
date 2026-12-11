@@ -267,7 +267,7 @@ function side2_wrap(root)
             end
         end
         local function any_modal_open()
-            for _, oname in ipairs({"settings", "palette", "picker", "inbox", "overview", "task_review"}) do
+            for _, oname in ipairs({"settings", "palette", "picker", "inbox", "overview", "task_review", "herdr_picker", "pane_switcher"}) do
                 local os = current.panes[oname] and current.panes[oname].state
                 if os and (os.open or os.mode) then return true end
             end
