@@ -12,6 +12,10 @@
 
 namespace side2 {
 constexpr uint16_t protocol_version = 1;
+// Hello requests a minimum revision of this wire format. Welcome advertises
+// the highest supported additive revision. Clients can still request v1 and
+// inspect Welcome before sending extension opcodes to older daemons.
+constexpr uint16_t fold_server_revision = 2;
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
 #define FIELDS(...)                                                            \
@@ -356,6 +360,30 @@ struct BufferHighlights {
   BufferRev buffer_rev;
   std::vector<HighlightSpan> spans;
   FIELDS(buffer_id, buffer_rev, spans)
+};
+enum class FoldKind : uint8_t {
+  Function,
+  Type,
+  Block,
+  Collection,
+  Import,
+  Heading,
+  Indent
+};
+struct FoldRange {
+  uint32_t start_line{}, end_line{}; // Zero-based, both inclusive.
+  FoldKind kind{};
+  FIELDS(start_line, end_line, kind)
+};
+struct BufferFoldsRead {
+  BufferId buffer_id;
+  FIELDS(buffer_id)
+};
+struct BufferFolds {
+  BufferId buffer_id;
+  BufferRev buffer_rev;
+  std::vector<FoldRange> ranges;
+  FIELDS(buffer_id, buffer_rev, ranges)
 };
 enum class AstOp : uint8_t {
   NextDef,
@@ -767,7 +795,8 @@ using Message = std::variant<
     TabReorder, TabClose, TabSelect, TerminalSessionRegister,
     TerminalStatusUpdate, TerminalClearFlags, SpaceState, TabState,
     BufferSetCursor, TerminalPaste, AgentReport, AgentStatusUpdate,
-    AgentStatusList, AgentStatusListing, BufferAstRange, BufferRange>;
+    AgentStatusList, AgentStatusListing, BufferAstRange, BufferRange,
+    BufferFoldsRead, BufferFolds>;
 struct Packet {
   RequestId request_id;
   Message message;

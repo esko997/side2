@@ -1,6 +1,14 @@
 local editor, api = side2.editor, side2.state
 local ensure_commands -- defined near the bottom; used from draw
 
+local fold_commands = {
+    fold = function() editor.fold_toggle(nil, true) end,
+    unfold = function() editor.fold_toggle(nil, false) end,
+    foldall = function() editor.fold_all() end,
+    unfoldall = function() editor.unfold_all() end,
+}
+local fold_keys = {zc = "fold", zo = "unfold", zM = "foldall", zR = "unfoldall"}
+
 -- Positions are zero-based byte offsets into a daemon-validated UTF-8 buffer.
 local function continuation(t, p)
     local b = t:byte(p + 1)
@@ -115,6 +123,11 @@ local function motion_once(t, p, k, arg)
         return hit, (dir > 0 and "inclusive" or "exclusive")
     end
     if k == "j" or k == "k" then
+        if editor.fold_vertical then
+            local dest = editor.fold_vertical(p, k == "j")
+            if dest ~= p and dest == limit(t, dest) then dest = math.max(first(t, dest), previous(t, dest)) end
+            return dest, "linewise"
+        end
         if (k == "j" and b == #t) or (k == "k" and a == 0) then return p, "linewise" end
         local dest = k == "j" and b + 1 or first(t, a - 1)
         local stop = limit(t, dest)
@@ -154,6 +167,9 @@ local function resolve_motion(t, p, k, count, arg)
     for _ = 1, count do
         local nxt, mk = motion_once(t, cur, k, arg)
         if not nxt then return nil, nil end
+        if editor.fold_motion and (k == "w" or k == "e" or k == "b") then
+            nxt = editor.fold_motion(cur, nxt)
+        end
         cur, kind = nxt, mk
     end
     return cur, kind
@@ -422,6 +438,11 @@ local function action(s, k)
     if s.pending then
         local seq = s.pending .. k
         s.pending = nil
+        if seq == "za" or fold_keys[seq] then
+            clear_pending(s)
+            if seq == "za" then editor.fold_toggle() else fold_commands[fold_keys[seq]]() end
+            return
+        end
         if seq == "gd" then
             local path, line, col = editor.definition()
             if path then editor.jump(path, line, col) end
@@ -477,7 +498,7 @@ local function action(s, k)
     end
 
     -- Prefix starters
-    if k == "g" or (s.mode == "NORMAL" and not s.op and (k == " " or k == "[" or k == "]")) then
+    if k == "g" or (s.mode == "NORMAL" and not s.op and (k == "z" or k == " " or k == "[" or k == "]")) then
         s.pending = k
         return
     end
@@ -798,6 +819,7 @@ local function event(s, ev)
                 normal(s)
                 if cmd == "q" then
                     if info.dirty then s.message = "Save changes before closing" else side2.window.close(ev.window) end
+                elseif fold_commands[cmd] then fold_commands[cmd]()
                 elseif cmd == "w" then editor.save(arg)
                 elseif cmd == "e" and arg ~= "" then editor.open(arg)
                 else s.message = "Unknown command" end
@@ -827,6 +849,11 @@ end
 -- `register_commands(side2.commands)` explicitly.
 local function register_commands(C)
     if not C or not C.register then return end
+    -- The ex palette also searches command IDs, including these exact aliases.
+    local titles = {fold = "Fold", unfold = "Unfold", foldall = "Fold All", unfoldall = "Unfold All"}
+    for _, name in ipairs({"fold", "unfold", "foldall", "unfoldall"}) do
+        C.register(name, {title = titles[name], category = "Vim", run = fold_commands[name]})
+    end
     C.register("editor.line_numbers_toggle", {
         title = "Toggle Editor Line Numbers",
         category = "View",

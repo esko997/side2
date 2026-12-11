@@ -142,6 +142,125 @@ void Syntax::edit(const BufferSnapshot &old, const BufferEdit &e,
   ts_tree_delete(tree);
   tree = updated;
 }
+namespace {
+std::optional<FoldKind> fold_kind(std::string_view type) {
+  using K = FoldKind;
+  if (type == "function_definition" || type == "function_declaration" ||
+      type == "lambda_expression")
+    return K::Function;
+  if (type == "class_specifier" || type == "struct_specifier" ||
+      type == "enum_specifier" || type == "union_specifier" ||
+      type == "namespace_definition")
+    return K::Type;
+  if (type == "object" || type == "array" || type == "initializer_list" ||
+      type == "table_constructor" || type == "argument_list" ||
+      type == "parameter_list" || type == "arguments")
+    return K::Collection;
+  if (type == "section")
+    return K::Heading; // Markdown grammar nests by heading level.
+  if (type == "compound_statement" || type == "field_declaration_list" ||
+      type == "enumerator_list" || type == "declaration_list" ||
+      type == "if_statement" || type == "while_statement" ||
+      type == "repeat_statement" || type == "for_statement" ||
+      type == "do_statement" || type == "case_statement" ||
+      type == "fenced_code_block" || type == "preproc_if" ||
+      type == "preproc_ifdef")
+    return K::Block;
+  return {};
+}
+
+void indent_ranges(std::string_view text, std::vector<FoldRange> &ranges) {
+  struct Header {
+    uint32_t line;
+    size_t indent;
+  };
+  std::vector<Header> open;
+  std::optional<Header> previous;
+  auto close = [&] {
+    ranges.push_back({open.back().line, previous->line, FoldKind::Indent});
+    open.pop_back();
+  };
+  for (uint32_t line = 0; !text.empty(); ++line) {
+    auto nl = text.find('\n');
+    auto body = text.substr(0, nl);
+    size_t indent = 0, i = 0;
+    for (; i < body.size() && (body[i] == ' ' || body[i] == '\t'); ++i)
+      indent += body[i] == ' ' ? 1 : 8 - indent % 8;
+    if (i < body.size() && body[i] != '\r') {
+      while (!open.empty() && indent <= open.back().indent)
+        close();
+      if (previous && indent > previous->indent)
+        open.push_back(*previous);
+      previous = Header{line, indent};
+    }
+    if (nl == text.npos)
+      break;
+    text.remove_prefix(nl + 1);
+  }
+  while (!open.empty())
+    close();
+}
+} // namespace
+
+BufferFolds Syntax::folds(const BufferSnapshot &b) const {
+  BufferFolds out{b.buffer_id, b.buffer_rev, {}};
+  if (!tree) {
+    indent_ranges(b.text, out.ranges);
+  } else {
+    std::optional<FoldRange> imports;
+    auto finish_imports = [&] {
+      if (imports && imports->end_line > imports->start_line)
+        out.ranges.push_back(*imports);
+    };
+    walk(ts_tree_root_node(tree), [&](TSNode node) {
+      auto start = ts_node_start_point(node), end = ts_node_end_point(node);
+      auto type = std::string_view(ts_node_type(node));
+      uint32_t last = end.row - (end.row > start.row && end.column == 0);
+      if (type == "preproc_include" || type == "import_declaration") {
+        if (imports && start.row == imports->end_line + 1) {
+          imports->end_line = last;
+        } else {
+          finish_imports();
+          imports = FoldRange{start.row, last, FoldKind::Import};
+        }
+        return false;
+      }
+      if (last <= start.row)
+        return false;
+      if (auto kind = fold_kind(type)) {
+        // The initial heading-less Markdown preamble is also a section.
+        if (*kind == FoldKind::Heading) {
+          auto child = ts_node_named_child(node, 0);
+          if (ts_node_is_null(child) ||
+              std::string_view(ts_node_type(child)) != "atx_heading")
+            return true;
+        }
+        out.ranges.push_back({start.row, last, *kind});
+      }
+      return true;
+    });
+    finish_imports();
+  }
+  // One gutter control per header. A declaration takes precedence over a
+  // coincident body, and hiding that header collapses its entire outer range.
+  std::sort(out.ranges.begin(), out.ranges.end(), [](auto &a, auto &b) {
+    if (a.start_line != b.start_line)
+      return a.start_line < b.start_line;
+    if (a.end_line != b.end_line)
+      return a.end_line > b.end_line;
+    return a.kind < b.kind;
+  });
+  auto same_header = [](auto &a, auto &b) {
+    return a.start_line == b.start_line;
+  };
+  out.ranges.erase(
+      std::unique(out.ranges.begin(), out.ranges.end(), same_header),
+      out.ranges.end());
+  // V1 wire vectors have a one-million-element limit.
+  if (out.ranges.size() > 1'000'000)
+    out.ranges.resize(1'000'000);
+  return out;
+}
 BufferHighlights Syntax::highlights(const BufferSnapshot &b, uint32_t first,
                                     uint32_t count) const {
   BufferHighlights out{b.buffer_id, b.buffer_rev, {}};

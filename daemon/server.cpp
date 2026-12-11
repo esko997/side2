@@ -232,13 +232,13 @@ class Server {
   }
   Message handle(Client &c, Message &message) {
     if (auto *h = std::get_if<Hello>(&message)) {
-      if (h->version != protocol_version)
+      if (h->version < protocol_version || h->version > fold_server_revision)
         throw Problem(ErrorCode::Version, "unsupported protocol version");
       if (c.ready)
         throw Problem(ErrorCode::Invalid, "duplicate Hello");
       c.bridge = h->client_name == "side2-mcp";
       c.ready = true;
-      return Welcome{id, protocol_version, list(), store.list(),
+      return Welcome{id, fold_server_revision, list(), store.list(),
                      store.layout()};
     }
     if (!c.ready)
@@ -384,6 +384,8 @@ class Server {
           } else if constexpr (std::is_same_v<T, BufferHighlightsRead>) {
             return store.syntax(m.buffer_id)
                 .highlights(store.get(m.buffer_id), m.start_line, m.line_count);
+          } else if constexpr (std::is_same_v<T, BufferFoldsRead>) {
+            return store.syntax(m.buffer_id).folds(store.get(m.buffer_id));
           } else if constexpr (std::is_same_v<T, BufferAstMove>) {
             auto &b = store.get(m.buffer_id);
             return BufferOffset{b.buffer_rev,

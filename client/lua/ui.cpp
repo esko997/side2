@@ -104,6 +104,13 @@ enum Op {
   CutSel,
   SelectAll,
   LineNumbers,
+  FoldToggle,
+  FoldAll,
+  UnfoldAll,
+  Folds,
+  EditorScreenLines,
+  FoldMotion,
+  FoldVertical,
   SetCursor,
   ZoomFont,
   FontSize,
@@ -734,6 +741,7 @@ int binding(lua_State *l) {
         throw Problem(ErrorCode::RevisionConflict,
                       "buffer changed during jump");
       ws.set_cursor(pos.offset);
+      u.panes->reveal_cursor();
       u.panes->follow = true;
       ws.focus = "editor";
       lua_pushnumber(l, ws.buffer.buffer_id.value);
@@ -742,6 +750,7 @@ int binding(lua_State *l) {
     case SetCursorPos: {
       size_t offset = size_t(std::max<lua_Integer>(0, luaL_checkinteger(l, 1)));
       ws.set_cursor(offset);
+      u.panes->reveal_cursor();
       u.panes->follow = true;
       return 0;
     }
@@ -1214,6 +1223,81 @@ int binding(lua_State *l) {
     case SelectAll:
       lua_pushboolean(l, u.panes->select_all());
       return 1;
+    case FoldToggle: {
+      std::optional<uint32_t> line;
+      if (!lua_isnoneornil(l, 1)) {
+        auto n = luaL_checkinteger(l, 1);
+        luaL_argcheck(l, n >= 0 && uint64_t(n) <= UINT32_MAX, 1,
+                      "expected zero-based line");
+        line = uint32_t(n);
+      }
+      std::optional<bool> close;
+      if (!lua_isnoneornil(l, 2))
+        close = lua_toboolean(l, 2);
+      lua_pushboolean(l, u.panes->fold_toggle(line, close));
+      u.windows.invalidate();
+      return 1;
+    }
+    case FoldAll:
+    case UnfoldAll:
+      u.panes->fold_all(op == FoldAll);
+      u.windows.invalidate();
+      return 0;
+    case Folds: {
+      u.panes->reveal_cursor();
+      auto &folds = u.panes->folds_for(ws.buffer);
+      constexpr const char *kinds[] = {"function",   "type",   "block",
+                                       "collection", "import", "heading",
+                                       "indent"};
+      lua_createtable(l, int(folds.ranges.size()), 0);
+      int i = 0;
+      for (auto &[line, r] : folds.ranges) {
+        lua_createtable(l, 0, 4);
+        lua_pushinteger(l, line);
+        lua_setfield(l, -2, "start_line");
+        lua_pushinteger(l, r.end_line);
+        lua_setfield(l, -2, "end_line");
+        auto k = size_t(r.kind);
+        lua_pushstring(l, k < std::size(kinds) ? kinds[k] : "block");
+        lua_setfield(l, -2, "kind");
+        lua_pushboolean(l, folds.closed.contains(line));
+        lua_setfield(l, -2, "closed");
+        lua_rawseti(l, -2, ++i);
+      }
+      return 1;
+    }
+    case EditorScreenLines: {
+      // The last matching mount is the one just drawn when called by an
+      // overlay. Rows include inline proposal previews at their source line.
+      auto id =
+          BufferId{uint64_t(luaL_optinteger(l, 1, ws.buffer.buffer_id.value))};
+      lua_newtable(l);
+      for (auto it = u.panes->mounted.rbegin(); it != u.panes->mounted.rend();
+           ++it) {
+        if (it->kind != PaneKind::Editor || it->buffer_id != id)
+          continue;
+        int row = 0;
+        for (auto line : it->rows) {
+          lua_pushinteger(l, line);
+          lua_rawseti(l, -2, ++row);
+        }
+        break;
+      }
+      return 1;
+    }
+    case FoldMotion:
+    case FoldVertical: {
+      auto offset = [&](int arg) {
+        return size_t(std::clamp<lua_Integer>(luaL_checkinteger(l, arg), 0,
+                                              ws.buffer.text.size()));
+      };
+      auto pos = offset(1);
+      auto dest = op == FoldMotion
+                      ? u.panes->fold_motion(pos, offset(2))
+                      : u.panes->vertical_motion(pos, lua_toboolean(l, 2));
+      lua_pushinteger(l, dest);
+      return 1;
+    }
     case LineNumbers:
       // side2.editor.line_numbers() -> bool; line_numbers(bool) sets & returns it.
       if (lua_gettop(l) >= 1 && !lua_isnil(l, 1)) {
@@ -1835,6 +1919,13 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"cut", CutSel},
          {"select_all", SelectAll},
          {"line_numbers", LineNumbers},
+         {"fold_toggle", FoldToggle},
+         {"fold_all", FoldAll},
+         {"unfold_all", UnfoldAll},
+         {"folds", Folds},
+         {"screen_lines", EditorScreenLines},
+         {"fold_motion", FoldMotion},
+         {"fold_vertical", FoldVertical},
          {"paste", PasteClip}});
   table(L, this, "window",
         {{"open", WinOpen},

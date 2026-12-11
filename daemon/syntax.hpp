@@ -18,6 +18,7 @@ public:
   void open(const BufferSnapshot &);
   void edit(const BufferSnapshot &old, const BufferEdit &,
             const BufferSnapshot &next);
+  BufferFolds folds(const BufferSnapshot &) const;
   BufferHighlights highlights(const BufferSnapshot &, uint32_t first,
                               uint32_t count) const;
   std::vector<Definition> definitions(std::string_view text) const;

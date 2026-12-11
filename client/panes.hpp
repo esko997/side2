@@ -2,6 +2,7 @@
 #include "client/gfx/font.hpp"
 #include "client/workspace.hpp"
 #include <SDL3/SDL.h>
+#include <set>
 namespace side2::ui {
 std::string cell_text(const Cell &);
 struct MountedView {
@@ -10,6 +11,23 @@ struct MountedView {
   BufferId buffer_id;
   Rect box;
   float gutter{}; // editor line-number gutter width inside `box`
+  BufferRev revision{};
+  int left_px{};
+  std::vector<uint32_t> rows; // Physical line for each painted screen row.
+};
+struct EditorFolds {
+  BufferRev revision{};
+  std::string path;
+  bool loaded{};
+  std::vector<size_t> starts;
+  std::map<uint32_t, FoldRange> ranges;
+  std::set<uint32_t> closed;
+  std::optional<std::string>
+      folded_text; // Only retained while there are closed headers.
+  std::vector<uint32_t> visible;
+  uint32_t line_at(size_t offset) const;
+  int row_at(uint32_t line) const;
+  void project();
 };
 struct Panes {
   Workspace *ws_ptr;
@@ -21,6 +39,7 @@ struct Panes {
     mounted.clear();
     editor_box = terminal_box = {};
     highlight_cache.clear();
+    fold_cache.clear();
     selection_buffer = {};
     selection_start = selection_end = 0;
     dragging_editor = dragging_terminal = false;
@@ -54,10 +73,16 @@ struct Panes {
   // Only retain a previous buffer's selection when navigating to it explicitly.
   BufferId last_drawn_buffer{};
   bool navigated{};
-  BufferId line_idx_buffer{};
-  BufferRev line_idx_rev{};
-  std::vector<size_t> line_starts;
-  void ensure_line_index(const BufferSnapshot &);
+  std::map<BufferId, EditorFolds> fold_cache;
+  EditorFolds &folds_for(const BufferSnapshot &);
+  void reveal_cursor();
+  bool fold_toggle(std::optional<uint32_t> line,
+                   std::optional<bool> close = {});
+  void fold_all(bool close);
+  void finish_fold_change(EditorFolds &);
+  size_t fold_motion(size_t from, size_t to);
+  size_t vertical_motion(size_t pos, bool down);
+  size_t drag_view{};
   void editor(Scene &, Font &, Rect, BufferId id = {});
   void terminal(Scene &, Font &, Rect, SessionId id = {});
   bool pointer_down(float x, float y, int clicks, Font &);

@@ -173,7 +173,13 @@ void codec(Fixture &f) {
             ErrorCode::Limit,
         "oversized frame");
   Client fresh(f.socket);
-  check(fresh.welcome.version == protocol_version, "daemon survived bad frame");
+  check(fresh.welcome.version == fold_server_revision,
+        "v1 client receives advertised extension revision");
+  auto extended = connect_local(f.socket);
+  send_packet(extended.fd, {{1}, Hello{fold_server_revision, "fold-test"}});
+  check(std::get<Welcome>(receive_packet(extended.fd).message).version ==
+            fold_server_revision,
+        "client may require advertised fold revision");
 }
 void terminal(Fixture &f, const std::string &self) {
   Client c(f.socket);
@@ -416,8 +422,66 @@ void search(Fixture &f) {
             syms[0].line == 2,
         "AST symbols");
 }
+void folding(Client &c, const std::string &root) {
+  using K = FoldKind;
+  auto verify = [&](const char *name, const char *src,
+                    std::initializer_list<FoldRange> expected) {
+    auto path = root + "/" + name;
+    std::ofstream(path) << src;
+    auto b = c.call<BufferSnapshot>(BufferOpen{path});
+    auto result = c.call<BufferFolds>(BufferFoldsRead{b.buffer_id});
+    check(result.buffer_id == b.buffer_id && result.buffer_rev == b.buffer_rev,
+          "fold RPC snapshot identity");
+    check(result.ranges.size() == expected.size(), name);
+    size_t n = 0;
+    for (auto range : expected)
+      check(result.ranges[n++].fields() == range.fields(), name);
+    return b;
+  };
+  verify("fold.cpp",
+         "#include <a>\n#include <b>\nclass A {\n"
+         "  void f() {\n    int x[] = {\n      1, 2\n    };\n  }\n};\n",
+         {{0, 1, K::Import},
+          {2, 8, K::Type},
+          {3, 7, K::Function},
+          {4, 6, K::Collection}});
+  verify("fold.c", "struct S {\n  int x;\n};\nenum E {\n  X\n};",
+         {{0, 2, K::Type}, {3, 5, K::Type}});
+  verify("fold.lua", "local function f()\n  return {\n    key = 1\n  }\nend\n",
+         {{0, 4, K::Function}, {1, 3, K::Collection}});
+  auto json = verify("fold.json", "{\n  \"nested\": [\n    1\n  ]\n}",
+                     {{0, 4, K::Collection}, {1, 3, K::Collection}});
+  auto inserted = c.call<BufferEditResult>(
+      BufferEdit{json.buffer_id, json.buffer_rev, 0, 0, "\n", 0});
+  auto shifted = c.call<BufferFolds>(BufferFoldsRead{json.buffer_id});
+  check(inserted.ok && shifted.buffer_rev == inserted.buffer_rev &&
+            shifted.ranges.size() == 2 && shifted.ranges[0].start_line == 1 &&
+            shifted.ranges[0].end_line == 5 &&
+            shifted.ranges[1].start_line == 2,
+        "incremental syntax tree moves nested folds after an edit");
+  verify("fold.md",
+         "Intro\n# A\n## B\n### C\n```\n# fake\n```\n"
+         "## D\nbody\n# E\nlast",
+         {{1, 8, K::Heading},
+          {2, 6, K::Heading},
+          {3, 6, K::Heading},
+          {4, 6, K::Block},
+          {7, 8, K::Heading},
+          {9, 10, K::Heading}});
+  verify("fold.py", "def f():\r\n\tif x:\r\n\t\tpass\r\n\r\n\tpass\r\nx = 0",
+         {{0, 4, K::Indent}, {1, 2, K::Indent}});
+  auto b = verify("fold.yaml", "items:\n  one:\n    - x\n\nother: 1\n",
+                  {{0, 2, K::Indent}, {1, 2, K::Indent}});
+  verify("fold.txt", "\nflat\ntext\n", {});
+  auto edit = c.call<BufferEditResult>(
+      BufferEdit{b.buffer_id, b.buffer_rev, 0, b.text.size(), "flat", 0});
+  auto after = c.call<BufferFolds>(BufferFoldsRead{b.buffer_id});
+  check(edit.ok && after.buffer_rev == edit.buffer_rev && after.ranges.empty(),
+        "folds track unsaved buffer edits");
+}
 void syntax(Fixture &f) {
   Client c(f.socket);
+  folding(c, f.root);
   using K = HighlightKind;
   {
     std::string path = f.root + "/notes.md";
