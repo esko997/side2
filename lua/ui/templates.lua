@@ -3,6 +3,35 @@ local spaces = side2.spaces
 
 local M = {}
 
+M.tool_names = {"explorer", "results", "inbox", "task_review", "timeline"}
+local tools = {}
+for _, name in ipairs(M.tool_names) do tools[name] = true end
+
+function M.is_tool(n)
+    -- Older Lua callers pass copy_nodes directly to tab_update. The bridge
+    -- preserves pane_name even when it defaults an unfamiliar kind to terminal.
+    return n and not n.is_split and tools[n.pane_name] and
+        (n.kind == "pane" or n.kind == "custom" or
+         (n.kind == "terminal" and (n.session_id or 0) == 0))
+end
+
+function M.entity_key(n)
+    if not n or n.is_split then return end
+    if M.is_tool(n) then return "pane." .. n.pane_name end
+    if n.kind == "editor" and (n.buffer_id or 0) > 0 then return "editor." .. n.buffer_id end
+    if n.kind == "terminal" and (n.session_id or 0) > 0 then return "terminal." .. n.session_id end
+end
+
+local home_prefix = "pane.home."
+
+function M.home(tab, node)
+    local key = M.entity_key(node)
+    local label = key and tab.labels and tab.labels[home_prefix .. key]
+    local space_id, tab_id
+    if label then space_id, tab_id = label:match("^(%d+):?(%d*)$") end
+    return node.home_space_id or tonumber(space_id), node.home_tab_id or tonumber(tab_id)
+end
+
 local function deep_copy_nodes(nodes)
     local out = {}
     for i, n in ipairs(nodes or {}) do
@@ -25,6 +54,8 @@ local function deep_copy_nodes(nodes)
             first = n.first or 1,
             second = n.second or 1,
             kind = n.kind or "terminal",
+            home_space_id = n.home_space_id,
+            home_tab_id = n.home_tab_id,
             session_id = n.session_id or 0,
             buffer_id = n.buffer_id or 0,
             pane_name = n.pane_name or "",
@@ -215,7 +246,29 @@ function M.spawn_tab(template_id, space)
     return tid
 end
 
-function M.split_leaf(tab, leaf_idx, vertical, new_kind, cwd)
+-- Translate the logical tool kind and store home IDs in the existing native
+-- Custom/pane_name and tab-label fields. Keep unrelated user labels and meta.
+function M.layout(tab, nodes, idx)
+    local labels = {}
+    for k, v in pairs(tab.labels or {}) do
+        if k:sub(1, #home_prefix) ~= home_prefix then labels[k] = v end
+    end
+    local wire = deep_copy_nodes(nodes)
+    for _, n in ipairs(wire) do
+        local key = M.entity_key(n)
+        local home, tid = M.home(tab, n)
+        if key and home then
+            labels[home_prefix .. key] = tid and (home .. ":" .. tid) or tostring(home)
+        end
+        if M.is_tool(n) then n.kind = "custom" end
+    end
+    return {title = tab.title, pinned = tab.pinned, nodes = wire,
+        active_leaf = idx, labels = labels, meta = tab.meta}
+end
+
+-- Pass an entity descriptor to split an existing view without creating a
+-- resource. The legacy editor/terminal forms still create fresh resources.
+function M.split_leaf(tab, leaf_idx, vertical, new_kind, cwd_or_name)
     if not tab or not tab.nodes or #tab.nodes == 0 then return false end
     local nodes = deep_copy_nodes(tab.nodes)
     local idx = math.max(1, math.min(#nodes, leaf_idx or tab.active_leaf or 1))
@@ -227,16 +280,24 @@ function M.split_leaf(tab, leaf_idx, vertical, new_kind, cwd)
     end
     local old_leaf = nodes[idx]
     local new_leaf
-    if new_kind == "editor" then
+    if #nodes + 2 > 64 then return false end
+    if type(new_kind) == "table" then
+        if not M.entity_key(new_kind) then return false end
+        new_leaf = deep_copy_nodes({new_kind})[1]
+    elseif new_kind == "pane" then
+        if not tools[cwd_or_name] then return false end
+        new_leaf = {kind = "pane", pane_name = cwd_or_name, home_space_id = tab.space_id}
+    elseif new_kind == "editor" then
         new_leaf = {is_split = false, kind = "editor", buffer_id = api.buffer()}
         api.focus("editor")
     else
-        local sid = api.terminal_create(cwd or "", {})
+        local cwd = cwd_or_name or ""
+        local sid = api.terminal_create(cwd, {})
         new_leaf = {
             is_split = false,
             kind = "terminal",
             session_id = sid,
-            keep = {enabled = true, template = "shell", cwd = cwd or "", argv = {}},
+            keep = {enabled = true, template = "shell", cwd = cwd, argv = {}},
         }
         api.focus("terminal")
     end
@@ -251,24 +312,24 @@ function M.split_leaf(tab, leaf_idx, vertical, new_kind, cwd)
         first = first_idx,
         second = second_idx,
     }
-    spaces.tab_update(tab.id, {
-        title = tab.title,
-        pinned = tab.pinned,
-        active_leaf = second_idx,
-        nodes = nodes,
-        labels = tab.labels,
-        meta = tab.meta,
-    })
-    return true
+    spaces.tab_update(tab.id, M.layout(tab, nodes, second_idx))
+    local map = {}
+    for i = 1, #tab.nodes do map[i] = i end
+    map[idx] = first_idx
+    side2.ui.load("pane_windows.lua").reindex(tab, map)
+    return true, second_idx
 end
 
 function M.close_leaf(tab, leaf_idx)
-    if not tab or not tab.nodes or #tab.nodes <= 1 then
-        if tab then spaces.tab_close(tab.id) end
+    if not tab or not tab.nodes then return false end
+    local idx = leaf_idx or tab.active_leaf or 1
+    if not tab.nodes[idx] or tab.nodes[idx].is_split then return false end
+    if #tab.nodes == 1 then
+        spaces.tab_close(tab.id)
+        side2.ui.load("pane_windows.lua").reindex(tab, {})
         return true
     end
     local nodes = deep_copy_nodes(tab.nodes)
-    local idx = leaf_idx or tab.active_leaf or 1
     local parent_idx, sibling_idx
     for i, n in ipairs(nodes) do
         if n.is_split then
@@ -276,10 +337,7 @@ function M.close_leaf(tab, leaf_idx)
             elseif n.second == idx then parent_idx = i; sibling_idx = n.first; break end
         end
     end
-    if not parent_idx then
-        spaces.tab_close(tab.id)
-        return true
-    end
+    if not parent_idx then return false end
     -- Replace parent with sibling subtree and compact reachable nodes.
     nodes[parent_idx] = nodes[sibling_idx]
     local compacted = {}
@@ -305,19 +363,16 @@ function M.close_leaf(tab, leaf_idx)
         return new_i
     end
     clone_sub(1)
-    local next_leaf = 1
-    for i, n in ipairs(compacted) do
-        if not n.is_split then next_leaf = i; break end
+    map[sibling_idx] = map[parent_idx]
+    map[parent_idx] = nil
+    local next_leaf = map[tab.active_leaf]
+    if not next_leaf or compacted[next_leaf].is_split then
+        next_leaf = map[sibling_idx]
+        while compacted[next_leaf].is_split do next_leaf = compacted[next_leaf].first end
     end
-    spaces.tab_update(tab.id, {
-        title = tab.title,
-        pinned = tab.pinned,
-        active_leaf = next_leaf,
-        nodes = compacted,
-        labels = tab.labels,
-        meta = tab.meta,
-    })
-    return true
+    spaces.tab_update(tab.id, M.layout(tab, compacted, next_leaf))
+    side2.ui.load("pane_windows.lua").reindex(tab, map)
+    return true, next_leaf
 end
 
 return M
