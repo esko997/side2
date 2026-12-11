@@ -1879,6 +1879,7 @@ int binding(lua_State *l) {
       field("cursor", ws.buffer.cursor_byte_offset);
       field("reloads", u.reloads);
       field("generation", ws.screen.generation.value);
+      field("active_screen", ws.screen.active_screen);
       field("scroll", ws.scroll);
       field("editor_top", u.panes ? u.panes->editor_top : 0);
       field("session", ws.screen.session_id.value);

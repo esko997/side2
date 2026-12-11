@@ -395,7 +395,7 @@ function M.register_actions()
     })
     side2.commands.register("pane.kill", {
         title = "Kill Pane", category = "Panes", shortcut = "Ctrl+Shift+K",
-        chords = {"Alt+Space k", "Space f Shift+K"}, run = function() return M.close(true) end,
+        chords = {"Alt+Space k k", "Space f Shift+K"}, run = function() return M.close(true) end,
     })
 end
 

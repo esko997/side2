@@ -209,6 +209,7 @@ function side2_wrap(root)
         current.w, current.h = w, h
         current.swallow_text = false
         current.hits = {}
+        s.hint_hits = current.hits
         current.order = {}
         current.hovered_pane = nil
         current.hovered_path = nil
@@ -266,8 +267,22 @@ function side2_wrap(root)
                 if handled then return true end
             end
         end
+        local ok_po, po = pcall(ui.load, "pane_popout.lua")
+        local is_popout = s.popouts and s.popouts[ev.window] ~= nil
+        if ok_po and po and po.on_event and po.on_event(s, ev) then return true end
+        if is_popout then
+            for i = #(current.order or {}), 1, -1 do
+                local p = current.order[i]
+                if p.rect and (not pointer or inside(p.rect, ev.x, ev.y)) and invoke(p, "on_event", ev) then
+                    return true
+                end
+            end
+            return false
+        end
+        local ok_z, pz = pcall(ui.load, "pane_zoom.lua")
+        if ok_z and pz and pz.on_event and pz.on_event(s, ev) then return true end
         local function any_modal_open()
-            for _, oname in ipairs({"settings", "palette", "picker", "inbox", "overview", "task_review", "herdr_picker", "pane_switcher"}) do
+            for _, oname in ipairs({"settings", "palette", "picker", "inbox", "overview", "task_review", "herdr_picker", "pane_switcher", "hints", "active_agents"}) do
                 local os = current.panes[oname] and current.panes[oname].state
                 if os and (os.open or os.mode) then return true end
             end

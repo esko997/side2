@@ -4,6 +4,9 @@ local T = ui.load("toolkit.lua")
 local templates = ui.load("templates.lua")
 local nav = ui.load("navigation.lua")
 local W = ui.load("pane_windows.lua")
+local Z = ui.load("pane_zoom.lua")
+local P = ui.load("pane_popout.lua")
+local HV = ui.load("panes/harness_view.lua")
 
 local default_split = 0.5
 
@@ -459,6 +462,24 @@ local function register_shell_commands(s)
         if ps and ps.register then ps.register() end
     end)
     pcall(function()
+        if nav and nav.register_actions then nav.register_actions(s) end
+    end)
+    pcall(function()
+        local hints = ui.load("panes/hints.lua")
+        if hints and hints.register then hints.register(s) end
+    end)
+    pcall(function()
+        local aa = ui.load("panes/active_agents.lua")
+        if aa and aa.register then aa.register() end
+    end)
+    pcall(function()
+        local hm = ui.load("hosts.lua")
+        if hm and hm.register_commands then hm.register_commands(s, C) end
+    end)
+    pcall(function()
+        if HV and HV.register then HV.register(s) end
+    end)
+    pcall(function()
         local h = ui.load("herdr.lua")
         if h and h.register_commands then h.register_commands(s, C) end
     end)
@@ -512,7 +533,58 @@ local function draw_recoverable_card(s, tab, leaf_idx, node, r)
     end
 end
 
-local function draw_split_tree(s, ws, sp, tab, node_idx, r, summaries, mounted_editors)
+local function draw_leaf(s, ws, sp, tab, node_idx, r, summaries, mounted_editors, opts)
+    local th = T.theme
+    local node = tab.nodes and tab.nodes[node_idx]
+    if not node then return end
+    local active_space_id = sp and sp.id
+    local drew_tool = W.mount_tool(tab, node_idx, r, s)
+    if not drew_tool then
+        local pad = 8
+        local info = api.info()
+        if node.kind == "editor" then
+            local bid = (node.buffer_id and node.buffer_id > 0) and node.buffer_id or (s.buf or 1)
+            d.rect(r.x, r.y, r.w, r.h, th.editor_bg)
+            if info.focus == "editor" and info.buffer == bid then
+                d.rect(r.x, r.y, r.w, 2, th.accent)
+            end
+            local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
+            d.editor(bid, inner.x, inner.y, inner.w, inner.h)
+            ui.mount("diff_gutter_" .. node_idx, inner, SIDE2_UI_DIR .. "/panes/diff_gutter.lua", bid, info.editor_top)
+            if mounted_editors then mounted_editors[#mounted_editors + 1] = inner end
+        else
+            local sid = node.session_id or 0
+            local alive = summaries[sid] and summaries[sid].alive
+            local recoverable = (not alive) and node.keep and (node.keep.external_session_id ~= "" or node.keep.enabled)
+            if recoverable then
+                draw_recoverable_card(s, tab, node_idx, node, r)
+            else
+                if sid == 0 then sid = s.term or 1 end
+                if HV and HV.is_active and HV.is_active(sid, node, summaries[sid]) then
+                    HV.draw_leaf(s, d, r, sid, node, summaries[sid], info)
+                else
+                    d.rect(r.x, r.y, r.w, r.h, th.terminal_bg)
+                    if info.focus == "terminal" and info.session == sid then
+                        d.rect(r.x, r.y, r.w, 2, th.accent)
+                    end
+                    local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
+                    d.terminal(sid, inner.x, inner.y, inner.w, inner.h, W.drives_terminal_size(tab, node_idx, ws))
+                    ui.mount("terminal_links_" .. node_idx, inner, SIDE2_UI_DIR .. "/overlays/terminal_links.lua", sid, summaries[sid], info)
+                    if HV and HV.draw_leaf then
+                        HV.draw_leaf(s, d, r, sid, node, summaries[sid], info)
+                    end
+                end
+            end
+        end
+    end
+    W.draw_portal_badge(d, r, node, active_space_id, ws)
+    if opts and opts.apply_dim and nav.draw_dim_scrim then
+        local auto_dim = side2._settings and side2._settings.auto_dim_unfocused == true
+        nav.draw_dim_scrim(d, r, tab, node_idx, node_idx == opts.focused_leaf, auto_dim)
+    end
+end
+
+local function draw_split_tree(s, ws, sp, tab, node_idx, r, summaries, mounted_editors, focused_leaf)
     local th = T.theme
     local node = tab.nodes and tab.nodes[node_idx]
     if not node then return end
@@ -532,8 +604,8 @@ local function draw_split_tree(s, ws, sp, tab, node_idx, r, summaries, mounted_e
             div_r = {x = r.x, y = r.y + h1, w = r.w, h = 4}
             r2 = {x = r.x, y = r.y + h1 + 4, w = r.w, h = math.max(24, r.h - h1 - 4)}
         end
-        draw_split_tree(s, ws, sp, tab, node.first, r1, summaries, mounted_editors)
-        draw_split_tree(s, ws, sp, tab, node.second, r2, summaries, mounted_editors)
+        draw_split_tree(s, ws, sp, tab, node.first, r1, summaries, mounted_editors, focused_leaf)
+        draw_split_tree(s, ws, sp, tab, node.second, r2, summaries, mounted_editors, focused_leaf)
 
         -- Draggable splitter divider
         local hit_r = node.vertical
@@ -560,42 +632,10 @@ local function draw_split_tree(s, ws, sp, tab, node_idx, r, summaries, mounted_e
         return
     end
 
-    -- Leaf view
-    local active_space_id = sp and sp.id
-    if W.mount_tool(tab, node_idx, r, s) then
-        W.draw_portal_badge(d, r, node, active_space_id, ws)
-        return
-    end
-    local pad = 8
-    local info = api.info()
-    if node.kind == "editor" then
-        local bid = (node.buffer_id and node.buffer_id > 0) and node.buffer_id or (s.buf or 1)
-        d.rect(r.x, r.y, r.w, r.h, th.editor_bg)
-        if info.focus == "editor" and info.buffer == bid then
-            d.rect(r.x, r.y, r.w, 2, th.accent)
-        end
-        local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
-        d.editor(bid, inner.x, inner.y, inner.w, inner.h)
-        ui.mount("diff_gutter_" .. node_idx, inner, SIDE2_UI_DIR .. "/panes/diff_gutter.lua", bid, info.editor_top)
-        mounted_editors[#mounted_editors + 1] = inner
-    else
-        local sid = node.session_id or 0
-        local alive = summaries[sid] and summaries[sid].alive
-        local recoverable = (not alive) and node.keep and (node.keep.external_session_id ~= "" or node.keep.enabled)
-        if recoverable then
-            draw_recoverable_card(s, tab, node_idx, node, r)
-        else
-            if sid == 0 then sid = s.term or 1 end
-            d.rect(r.x, r.y, r.w, r.h, th.terminal_bg)
-            if info.focus == "terminal" and info.session == sid then
-                d.rect(r.x, r.y, r.w, 2, th.accent)
-            end
-            local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
-            d.terminal(sid, inner.x, inner.y, inner.w, inner.h, W.drives_terminal_size(tab, node_idx, ws))
-            ui.mount("terminal_links_" .. node_idx, inner, SIDE2_UI_DIR .. "/overlays/terminal_links.lua", sid, summaries[sid], info)
-        end
-    end
-    W.draw_portal_badge(d, r, node, active_space_id, ws)
+    draw_leaf(s, ws, sp, tab, node_idx, r, summaries, mounted_editors, {
+        apply_dim = true,
+        focused_leaf = focused_leaf,
+    })
 end
 
 return {
@@ -644,7 +684,10 @@ return {
         side2.window.open({title = "SIDE2 · Workspace", role = "workspace"})
         persist_windows(s)
     end,
-    on_windows = persist_windows,
+    on_windows = function(s)
+        if P and P.on_windows then P.on_windows(s) end
+        persist_windows(s)
+    end,
     on_crt = function(s) s.crt = not s.crt end,
     on_reload = function(s)
         ui.load("hosts.lua").reload(s)
@@ -652,6 +695,9 @@ return {
         templates = ui.load("templates.lua")
         nav = ui.load("navigation.lua")
         W = ui.load("pane_windows.lua")
+        Z = ui.load("pane_zoom.lua")
+        P = ui.load("pane_popout.lua")
+        HV = ui.load("panes/harness_view.lua")
         register_shell_commands(s)
         if s.default_split ~= default_split then
             s.split = math.max(0.1, math.min(0.9, default_split))
@@ -701,13 +747,33 @@ return {
                 return true
             end
         end
+        if HV and HV.on_event and HV.on_event(s, ev) then return true end
         W.note_leaf_click(s, ev)
+        nav.focus_follows_mouse_move(s, ev)
         return false
     end,
 
-    draw = function(s, w, h)
+    draw = function(s, w, h, win_id)
         local th = T.theme
         if s.crt then d.push_shader("shaders/effects/crt.frag") end
+        local summaries = {}
+        for _, sum in ipairs(api.summaries() or {}) do
+            summaries[sum.id] = sum
+        end
+        local active_ws, active_sp, active_tab = active_space_and_tab()
+        if win_id and P and P.draw_popout_window then
+            local drew_popout = P.draw_popout_window(s, win_id, w, h, active_ws, summaries, function(t, i, lr, lsp, lsum)
+                draw_leaf(s, active_ws, lsp, t, i, lr, lsum or summaries, nil, {apply_dim = false})
+            end)
+            if drew_popout then
+                if s.crt then d.pop_shader() end
+                return
+            end
+        end
+        pcall(function()
+            local H = ui.load("panes/hints.lua")
+            if H and H.clear then H.clear(); side2._hints_add = H.add_target end
+        end)
         local info = api.info()
         local lh = info.ui_line or info.line
         local footer_h = math.ceil(lh) + 12
@@ -782,7 +848,7 @@ return {
             h = math.max(1, body_h - tabbar_h - results_h),
         }
         s.content_r = content_r
-        local active_ws, active_sp, active_tab = active_space_and_tab()
+        active_ws, active_sp, active_tab = active_space_and_tab()
         local cur_bid = info.buffer
         if cur_bid and cur_bid > 0 and cur_bid ~= s.last_active_buf then
             s.last_active_buf = cur_bid
@@ -811,19 +877,19 @@ return {
             end
         end
         nav.track(s)
-        local summaries = {}
-        for _, sum in ipairs(api.summaries() or {}) do
-            summaries[sum.id] = sum
-        end
 
         local mounted_editors = {}
         if active_tab and active_tab.nodes and #active_tab.nodes > 0 then
-            local root_idx = 1
-            if s.zoomed and active_tab.active_leaf and active_tab.nodes[active_tab.active_leaf]
-                and not active_tab.nodes[active_tab.active_leaf].is_split then
-                root_idx = active_tab.active_leaf
+            local focused_leaf = nav.current_leaf(active_tab)
+            local zoomed = Z and Z.draw_zoom_overlay and Z.draw_zoom_overlay(
+                s, active_ws, active_sp, active_tab, focused_leaf, content_r,
+                function(t, i, lr, lsp)
+                    draw_leaf(s, active_ws, lsp or active_sp, t, i, lr, summaries, mounted_editors, {apply_dim = false})
+                end
+            )
+            if not zoomed then
+                draw_split_tree(s, active_ws, active_sp, active_tab, 1, content_r, summaries, mounted_editors, focused_leaf)
             end
-            draw_split_tree(s, active_ws, active_sp, active_tab, root_idx, content_r, summaries, mounted_editors)
         else
             -- Empty Space state
             local bw, bh = 160, lh + 16
@@ -880,6 +946,7 @@ return {
         ui.mount("picker", {x = 0, y = 0, w = w, h = h})
         ui.mount("palette", {x = 0, y = 0, w = w, h = h})
         ui.mount("overview", {x = 0, y = 0, w = w, h = h})
+        ui.mount("active_agents", {x = 0, y = 0, w = w, h = h})
         ui.mount("inbox", {x = 0, y = 0, w = w, h = h})
         ui.mount("task_review", {x = 0, y = 0, w = w, h = h})
         ui.mount("settings", {x = 0, y = 0, w = w, h = h})
@@ -888,6 +955,7 @@ return {
         ui.mount("question", {x = 0, y = 0, w = w, h = h})
         ui.mount("inspector", {x = 0, y = 0, w = w, h = h})
         ui.mount("whichkey", {x = 0, y = 0, w = w, h = h})
+        ui.mount("hints", {x = 0, y = 0, w = w, h = h}, nil, s)
 
         local sb = ui.state("sidebar")
         if sb and sb.modal then

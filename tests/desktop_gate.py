@@ -154,7 +154,8 @@ def run_gate(name, desktop, daemon, root):
                         remote_proc.terminate()
                         remote_proc.wait(timeout=5)
             else:
-                result=run("verify", 10 if name in ("modal_editor", "vim_grammar", "pane_navigation") else 5)
+                frames = 60 if name == "harness_view" else (10 if name in ("modal_editor", "vim_grammar", "pane_navigation", "pane_actions", "hints_and_views") else 5)
+                result=run("verify", frames)
                 assert "verified" in result.stdout
         finally:
             proc.terminate()
