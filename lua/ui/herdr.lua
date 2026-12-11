@@ -193,7 +193,9 @@ function M.list(include_finished)
     if not hc then
         return {available = false, machines = {}, terminals = {}, error = "hc (herdr-core) not found"}
     end
-    local raw, err = run_cmd(shell_quote(hc) .. " ls --all 2>/dev/null")
+    local ls_cmd = shell_quote(hc) .. " ls --all 2>/dev/null"
+    if not M._exec then ls_cmd = "timeout 2 " .. ls_cmd .. " || " .. ls_cmd end
+    local raw, err = run_cmd(ls_cmd)
     if not raw or raw == "" then
         return {available = true, machines = {}, terminals = {}, error = err or "hc ls returned no output (is herdr-core running?)"}
     end
@@ -240,6 +242,110 @@ function M.list(include_finished)
         return a.address < b.address
     end)
     return {available = true, machines = machines, terminals = out, error = nil}
+end
+
+local cached_snapshot = nil
+local cached_at = 0
+
+function M.invalidate_cache()
+    cached_snapshot = nil
+    cached_at = 0
+end
+
+function M.cached_list(max_age_sec)
+    local ttl = max_age_sec or 12
+    local now = os.time()
+    if cached_snapshot and (now - cached_at) < ttl then
+        return cached_snapshot
+    end
+    cached_snapshot = M.list(false)
+    cached_at = now
+    return cached_snapshot
+end
+
+local function herdr_dot_rank(dot)
+    if dot == "attention" then return 1 end
+    if dot == "running" then return 2 end
+    if dot == "unread" then return 3 end
+    if dot == "idle" then return 4 end
+    return 5
+end
+
+function M.status_dot(item)
+    if not item or item.state ~= "live" then return "exited" end
+    if item.status == "blocked" or item.status == "attention" then return "attention" end
+    if item.status == "working" then return "running" end
+    if item.status == "done" then return "unread" end
+    return "idle"
+end
+
+-- Group live herdr terminals by machine -> space_name (mirroring Herdr's sidebar breakdown).
+function M.grouped_tree(snapshot)
+    local snap = snapshot or M.cached_list()
+    local machine_map, machine_order = {}, {}
+    for _, item in ipairs(snap.terminals or {}) do
+        if item.state == "live" then
+            local mname = (item.machine and item.machine ~= "") and item.machine or "local"
+            local m = machine_map[mname]
+            if not m then
+                m = {machine = mname, spaces = {}, space_map = {}, count = 0, dot = "idle"}
+                machine_map[mname] = m
+                machine_order[#machine_order + 1] = m
+            end
+            local sname = (item.space_name and item.space_name ~= "") and item.space_name or "General"
+            local sp = m.space_map[sname]
+            if not sp then
+                sp = {name = sname, machine = mname, items = {}, dot = "idle"}
+                m.space_map[sname] = sp
+                m.spaces[#m.spaces + 1] = sp
+            end
+            sp.items[#sp.items + 1] = item
+            m.count = m.count + 1
+            local idot = M.status_dot(item)
+            if herdr_dot_rank(idot) < herdr_dot_rank(sp.dot) then sp.dot = idot end
+            if herdr_dot_rank(idot) < herdr_dot_rank(m.dot) then m.dot = idot end
+        end
+    end
+    table.sort(machine_order, function(a, b) return a.machine:lower() < b.machine:lower() end)
+    for _, m in ipairs(machine_order) do
+        table.sort(m.spaces, function(a, b) return a.name:lower() < b.name:lower() end)
+        m.space_map = nil
+    end
+    return machine_order, snap
+end
+
+function M.find_attached_tab(address, ws)
+    if not address or address == "" then return nil end
+    ws = ws or (spaces and spaces.state and spaces.state()) or nil
+    if not ws or not ws.tabs then return nil end
+    local alive_set = {}
+    for _, sum in ipairs((api and api.summaries and api.summaries()) or {}) do
+        if sum.alive then alive_set[sum.id] = true end
+    end
+    for _, tab in ipairs(ws.tabs) do
+        if tab.labels and tab.labels.herdr_addr == address and tab.labels.source == "herdr" then
+            for _, n in ipairs(tab.nodes or {}) do
+                if not n.is_split and n.kind == "terminal" and n.session_id and alive_set[n.session_id] then
+                    return tab, n.session_id
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function M.attach_or_focus(item, space)
+    if not item or not item.address then return nil, "missing item" end
+    local existing_tab, existing_sid = M.find_attached_tab(item.address)
+    if existing_tab then
+        spaces.select(existing_tab.space_id)
+        spaces.tab_select(existing_tab.space_id, existing_tab.id)
+        if existing_sid then api.terminal(existing_sid) end
+        api.focus("terminal")
+        return existing_tab.id, nil, true
+    end
+    local tid, err = M.attach_tab(item, space)
+    return tid, err, false
 end
 
 function M.get(addr)
@@ -485,6 +591,14 @@ function M.register_commands(s, C)
                 local mod = ui.load("panes/herdr_picker.lua")
                 if mod and mod.toggle then mod.toggle(st, s) end
             end
+        end,
+    })
+    C.register("herdr.refresh", {
+        title = "Herdr: Refresh Sidebar Sessions",
+        category = "Herdr",
+        run = function()
+            M.invalidate_cache()
+            M.cached_list(0)
         end,
     })
 end

@@ -26,14 +26,28 @@ local function space_status_from(sp, tabs_by_id, statuses_map)
     elseif unread then dot = "unread"
     elseif running > 0 then dot = "running"
     elseif exited then dot = "exited" end
-    return dot, running
+    return dot, running, working
+end
+
+local function load_optional(name)
+    local ok, mod = pcall(ui.load, name)
+    return ok and mod or nil
+end
+
+local function register_hint(rect, label, action)
+    if side2._hints_add and rect then
+        pcall(side2._hints_add, {rect = rect, kind = "space", label = label, action = action})
+    end
 end
 
 return {
     init = function(s)
         s.scroll = 0
         s.content_h = 0
-        s.modal = nil -- { mode = "new" | "rename", space_id, name_in, cwd_in, field = 1 }
+        s.modal = nil -- { mode = "new" | "rename" | "add_host", space_id, name_in, cwd_in, field = 1 }
+        s.herdr_collapsed = false
+        s.offline_collapsed = true
+        s.herdr_space_collapsed = {}
     end,
 
     open_new_space = function(s)
@@ -111,13 +125,9 @@ return {
         d.rect(r.x, r.y, r.w, r.h, th.sidebar_bg)
         d.rect(r.x + r.w - 1, r.y, 1, r.h, th.divider)
 
+        local hosts_mod = load_optional("hosts.lua")
+        local herdr_mod = load_optional("herdr.lua")
         local ws_state = spaces.state()
-        local tabs_by_id = {}
-        for _, t in ipairs(ws_state.tabs or {}) do tabs_by_id[t.id] = t end
-        local alive_set = {}
-        for _, sum in ipairs(side2.state.summaries() or {}) do
-            if sum.alive then alive_set[sum.id] = true end
-        end
 
         local header_h = lh + 18
         local footer_h = lh + 22
@@ -143,57 +153,148 @@ return {
         local list_r = {x = r.x, y = r.y + header_h, w = r.w - 1, h = math.max(1, r.h - header_h - footer_h)}
         s.list_rect = list_r
 
-        -- Combined multi-host Spaces & live status across ALL connected hosts!
+        -- Combined multi-host Spaces across ALL connected hosts (consistent hostname order).
         s.host_error = nil
-        local host_list = (side2.hosts and side2.hosts.all_spaces and side2.hosts.all_spaces()) or {
-            {id = "local", label = "Local", status = "connected", active = true, workspace = ws_state, statuses = {}},
+        local raw_hosts = (side2.hosts and side2.hosts.all_spaces and side2.hosts.all_spaces()) or {
+            {id = "local", label = hosts_mod and hosts_mod.local_label() or "Local", status = "connected", active = true, workspace = ws_state, statuses = {}},
         }
-        local total_spaces = 0
-        for _, host in ipairs(host_list) do
-            if host.workspace and host.workspace.spaces then
-                total_spaces = total_spaces + #host.workspace.spaces
+        local active_hosts, offline_hosts = {}, {}
+        for _, h in ipairs(raw_hosts) do
+            local label = hosts_mod and hosts_mod.display_label(h) or (h.label or h.id)
+            local entry = {host = h, label = label}
+            local meta = hosts_mod and hosts_mod.meta_for and hosts_mod.meta_for(h.id)
+            local is_unconfigured_sy = (h.id ~= "local" and h.status ~= "connected" and h.status ~= "reconnecting"
+                and meta and meta.source == "switchyard" and not meta.auto_connect)
+            if is_unconfigured_sy then
+                offline_hosts[#offline_hosts + 1] = entry
+            else
+                active_hosts[#active_hosts + 1] = entry
             end
+        end
+        local by_label = function(a, b) return a.label:lower() < b.label:lower() end
+        table.sort(active_hosts, by_label)
+        table.sort(offline_hosts, by_label)
+
+        -- Optional Herdr migration bridge section (auto-hidden when disabled or hc unavailable).
+        local show_herdr = (not side2._settings or side2._settings.show_herdr_sidebar ~= false)
+            and (not os.getenv("SIDE2_NO_USER_CONFIG"))
+            and herdr_mod and herdr_mod.find_hc and herdr_mod.find_hc() ~= nil
+        local herdr_tree, herdr_snap = {}, nil
+        local herdr_total = 0
+        if show_herdr then
+            herdr_tree, herdr_snap = herdr_mod.grouped_tree()
+            for _, m in ipairs(herdr_tree) do herdr_total = herdr_total + m.count end
         end
 
         local row_h = lh * 2 + 12
         local host_h = lh + 10
-        local total_h = 8 + #host_list * (host_h + 2) + total_spaces * (row_h + 4) + 12
+        local section_h = lh + 10
+        local herdr_row_h = lh + 10
+
+        -- Estimate total scrollable content height
+        local total_h = 8
+        for _, item in ipairs(active_hosts) do
+            total_h = total_h + host_h + 2
+            local sp_list = item.host.workspace and item.host.workspace.spaces or {}
+            total_h = total_h + #sp_list * (row_h + 4)
+        end
+        if #offline_hosts > 0 then
+            total_h = total_h + section_h + 6
+            if not s.offline_collapsed then
+                total_h = total_h + #offline_hosts * (host_h + 2)
+            end
+        end
+        if show_herdr then
+            total_h = total_h + section_h + 10
+            if not s.herdr_collapsed then
+                if #herdr_tree == 0 then
+                    total_h = total_h + herdr_row_h + 4
+                else
+                    for _, m in ipairs(herdr_tree) do
+                        for _, sp in ipairs(m.spaces) do
+                            total_h = total_h + host_h + 2
+                            local key = m.machine .. "/" .. sp.name
+                            if not (s.herdr_space_collapsed and s.herdr_space_collapsed[key]) then
+                                total_h = total_h + #sp.items * (herdr_row_h + 2)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        total_h = total_h + 12
         s.content_h = total_h
+
+        local function draw_host_header(entry, y)
+            local host = entry.host
+            local hhit = ui.hit("host_" .. host.id, list_r.x + 6, y, list_r.w - 12, host_h)
+            if hhit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+            if host.active then
+                d.rect(list_r.x + 6, y, list_r.w - 12, host_h, th.active_bg, 5)
+            elseif hhit.hovered then
+                d.rect(list_r.x + 6, y, list_r.w - 12, host_h, th.hover_bg, 5)
+            end
+            local dot_st = host.status == "connected" and "running"
+                or (host.status == "reconnecting" and "attention" or "exited")
+            T.status_dot(list_r.x + 16, y + math.floor(host_h / 2), 4, dot_st)
+            local hlabel = entry.label
+            if host.status ~= "connected" then hlabel = hlabel .. " (" .. tostring(host.status) .. ")" end
+            local right_pad = (host.id == "local") and 44 or 12
+            d.text(list_r.x + 26, y + 5, T.truncate(hlabel, list_r.w - 26 - right_pad), host.active and th.ink or th.muted)
+            if host.id == "local" then
+                local tag = "local"
+                local tw = d.measure_text(tag) + 8
+                d.rect(list_r.x + list_r.w - tw - 10, y + 4, tw, lh + 2, th.chip_bg or th.hover_bg, 4)
+                d.text(list_r.x + list_r.w - tw - 6, y + 5, tag, th.dim)
+            end
+            if hhit.hovered and host.error and host.error ~= "" then
+                s.host_error = host.error
+            end
+            if hhit.clicked and side2.hosts then
+                if host.status ~= "connected" and side2.hosts.reconnect then
+                    side2.hosts.reconnect(host.id)
+                end
+                if side2.hosts.select then side2.hosts.select(host.id) end
+            end
+            if hhit.right_clicked and side2.hosts then
+                local mx, my = ui.mouse()
+                local items = {}
+                if host.id ~= "local" then
+                    items[#items + 1] = {label = "Reconnect " .. entry.label, action = function() side2.hosts.reconnect(host.id) end}
+                    local meta = hosts_mod and hosts_mod.meta_for and hosts_mod.meta_for(host.id)
+                    if meta and hosts_mod.save_to_fleet then
+                        items[#items + 1] = {label = "Save to Fleet (Auto-Connect)", action = function()
+                            local copy = {}
+                            for k, v in pairs(meta) do copy[k] = v end
+                            copy.auto_connect = true
+                            hosts_mod.save_to_fleet(copy)
+                            if side2.hosts.reconnect then side2.hosts.reconnect(host.id) end
+                        end}
+                    end
+                    items[#items + 1] = {sep = true}
+                end
+                items[#items + 1] = {label = "Refresh Switchyard Hosts", action = function()
+                    if hosts_mod and hosts_mod.reload then hosts_mod.reload(nil, {force_switchyard = true}) end
+                end}
+                items[#items + 1] = {label = "Add Remote Host…", action = function()
+                    s.modal = {mode = "add_host", name_in = T.input_init(""), cwd_in = T.input_init("swatson@"), field = 1}
+                end}
+                if host.id ~= "local" then
+                    items[#items + 1] = {sep = true}
+                    items[#items + 1] = {label = "Remove Host", danger = true, action = function()
+                        if hosts_mod then hosts_mod.edit(host.id) end
+                    end}
+                end
+                T.open_menu(mx, my, items)
+            end
+            return y + host_h + 2
+        end
 
         T.scroll_area("spaces_scroll", s, list_r, total_h, function(scroll)
             local y = list_r.y + 6 - scroll
-            for _, host in ipairs(host_list) do
-                local hhit = ui.hit("host_" .. host.id, list_r.x + 6, y, list_r.w - 12, host_h)
-                if hhit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
-                if host.active then
-                    d.rect(list_r.x + 6, y, list_r.w - 12, host_h, 0x1a232cff, 5)
-                elseif hhit.hovered then
-                    d.rect(list_r.x + 6, y, list_r.w - 12, host_h, th.hover_bg, 5)
-                end
-                local dot_st = host.status == "connected" and "running"
-                    or (host.status == "reconnecting" and "attention" or "exited")
-                T.status_dot(list_r.x + 16, y + math.floor(host_h / 2), 4, dot_st)
-                local hlabel = host.label or host.id
-                if host.status ~= "connected" then hlabel = hlabel .. " (" .. tostring(host.status) .. ")" end
-                d.text(list_r.x + 26, y + 5, T.truncate(hlabel, list_r.w - 38), host.active and th.ink or th.muted)
-                if hhit.hovered and host.error and host.error ~= "" then
-                    s.host_error = host.error
-                end
-                if hhit.clicked and side2.hosts then
-                    if host.status ~= "connected" and side2.hosts.reconnect then
-                        side2.hosts.reconnect(host.id)
-                    end
-                    if side2.hosts.select then side2.hosts.select(host.id) end
-                end
-                if hhit.right_clicked and side2.hosts and host.id ~= "local" then
-                    local mx, my = ui.mouse()
-                    T.open_menu(mx, my, {
-                        {label = "Reconnect " .. (host.label or host.id), action = function() side2.hosts.reconnect(host.id) end},
-                        {sep = true},
-                        {label = "Remove Host", danger = true, action = function() ui.load("hosts.lua").edit(host.id) end},
-                    })
-                end
-                y = y + host_h + 2
+            for _, entry in ipairs(active_hosts) do
+                local host = entry.host
+                y = draw_host_header(entry, y)
 
                 local hws = host.workspace
                 if hws and hws.spaces then
@@ -215,7 +316,7 @@ return {
                         T.status_dot(box.x + 14, box.y + math.floor(lh / 2) + 5, 4, dot)
                         local idx_str = (host.active and i <= 9) and tostring(i) or ""
                         local name_max = box.w - 50
-                        d.text(box.x + 24, box.y + 5, T.truncate(sp.name, name_max), active and th.ink or 0xcbd5dcff)
+                        d.text(box.x + 24, box.y + 5, T.truncate(sp.name, name_max), active and th.ink or (th.text or th.ink))
                         if running > 0 then
                             local badge = tostring(running)
                             local bw = d.measure_text(badge) + 10
@@ -227,7 +328,7 @@ return {
                         local sub = T.short_path(sp.cwd)
                         d.text(box.x + 24, box.y + lh + 7, T.truncate(sub, box.w - 30), th.dim)
 
-                        if hit.clicked then
+                        local function select_space()
                             if not host.active and side2.hosts and side2.hosts.select then
                                 side2.hosts.select(host.id)
                             end
@@ -241,6 +342,10 @@ return {
                                 end
                             end
                         end
+                        if y + row_h >= list_r.y and y <= list_r.y + list_r.h then
+                            register_hint(box, entry.label .. "/" .. sp.name, select_space)
+                        end
+                        if hit.clicked then select_space() end
                         if hit.right_clicked then
                             local mx, my = ui.mouse()
                             T.open_menu(mx, my, {
@@ -281,27 +386,171 @@ return {
                     end
                 end
             end
+
+            -- Switchyard-discovered hosts (collapsed by default so offline hosts stay tidy)
+            if #offline_hosts > 0 then
+                y = y + 4
+                d.rect(list_r.x + 8, y, list_r.w - 16, 1, th.divider)
+                y = y + 4
+                local ohit = ui.hit("offline_hosts_hdr", list_r.x + 6, y, list_r.w - 12, section_h)
+                if ohit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+                local arrow = s.offline_collapsed and "▸ " or "▾ "
+                d.text(list_r.x + 10, y + 4, arrow .. "FLEET (" .. tostring(#offline_hosts) .. ")", th.muted)
+                if ohit.clicked then s.offline_collapsed = not s.offline_collapsed end
+                y = y + section_h
+                if not s.offline_collapsed then
+                    for _, entry in ipairs(offline_hosts) do
+                        y = draw_host_header(entry, y)
+                    end
+                end
+            end
+
+            -- Collapsible Herdr live migration bridge section
+            if show_herdr then
+                y = y + 6
+                d.rect(list_r.x + 8, y, list_r.w - 16, 1, th.divider)
+                y = y + 4
+                local hdr_hit = ui.hit("herdr_sec_hdr", list_r.x + 6, y, list_r.w - 56, section_h)
+                if hdr_hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+                local arrow = s.herdr_collapsed and "▸ " or "▾ "
+                d.text(list_r.x + 10, y + 4, arrow .. "HERDR (" .. tostring(herdr_total) .. ")", th.muted)
+                if hdr_hit.clicked then s.herdr_collapsed = not s.herdr_collapsed end
+
+                local ref_btn = T.button("herdr_refresh_btn",
+                    {x = list_r.x + list_r.w - 48, y = y + 2, w = 20, h = section_h - 4}, "↻",
+                    {fg = th.muted, hover_bg = th.hover_bg})
+                if ref_btn.clicked then
+                    herdr_mod.invalidate_cache()
+                    herdr_mod.cached_list(0)
+                end
+                local pick_btn = T.button("herdr_picker_btn",
+                    {x = list_r.x + list_r.w - 26, y = y + 2, w = 20, h = section_h - 4}, "+",
+                    {fg = th.accent, hover_bg = th.hover_bg})
+                if pick_btn.clicked and side2.commands then
+                    side2.commands.run("herdr.picker")
+                end
+                y = y + section_h
+
+                if not s.herdr_collapsed then
+                    if #herdr_tree == 0 then
+                        local msg = (herdr_snap and herdr_snap.error) or "No live herdr sessions"
+                        d.text(list_r.x + 14, y + 3, T.truncate(msg, list_r.w - 24), th.dim)
+                        y = y + herdr_row_h + 2
+                    else
+                        s.herdr_space_collapsed = s.herdr_space_collapsed or {}
+                        for _, m in ipairs(herdr_tree) do
+                            for _, sp in ipairs(m.spaces) do
+                                local skey = m.machine .. "/" .. sp.name
+                                local collapsed = s.herdr_space_collapsed[skey] == true
+                                local sh = ui.hit("herdr_sp_" .. skey, list_r.x + 6, y, list_r.w - 12, host_h)
+                                if sh.hovered then
+                                    if ui.set_cursor then ui.set_cursor("pointer") end
+                                    d.rect(list_r.x + 6, y, list_r.w - 12, host_h, th.hover_bg, 4)
+                                end
+                                T.status_dot(list_r.x + 15, y + math.floor(host_h / 2), 3.5, sp.dot)
+                                local prefix = collapsed and "▸ " or "▾ "
+                                local glabel = prefix .. m.machine .. " / " .. sp.name
+                                d.text(list_r.x + 24, y + 5, T.truncate(glabel, list_r.w - 50), th.muted)
+                                local cnt = tostring(#sp.items)
+                                d.text(list_r.x + list_r.w - d.measure_text(cnt) - 12, y + 5, cnt, th.dim)
+                                if sh.clicked then s.herdr_space_collapsed[skey] = not collapsed end
+                                y = y + host_h + 2
+
+                                if not collapsed then
+                                    for _, item in ipairs(sp.items) do
+                                        local box = {x = list_r.x + 12, y = y, w = list_r.w - 20, h = herdr_row_h}
+                                        local ihit = ui.hit("herdr_it_" .. item.address, box.x, box.y, box.w, box.h)
+                                        local attached_tab = herdr_mod.find_attached_tab(item.address, ws_state)
+                                        if ihit.hovered then
+                                            if ui.set_cursor then ui.set_cursor("pointer") end
+                                            d.rect(box.x, box.y, box.w, box.h, th.hover_bg, 4)
+                                        elseif attached_tab then
+                                            d.rect(box.x, box.y, box.w, box.h, th.row_alt or th.chip_bg or th.hover_bg, 4)
+                                        end
+                                        T.status_dot(box.x + 10, box.y + math.floor(herdr_row_h / 2), 3, herdr_mod.status_dot(item))
+                                        local label = (item.tab_name ~= "" and item.tab_name)
+                                            or (item.name ~= "" and item.name)
+                                            or item.short_id
+                                        local badge = (item.agent ~= "" and item.agent ~= "shell") and item.agent or ""
+                                        if attached_tab then badge = badge ~= "" and (badge .. " · open") or "open" end
+                                        local bw = badge ~= "" and (d.measure_text(badge) + 8) or 0
+                                        d.text(box.x + 20, box.y + 4, T.truncate(label, box.w - 24 - bw), attached_tab and th.ink or (th.text or th.ink))
+                                        if badge ~= "" then
+                                            d.text(box.x + box.w - bw + 2, box.y + 4, badge, attached_tab and th.accent or th.dim)
+                                        end
+                                        local function open_herdr()
+                                            herdr_mod.attach_or_focus(item)
+                                        end
+                                        if y + herdr_row_h >= list_r.y and y <= list_r.y + list_r.h then
+                                            register_hint(box, "hc:" .. label, open_herdr)
+                                        end
+                                        if ihit.clicked then open_herdr() end
+                                        if ihit.right_clicked then
+                                            local mx, my = ui.mouse()
+                                            T.open_menu(mx, my, {
+                                                {label = attached_tab and "Focus Attached Tab" or "Attach Live Tab", action = function()
+                                                    herdr_mod.attach_or_focus(item)
+                                                end},
+                                                {label = "Attach in Split", action = function()
+                                                    local ws = spaces.state()
+                                                    local active_tab
+                                                    for _, sp_cur in ipairs(ws.spaces or {}) do
+                                                        if sp_cur.id == ws.active_space_id then
+                                                            for _, tb in ipairs(ws.tabs or {}) do
+                                                                if tb.id == sp_cur.active_tab_id then active_tab = tb; break end
+                                                            end
+                                                            break
+                                                        end
+                                                    end
+                                                    herdr_mod.attach_split(item, active_tab)
+                                                end},
+                                                {sep = true},
+                                                {label = "Graduate to Native SIDE2", action = function()
+                                                    herdr_mod.graduate_to_native(item)
+                                                end},
+                                            })
+                                        end
+                                        y = y + herdr_row_h + 2
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
         end)
 
-        -- Bottom rail controls: Files toggle & New Space
+        -- Bottom rail controls: Files, Grid, Active Agents
         local fy = r.y + r.h - footer_h
         d.rect(r.x, fy, r.w - 1, footer_h, th.rail_bg)
         d.rect(r.x, fy, r.w - 1, 1, th.divider)
-        local cols = T.row({x = r.x + 6, y = fy + 4, w = r.w - 13, h = footer_h - 8}, {{flex = 1}, {flex = 1}}, {gap = 6})
+        local cols = T.row({x = r.x + 6, y = fy + 4, w = r.w - 13, h = footer_h - 8}, {{flex = 1}, {flex = 1}, {flex = 1}}, {gap = 4})
+        local btn_bg = th.chip_bg or th.hover_bg
         local files_btn = T.button("toggle_explorer", cols[1], "Files", {
             active = s.explorer_open,
-            bg = 0x1a222aff,
+            bg = btn_bg,
             fg = s.explorer_open and th.accent or th.muted,
         })
         if files_btn.clicked then
             side2.commands.run("view.explorer_toggle")
         end
         local ov_btn = T.button("open_overview", cols[2], "Grid", {
-            bg = 0x1a222aff,
+            bg = btn_bg,
             fg = th.muted,
         })
         if ov_btn.clicked then
             side2.commands.run("view.overview_toggle")
+        end
+        local act_btn = T.button("open_active_agents", cols[3], "Active", {
+            bg = btn_bg,
+            fg = th.muted,
+        })
+        if act_btn.clicked and side2.commands then
+            if side2.commands.get and side2.commands.get("view.active_agents_toggle") then
+                side2.commands.run("view.active_agents_toggle")
+            else
+                side2.commands.run("view.inbox_toggle")
+            end
         end
     end,
 
@@ -310,7 +559,7 @@ return {
         if not s.modal then return end
         local th = T.theme
         local _, lh = d.measure_text("M")
-        d.rect(0, 0, w, h, 0x060a0ecc)
+        d.rect(0, 0, w, h, th.overlay or 0x060a0ecc)
         local mw = math.min(440, w - 40)
         local two_fields = s.modal.mode == "new" or s.modal.mode == "add_host"
         local mh = two_fields and (lh * 6 + 76) or (lh * 4 + 54)
