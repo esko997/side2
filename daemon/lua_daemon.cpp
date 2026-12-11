@@ -1,9 +1,18 @@
 #include "daemon/lua_daemon.hpp"
 #include <iostream>
+#include <cmath>
 #include <lua.hpp>
 #include <map>
 namespace side2 {
 namespace {
+HighlightKind color(const std::string &name) {
+  using K = HighlightKind;
+  static const std::map<std::string, K> colors{
+      {"keyword", K::Keyword}, {"type", K::Type}, {"function", K::Function},
+      {"string", K::String}, {"comment", K::Comment}, {"number", K::Number},
+      {"operator", K::Operator}, {"property", K::Property}, {"constant", K::Constant}};
+  return colors.at(name);
+}
 void lua_budget_hook(lua_State *l, lua_Debug *) {
   luaL_error(l, "Lua instruction budget exceeded");
 }
@@ -85,6 +94,8 @@ struct DaemonLua::Vm {
   };
   std::map<std::string, Handler> tools, resources;
   std::map<std::string, std::vector<int>> listeners;
+  struct Highlighter { int handler; NodeColors nodes; };
+  std::map<std::string, Highlighter> syntax;
   explicit Vm(Access a) : access(std::move(a)) {
     if (!l)
       throw std::bad_alloc();
@@ -94,6 +105,9 @@ struct DaemonLua::Vm {
     bind("register_tool");
     bind("register_resource");
     lua_setfield(l, -2, "mcp");
+    lua_newtable(l);
+    bind("register_highlighter");
+    lua_setfield(l, -2, "syntax");
     bind("on");
     for (auto name :
          {"buffers", "proposals", "diagnostics", "terminals", "prompts"})
@@ -115,7 +129,22 @@ struct DaemonLua::Vm {
       if (op == "on" || op.starts_with("register_")) {
         if (!lua_isfunction(l, 2))
           throw std::runtime_error("expected a handler");
-        if (op == "on") {
+        if (op == "register_highlighter") {
+          auto spec = read(l, 1, budget);
+          auto extensions = spec.at("extensions").get<std::vector<std::string>>();
+          NodeColors nodes;
+          if (spec.contains("nodes"))
+            for (const auto &[name, value] : spec.at("nodes").items())
+              nodes.emplace(name, color(value.get<std::string>()));
+          for (auto ext : extensions) {
+            if (ext.starts_with('.')) ext.erase(0, 1);
+            if (ext.empty() || ext.size() > 64 || v.syntax.size() >= 256 ||
+                v.syntax.contains(ext))
+              throw std::runtime_error("invalid or duplicate syntax extension");
+            lua_pushvalue(l, 2);
+            v.syntax.emplace(ext, Highlighter{luaL_ref(l, LUA_REGISTRYINDEX), nodes});
+          }
+        } else if (op == "on") {
           auto name = luaL_checkstring(l, 1);
           auto &refs = v.listeners[name];
           if (refs.size() >= 64)
@@ -170,7 +199,39 @@ struct DaemonLua::Vm {
 };
 DaemonLua::DaemonLua(std::string path, Access a)
     : path(std::move(path)), access(std::move(a)), vm(nullptr) {}
-DaemonLua::~DaemonLua() = default;
+// The daemon dispatches Lua and buffer RPCs on the same event-loop thread.
+thread_local DaemonLua::Vm *DaemonLua::active = nullptr;
+DaemonLua::~DaemonLua() {
+  if (active == vm.get()) active = nullptr;
+}
+
+const DaemonLua::NodeColors *DaemonLua::syntax_nodes(const std::string &ext) {
+  if (!active) return nullptr;
+  auto it = active->syntax.find(ext);
+  return it == active->syntax.end() ? nullptr : &it->second.nodes;
+}
+
+void DaemonLua::color_text(const std::string &ext, std::string_view text,
+                           uint32_t offset, std::vector<HighlightSpan> &out) {
+  if (text.empty()) return;
+  const auto spans = active->invoke(active->syntax.at(ext).handler, std::string(text));
+  size_t previous = 0;
+  for (const auto &span : spans) {
+    // Lua string.find uses one-based, inclusive byte offsets.
+    double a = span.at(0).get<double>(), b = span.at(1).get<double>();
+    if (!(a > previous && a <= b && b <= text.size() &&
+          a == std::floor(a) && b == std::floor(b)))
+      throw std::runtime_error("invalid syntax span");
+    auto boundary = [&](size_t i) {
+      return i == text.size() || (uint8_t(text[i]) & 0xc0) != 0x80;
+    };
+    if (!boundary(size_t(a) - 1) || !boundary(size_t(b)))
+      throw std::runtime_error("syntax span splits a UTF-8 character");
+    previous = size_t(b);
+    out.push_back({offset + uint32_t(a - 1), offset + uint32_t(b),
+                   color(span.at(2).get<std::string>())});
+  }
+}
 void DaemonLua::reload() {
   auto candidate = std::make_unique<Vm>(access);
   auto l = candidate->l;
@@ -184,6 +245,7 @@ void DaemonLua::reload() {
     throw std::runtime_error(lua_tostring(l, -1) ? lua_tostring(l, -1)
                                                  : "failed to load daemon UI");
   vm = std::move(candidate);
+  active = vm.get();
 }
 Json DaemonLua::list(bool resources) const {
   auto out = Json::array();

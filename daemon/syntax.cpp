@@ -1,4 +1,6 @@
 #include "daemon/syntax.hpp"
+#include "daemon/lua_daemon.hpp"
+#include <iostream>
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -20,7 +22,7 @@ const TSLanguage *detect(const std::string &path) {
     return tree_sitter_lua();
   if (ext == ".json")
     return tree_sitter_json();
-  if (ext == ".md")
+  if (ext == ".md" || ext == ".markdown" || ext == ".mdown")
     return tree_sitter_markdown();
   if (ext == ".sh" || ext == ".bash")
     return tree_sitter_bash();
@@ -145,6 +147,48 @@ BufferHighlights Syntax::highlights(const BufferSnapshot &b, uint32_t first,
   BufferHighlights out{b.buffer_id, b.buffer_rev, {}};
   if (!count)
     return out;
+  auto extension = std::filesystem::path(b.path).extension().string();
+  if (!extension.empty()) extension.erase(0, 1);
+  if (auto nodes = DaemonLua::syntax_nodes(extension)) {
+    auto text = std::string_view(b.text);
+    auto after_lines = [&](size_t pos, uint32_t lines) {
+      while (lines-- && pos < text.size()) {
+        auto nl = text.find('\n', pos);
+        pos = nl == text.npos ? text.size() : nl + 1;
+      }
+      return pos;
+    };
+    size_t pos = after_lines(0, first), end = after_lines(pos, count);
+    if (pos == end) return out;
+    // Oversized noninteractive requests use the bounded native lexer below.
+    if (end - pos <= 256 * 1024) {
+      // Tree-sitter supplies multiline structure even when a viewport begins
+      // halfway through a block. Lua colors the intervening text.
+      std::vector<HighlightSpan> blocks;
+      if (tree && !nodes->empty()) {
+        walk(ts_tree_root_node(tree), [&](TSNode n) {
+          auto a = ts_node_start_byte(n), b = ts_node_end_byte(n);
+          if (a >= end || b <= pos || a == b) return false;
+          auto it = nodes->find(ts_node_type(n));
+          if (it == nodes->end()) return true;
+          blocks.push_back({std::max(a, uint32_t(pos)), std::min(b, uint32_t(end)), it->second});
+          return false;
+        });
+      }
+      try {
+        for (const auto &block : blocks) {
+          DaemonLua::color_text(extension, text.substr(pos, block.start_byte-pos), pos, out.spans);
+          out.spans.push_back(block);
+          pos = block.end_byte;
+        }
+        DaemonLua::color_text(extension, text.substr(pos, end-pos), pos, out.spans);
+        return out;
+      } catch (const std::exception &e) {
+        std::cerr << "syntax highlighter ." << extension << ": " << e.what() << '\n';
+        out.spans.clear();
+      }
+    }
+  }
   if (!tree) {
     // Fast viewport-bounded fallback lexer for languages without a compiled grammar
     // (Python, Rust, TypeScript/JS, Go, Kotlin, Java, YAML, TOML, CMake, GLSL, etc.)

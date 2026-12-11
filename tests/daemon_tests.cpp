@@ -29,6 +29,7 @@ void check(bool b, const char *msg) {
 }
 struct Fixture {
   std::string root, socket, daemon;
+  std::string script;
   bool use_holders{false};
   pid_t pid{-1};
   explicit Fixture(std::string exe, bool holders = false)
@@ -50,6 +51,7 @@ struct Fixture {
     sys_check(pid >= 0, "fork daemon");
     if (pid == 0) {
       prctl(PR_SET_PDEATHSIG, SIGTERM);
+      if (!script.empty()) setenv("SIDE2_DAEMON_LUA", script.c_str(), 1);
       if (use_holders) {
         execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
               "--state-dir", (root + "/state").c_str(), "--holders", nullptr);
@@ -417,6 +419,28 @@ void search(Fixture &f) {
 void syntax(Fixture &f) {
   Client c(f.socket);
   using K = HighlightKind;
+  {
+    std::string path = f.root + "/notes.md";
+    std::string text = "# Title\n> - `x` **bold** *em* [doc](path)\n```cpp\ncode\n```\n";
+    std::ofstream(path) << text;
+    auto id = c.call<BufferSnapshot>(BufferOpen{path}).buffer_id;
+    auto spans = c.call<BufferHighlights>(BufferHighlightsRead{id, 0, 5}).spans;
+    auto contains = [&](std::string_view token, K kind) {
+      auto offset = text.find(token);
+      for (auto span : spans)
+        if (span.kind == kind && span.start_byte <= offset &&
+            span.end_byte >= offset + token.size()) return true;
+      return false;
+    };
+    check(contains("# Title", K::Function) && contains(">", K::Comment) &&
+          contains("- ", K::Operator) && contains("`x`", K::String) &&
+          contains("**bold**", K::Keyword) && contains("*em*", K::Type) &&
+          contains("[doc](path)", K::Property), "Markdown block and inline styles");
+    auto inside = c.call<BufferHighlights>(BufferHighlightsRead{id, 3, 1}).spans;
+    check(inside.size() == 1 && inside[0].kind == K::String &&
+          text.substr(inside[0].start_byte, inside[0].end_byte-inside[0].start_byte) == "code\n",
+          "fence still colors viewport starting inside a code block");
+  }
   for (bool lua : {false, true}) {
     std::string path = f.root + (lua ? "/a.lua" : "/a.cpp");
     std::string src =
@@ -461,6 +485,30 @@ void syntax(Fixture &f) {
     src = b.text;
     verify(b.buffer_rev, "three");
   }
+  // Restart only this fixture with a user script. Reload the same open buffer.
+  f.stop();
+  const auto script = f.root + "/syntax.lua";
+  auto write_plugin = [&](std::string kind) {
+    std::ofstream(script) << "side2.syntax.register_highlighter({extensions={'demo'}}, "
+                             "function(text) return {{1,#text,'" << kind << "'}} end)";
+  };
+  write_plugin("number");
+  f.script = script;
+  f.start();
+  Client plugin(f.socket);
+  auto path = f.root + "/value.demo";
+  std::ofstream(path) << "42";
+  auto id = plugin.call<BufferSnapshot>(BufferOpen{path}).buffer_id;
+  auto style = [&] {
+    return plugin.call<BufferHighlights>(BufferHighlightsRead{id, 0, 1}).spans.at(0).kind;
+  };
+  check(style() == K::Number, "custom extension");
+  write_plugin("property");
+  plugin.call<Ack>(DaemonReload{});
+  check(style() == K::Property, "daemon reload replaces highlighter for open buffer");
+  std::ofstream(script) << "!";
+  check(std::holds_alternative<ErrorResponse>(plugin.request(DaemonReload{})) &&
+        style() == K::Property, "failed reload preserves highlighter");
 }
 void undo_redo(Fixture &f) {
   BufferId id;
@@ -878,6 +926,17 @@ void agent_status(Fixture &f) {
     tr.observe_screen({"Tool call: bash", "Do you want to proceed? [Y/n]"});
     check(tr.status().state == AgentState::Blocked,
           "visible approval prompt beats hook working");
+
+    for (auto harness : {"claude", "agy"}) {
+      AgentStatusTracker footer(SessionId{8});
+      footer.set_identity(harness, "footer-test");
+      footer.apply_report({SessionId{8}, AgentState::Idle, "hook", "", harness,
+                           "footer-test", 1});
+      footer.observe_screen({"Allow once", "esc to cancel  accept-edits · ..."});
+      check(footer.status().state == AgentState::Blocked, "real approval with footer");
+      footer.observe_screen({"esc to cancel  accept-edits · ..."});
+      check(footer.status().state == AgentState::Idle, "footer releases old blocked state");
+    }
 
     // Explicit OSC 7501 with monotonic seq beats all
     Osc7501Scanner scan;
