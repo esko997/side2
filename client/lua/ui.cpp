@@ -101,6 +101,9 @@ enum Op {
   ClipSet,
   CopySel,
   PasteClip,
+  CutSel,
+  SelectAll,
+  LineNumbers,
   SetCursor,
   ZoomFont,
   FontSize,
@@ -1205,6 +1208,20 @@ int binding(lua_State *l) {
     case PasteClip:
       lua_pushboolean(l, u.panes->paste_clipboard());
       return 1;
+    case CutSel:
+      lua_pushboolean(l, u.panes->cut_selection());
+      return 1;
+    case SelectAll:
+      lua_pushboolean(l, u.panes->select_all());
+      return 1;
+    case LineNumbers:
+      // side2.editor.line_numbers() -> bool; line_numbers(bool) sets & returns it.
+      if (lua_gettop(l) >= 1 && !lua_isnil(l, 1)) {
+        Panes::line_numbers = lua_toboolean(l, 1);
+        u.windows.invalidate();
+      }
+      lua_pushboolean(l, Panes::line_numbers);
+      return 1;
     case SetCursor:
       u.cursor_shape = str(l, 1);
       return 0;
@@ -1811,6 +1828,9 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"open", OpenFile},
          {"save", SaveFile},
          {"copy", CopySel},
+         {"cut", CutSel},
+         {"select_all", SelectAll},
+         {"line_numbers", LineNumbers},
          {"paste", PasteClip}});
   table(L, this, "window",
         {{"open", WinOpen},
