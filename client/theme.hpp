@@ -38,6 +38,7 @@ struct ThemePalette {
   Tint gutter_separator = 0x26313bff;
   Tint gutter_fg = 0x56646fff;
   Tint gutter_current = 0xc8d3dcff; // number of the cursor line
+  float min_contrast = 4.0f;        // WCAG terminal fg/bg contrast floor (0 = off)
   bool dark = true;
   std::string name = "slate-cyan";
 };

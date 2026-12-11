@@ -81,8 +81,12 @@ struct Glyph {
 };
 } // namespace
 
-std::vector<FontFamily> list_font_families() {
+std::vector<FontFamily> list_font_families(bool reload) {
   static std::vector<FontFamily> cached;
+  if (reload) {
+    FcInitReinitialize();
+    cached.clear();
+  }
   if (!cached.empty())
     return cached;
   std::map<std::string, bool> by_name;

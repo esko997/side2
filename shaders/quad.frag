@@ -15,7 +15,9 @@ void main() {
     float r=clamp(radius,0.0,min(size.x,size.y)*0.5);
     vec2 d=abs(pos-size*0.5)-size*0.5+r;
     float dist=length(max(d,0))+min(max(d.x,d.y),0)-r;
-    float alpha=radius<0 ? texture(atlas,uv).r : clamp(0.5-dist,0,1);
+    float alpha=radius<0 ? texture(atlas,uv).r
+              : (radius==0.0 && kind==0u) ? 1.0
+              : clamp(0.5-dist,0,1);
     if(kind==1) tint=mix(secondary,color,clamp(-dist-stroke+0.5,0,1));
     if(kind==2 || kind==3) tint=mix(color,secondary,kind==2 ? pos.y/size.y : pos.x/size.x);
     if(kind==4) alpha=1.0-smoothstep(-2*stroke,0,dist);

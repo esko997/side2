@@ -25,6 +25,8 @@ local BEHAVIOR = {
         title = "Open agents in Chat view", desc = "Claude, Codex and Antigravity panes open in the chat view (Alt+V toggles)."},
     {key = "sync_config_across_hosts", kind = "bool", default = true,
         title = "Sync config across hosts", desc = "Propagate keybinds, themes, preferences and fleet.lua to online hosts (fonts stay per-machine)."},
+    {key = "terminal_min_contrast", kind = "float", default = 4.0, steps = {0, 3.0, 4.0, 5.5, 7.0},
+        title = "Terminal minimum contrast", desc = "Boost low-contrast terminal text so light & dark themes stay readable (WCAG ratio)."},
 }
 local BEHAVIOR_BY_KEY = {}
 for _, b in ipairs(BEHAVIOR) do BEHAVIOR_BY_KEY[b.key] = b end
@@ -43,16 +45,23 @@ local function coerce(b, v)
     end
     v = tonumber(v)
     if not v then return nil end
+    if b.kind == "float" then
+        local c = math.max(0.0, math.min(21.0, v))
+        return math.floor(c * 10 + 0.5) / 10
+    end
     return math.max(20, math.min(1000, math.floor(v + 0.5)))
 end
 
--- Push settings that need a native call (space chord timing) to C++.
+-- Push settings that need a native call (space chord timing, min contrast) to C++.
 local function apply_behavior()
     if side2.system and type(side2.system.set_space_chord) == "function" then
         pcall(side2.system.set_space_chord, {
             threshold_ms = live.space_chord_ms,
             instant_prefix = live.space_chord_instant and true or false,
         })
+    end
+    if side2.system and type(side2.system.set_min_contrast) == "function" then
+        pcall(side2.system.set_min_contrast, live.terminal_min_contrast or 0)
     end
 end
 
@@ -75,8 +84,13 @@ local function format_preferences()
     for _, b in ipairs(BEHAVIOR) do
         local v = live[b.key]
         if v == nil then v = b.default end
-        rows[#rows + 1] = b.kind == "bool" and ("    %s = %s,"):format(b.key, v and "true" or "false")
-            or ("    %s = %d,"):format(b.key, v)
+        if b.kind == "bool" then
+            rows[#rows + 1] = ("    %s = %s,"):format(b.key, v and "true" or "false")
+        elseif b.kind == "float" then
+            rows[#rows + 1] = ("    %s = %.1f,"):format(b.key, v)
+        else
+            rows[#rows + 1] = ("    %s = %d,"):format(b.key, v)
+        end
     end
     rows[#rows + 1] = "}"
     return table.concat(rows, "\n") .. "\n"
@@ -101,8 +115,13 @@ local function save_settings(opts)
     for _, b in ipairs(BEHAVIOR) do
         local v = live[b.key]
         if v == nil then v = b.default end
-        rows[#rows + 1] = b.kind == "bool" and ("    %s = %s,"):format(b.key, v and "true" or "false")
-            or ("    %s = %d,"):format(b.key, v)
+        if b.kind == "bool" then
+            rows[#rows + 1] = ("    %s = %s,"):format(b.key, v and "true" or "false")
+        elseif b.kind == "float" then
+            rows[#rows + 1] = ("    %s = %.1f,"):format(b.key, v)
+        else
+            rows[#rows + 1] = ("    %s = %d,"):format(b.key, v)
+        end
     end
     rows[#rows + 1] = "}"
     pcall(side2.system.config_write, "settings.lua", table.concat(rows, "\n") .. "\n")
@@ -176,6 +195,26 @@ local function load_settings()
             end,
         })
     end
+    if side2.commands and side2.commands.register and not (side2.commands.get and side2.commands.get("settings.refresh_fonts")) then
+        side2.commands.register("settings.refresh_fonts", {
+            title = "Refresh Installed Fonts",
+            category = "Settings",
+            run = function()
+                local st = ui.state("settings")
+                if side2.system and side2.system.list_fonts then
+                    local list = side2.system.list_fonts(true) or {}
+                    if st then
+                        st.fonts = list
+                        st.fonts_reload = nil
+                        if st.scroll_fonts then st.scroll_fonts.scroll = 0 end
+                        st.notice = ("Reloaded %d installed fonts"):format(#list)
+                    end
+                    return true
+                end
+                return false
+            end,
+        })
+    end
     local th = themes()
     if th then
         th.rescan()
@@ -186,15 +225,15 @@ local function load_settings()
 end
 
 local save_gen = 0
-local function schedule_save()
+local function schedule_save(opts)
     save_gen = save_gen + 1
     local gen = save_gen
     if side2.ui and side2.ui.after then
         side2.ui.after(350, function() -- milliseconds
-            if gen == save_gen then save_settings({fonts_only = true}) end
+            if gen == save_gen then save_settings(opts) end
         end)
     else
-        save_settings({fonts_only = true})
+        save_settings(opts)
     end
 end
 
@@ -215,15 +254,7 @@ local function apply_font(patch)
     local cur = side2.system.get_font()
     for k, v in pairs(patch) do cur[k] = v end
     side2.system.set_font(cur)
-    save_gen = save_gen + 1
-    local gen = save_gen
-    if side2.ui and side2.ui.after then
-        side2.ui.after(350, function() -- milliseconds
-            if gen == save_gen then save_settings({fonts_only = true}) end
-        end)
-    else
-        save_settings({fonts_only = true})
-    end
+    schedule_save({fonts_only = true})
 end
 
 -- Theme picker: grid of cards showing each theme's chrome, syntax and ANSI
@@ -328,44 +359,58 @@ end
 local function draw_behavior(s, d, body, lh)
     local th = T.theme
     local row_h = lh * 2 + 22
-    local y = body.y
+    local head_h = lh + 8
     s.behavior_rects = {}
-    d.text(body.x, y, "Behavior", th.muted)
-    y = y + lh + 8
-    for i, b in ipairs(BEHAVIOR) do
-        local r = {x = body.x, y = y, w = body.w, h = row_h}
-        if i % 2 == 0 then d.rect(r.x, r.y, r.w, r.h, th.row_alt, 6) end
-        d.text(r.x + 12, r.y + 8, b.title, th.ink)
-        local ctl_w = b.kind == "bool" and 90 or (#b.steps * 54 + 30)
-        d.text(r.x + 12, r.y + 12 + lh, T.truncate(b.desc, r.w - ctl_w - 24), th.dim)
-        local v = live[b.key]
-        if b.kind == "bool" then
-            local sw = {x = r.x + r.w - 62, y = r.y + math.floor((row_h - 22) / 2), w = 46, h = 22}
-            s.behavior_rects[b.key] = sw
-            if draw_switch(d, "beh_" .. b.key, sw, v).clicked then
-                set_behavior(b.key, not v)
-                s.notice = ("%s: %s"):format(b.title, (not v) and "on" or "off")
-            end
-        else
-            local bw, gap = 50, 4
-            local x0 = r.x + r.w - (#b.steps * (bw + gap)) - 12
-            for j, step in ipairs(b.steps) do
-                local br = {x = x0 + (j - 1) * (bw + gap), y = r.y + math.floor((row_h - lh - 10) / 2), w = bw, h = lh + 10}
-                s.behavior_rects[b.key .. "_" .. step] = br
-                local active = v == step
-                if T.button("beh_" .. b.key .. "_" .. step, br, tostring(step), {
-                    active = active, bg = th.input_bg, fg = active and th.accent or th.muted,
-                }).clicked then
-                    set_behavior(b.key, step)
-                    s.notice = ("%s: %d ms"):format(b.title, step)
+    d.text(body.x, body.y, "Behavior", th.muted)
+    local list_r = {x = body.x, y = body.y + head_h, w = body.w, h = math.max(60, body.h - head_h)}
+    s.beh_list_r = list_r
+    s.scroll_beh = s.scroll_beh or {scroll = 0}
+    local has_chord = side2.system and side2.system.set_space_chord
+    s.beh_content_h = #BEHAVIOR * (row_h + 4) + (has_chord and 8 or (lh + 16))
+    T.scroll_area("set_beh_scroll", s.scroll_beh, list_r, s.beh_content_h, function(scroll)
+        local y = list_r.y - scroll
+        for i, b in ipairs(BEHAVIOR) do
+            local r = {x = list_r.x, y = y, w = list_r.w - 8, h = row_h}
+            if r.y + r.h >= list_r.y and r.y <= list_r.y + list_r.h then
+                if i % 2 == 0 then d.rect(r.x, r.y, r.w, r.h, th.row_alt, 6) end
+                d.text(r.x + 12, r.y + 8, b.title, th.ink)
+                local ctl_w = b.kind == "bool" and 90 or (#b.steps * 50 + 30)
+                d.text(r.x + 12, r.y + 12 + lh, T.truncate(b.desc, math.max(40, r.w - ctl_w - 24)), th.dim)
+                local v = live[b.key]
+                if b.kind == "bool" then
+                    local sw = {x = r.x + r.w - 62, y = r.y + math.floor((row_h - 22) / 2), w = 46, h = 22}
+                    s.behavior_rects[b.key] = sw
+                    if draw_switch(d, "beh_" .. b.key, sw, v).clicked then
+                        set_behavior(b.key, not v)
+                        s.notice = ("%s: %s"):format(b.title, (not v) and "on" or "off")
+                    end
+                else
+                    local bw, gap = 46, 4
+                    local x0 = r.x + r.w - (#b.steps * (bw + gap)) - 12
+                    for j, step in ipairs(b.steps) do
+                        local br = {x = x0 + (j - 1) * (bw + gap), y = r.y + math.floor((row_h - lh - 10) / 2), w = bw, h = lh + 10}
+                        s.behavior_rects[b.key .. "_" .. step] = br
+                        local active = b.kind == "float" and math.abs((v or 0) - step) < 0.05 or (v == step)
+                        local lbl = (b.kind == "float") and (step == 0 and "Off" or ("%.1f"):format(step)) or tostring(step)
+                        if T.button("beh_" .. b.key .. "_" .. j, br, lbl, {
+                            active = active, bg = th.input_bg, fg = active and th.accent or th.muted,
+                        }).clicked then
+                            set_behavior(b.key, step)
+                            if b.kind == "float" then
+                                s.notice = ("%s: %s"):format(b.title, step == 0 and "off" or ("%.1f:1"):format(step))
+                            else
+                                s.notice = ("%s: %d ms"):format(b.title, step)
+                            end
+                        end
+                    end
                 end
             end
+            y = y + row_h + 4
         end
-        y = y + row_h + 4
-    end
-    if not (side2.system and side2.system.set_space_chord) then
-        d.text(body.x + 12, y + 4, "Space chord timing applies once the client exposes side2.system.set_space_chord.", th.dim)
-    end
+        if not has_chord then
+            d.text(list_r.x + 12, y + 4, "Space chord timing applies once the client exposes side2.system.set_space_chord.", th.dim)
+        end
+    end)
 end
 
 return {
@@ -378,12 +423,21 @@ return {
     get_behavior = function(key) return live[key] end,
     apply_behavior = apply_behavior,
 
-    -- Ctrl+Shift+R: re-read ~/.config/side2/themes and re-apply the current theme.
+    -- Ctrl+Shift+R: re-read ~/.config/side2/themes, re-apply theme, and rescan installed fonts.
     on_reload = function(s)
         local th = themes()
         if th then
             th.reload()
             th.register_commands(side2.commands)
+        end
+        if s then
+            if s.open and side2.system and side2.system.list_fonts then
+                s.fonts = side2.system.list_fonts(true) or {}
+                s.fonts_reload = nil
+            else
+                s.fonts = nil
+                s.fonts_reload = true
+            end
         end
     end,
 
@@ -391,12 +445,14 @@ return {
         s.open = false
         s.tab = "fonts" -- "fonts" | "keybinds" | "behavior"
         s.fonts = nil
+        s.fonts_reload = nil
         s.font_target = "code" -- "code" | "ui"
         s.mono_only = true
         s.font_query = T.input_init("")
         s.kb_query = T.input_init("")
         s.scroll_fonts = {scroll = 0}
         s.scroll_kb = {scroll = 0}
+        s.scroll_beh = {scroll = 0}
         s.capturing_cmd = nil
         s.notice = nil
     end,
@@ -411,7 +467,8 @@ return {
         s.capturing_cmd = nil
         s.notice = nil
         if s.open and not s.fonts and side2.system and side2.system.list_fonts then
-            s.fonts = side2.system.list_fonts() or {}
+            s.fonts = side2.system.list_fonts(s.fonts_reload and true or false) or {}
+            s.fonts_reload = nil
         end
     end,
 
@@ -463,6 +520,8 @@ return {
                 if T.scroll_wheel(s.scroll_fonts, s.font_list_r, s.font_content_h or 0, ev) then return true end
             elseif s.tab == "keybinds" and s.kb_list_r then
                 if T.scroll_wheel(s.scroll_kb, s.kb_list_r, s.kb_content_h or 0, ev) then return true end
+            elseif s.tab == "behavior" and s.beh_list_r then
+                if T.scroll_wheel(s.scroll_beh, s.beh_list_r, s.beh_content_h or 0, ev) then return true end
             end
         end
         if s.tab == "behavior" then
@@ -620,9 +679,9 @@ return {
             end
             y = y + prev_h + 14
 
-            -- Font selector target + search bar
+            -- Font selector target + search bar + refresh
             local bar = T.row({x = body.x, y = y, w = body.w, h = ctrl_h},
-                {{size = 112}, {size = 96}, {size = 94}, {flex = 1}}, {gap = 6})
+                {{size = 112}, {size = 96}, {size = 94}, {flex = 1}, {size = 86}}, {gap = 6})
             if T.button("ft_code", bar[1], "Code Font", {
                 active = s.font_target == "code", bg = th.input_bg, fg = s.font_target == "code" and th.accent or th.muted,
             }).clicked then s.font_target = "code"; s.mono_only = true; s.scroll_fonts.scroll = 0 end
@@ -635,6 +694,16 @@ return {
             T.input_draw("font_search", s.font_query, bar[4], {
                 focused = true, placeholder = "Filter installed fonts…",
             })
+            if T.button("ft_refresh", bar[5], "↻ Refresh", {
+                bg = th.hover_bg, fg = th.ink,
+            }).clicked then
+                if side2.system and side2.system.list_fonts then
+                    s.fonts = side2.system.list_fonts(true) or {}
+                    s.fonts_reload = nil
+                    s.scroll_fonts.scroll = 0
+                    s.notice = ("Reloaded %d installed fonts"):format(#s.fonts)
+                end
+            end
             y = y + ctrl_h + 10
 
             -- Filtered font list

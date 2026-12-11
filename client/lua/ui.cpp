@@ -164,6 +164,7 @@ enum Op {
   GetFont,
   SetFont,
   SetTheme,
+  SetMinContrast,
   ConfigDir,
   ConfigRead,
   ConfigWrite,
@@ -1831,7 +1832,8 @@ int binding(lua_State *l) {
       return 1;
     }
     case ListFonts: {
-      auto fams = list_font_families();
+      bool reload = lua_toboolean(l, 1) != 0;
+      auto fams = list_font_families(reload);
       lua_newtable(l);
       int idx = 0;
       for (const auto &f : fams) {
@@ -1905,6 +1907,13 @@ int binding(lua_State *l) {
         lua_pop(l, 1);
       }
       theme() = std::move(copy);
+      u.windows.invalidate();
+      return 0;
+    }
+    case SetMinContrast: {
+      double v = luaL_checknumber(l, 1);
+      if (std::isfinite(v))
+        theme().min_contrast = float(std::clamp(v, 0.0, 21.0));
       u.windows.invalidate();
       return 0;
     }
@@ -2107,6 +2116,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"get_font", GetFont},
          {"set_font", SetFont},
          {"set_theme", SetTheme},
+         {"set_min_contrast", SetMinContrast},
          {"config_dir", ConfigDir},
          {"config_read", ConfigRead},
          {"config_write", ConfigWrite}});

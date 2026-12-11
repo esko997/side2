@@ -1,5 +1,6 @@
 #include "client/panes.hpp"
 #include "client/theme.hpp"
+#include <cmath>
 #include <ghostty/vt/key/event.h>
 namespace side2::ui {
 namespace {
@@ -77,6 +78,48 @@ Tint paint(Color c, Tint fallback) {
   i -= 16;
   auto level = [](int v) { return v ? 55 + 40 * v : 0; };
   return rgb(level(i / 36), level(i / 6 % 6), level(i % 6));
+}
+float srgb_lum(Tint c) {
+  auto lin = [](uint32_t u) {
+    float v = float(u & 255u) / 255.0f;
+    return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+  };
+  return 0.2126f * lin(c >> 24) + 0.7152f * lin(c >> 16) +
+         0.0722f * lin(c >> 8);
+}
+float contrast_ratio(float l1, float l2) {
+  float hi = std::max(l1, l2), lo = std::min(l1, l2);
+  return (hi + 0.05f) / (lo + 0.05f);
+}
+Tint ensure_contrast(Tint fg, Tint bg, float min_ratio) {
+  if (min_ratio <= 1.0f)
+    return fg;
+  float lbg = srgb_lum(bg);
+  float lfg = srgb_lum(fg);
+  if (contrast_ratio(lfg, lbg) >= min_ratio)
+    return fg;
+  // Blend fg toward black on light backgrounds or white on dark backgrounds
+  // until WCAG contrast meets min_ratio (or reaches the extreme).
+  const float target = lbg > 0.1791f ? 0.0f : 255.0f;
+  const float r0 = float((fg >> 24) & 255u);
+  const float g0 = float((fg >> 16) & 255u);
+  const float b0 = float((fg >> 8) & 255u);
+  const uint32_t a = fg & 255u;
+  auto mix_color = [&](float t) -> Tint {
+    uint32_t r = uint32_t(std::clamp(std::lround(r0 + (target - r0) * t), 0L, 255L));
+    uint32_t g = uint32_t(std::clamp(std::lround(g0 + (target - g0) * t), 0L, 255L));
+    uint32_t b = uint32_t(std::clamp(std::lround(b0 + (target - b0) * t), 0L, 255L));
+    return (r << 24) | (g << 16) | (b << 8) | a;
+  };
+  float lo = 0.0f, hi = 1.0f;
+  for (int iter = 0; iter < 10; ++iter) {
+    float mid = 0.5f * (lo + hi);
+    if (contrast_ratio(srgb_lum(mix_color(mid)), lbg) >= min_ratio)
+      hi = mid;
+    else
+      lo = mid;
+  }
+  return mix_color(hi);
 }
 uint32_t physical_key(SDL_Scancode s) {
   if (s >= SDL_SCANCODE_A && s <= SDL_SCANCODE_Z)
@@ -594,32 +637,55 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id,
   const Tint term_bg = theme().terminal_bg;
   const Tint term_sel = theme().terminal_selection;
   const Tint term_cur = theme().terminal_cursor;
+  const float min_contrast = theme().min_contrast;
   int out = 0;
   auto draw = [&](const Row &row) {
     int row_idx = out++;
     float y = box.y + row_idx * f.line;
-    for (size_t i = 0; i < row.cells.size(); ++i) {
-      auto &c = row.cells[i];
-      float x = box.x + i * f.cell;
-      Tint fg = paint(c.fg, term_fg), bg = paint(c.bg, term_bg);
-      if (c.attrs & Inverse)
-        std::swap(fg, bg);
-      if (bg != term_bg)
-        scene.rect({x, y, float(f.cell), float(f.line)}, bg);
-      if (has_sel && row_idx >= sy0 && row_idx <= sy1) {
-        int c0 = row_idx == sy0 ? sx0 : 0;
-        int c1 = row_idx == sy1 ? sx1 : int(row.cells.size()) - 1;
-        if (int(i) >= c0 && int(i) <= c1)
-          scene.rect({x, y, float(f.cell), float(f.line)}, term_sel);
+    float y0 = std::floor(y);
+    float y1 = std::floor(box.y + (row_idx + 1) * f.line);
+    float rh = std::max(1.0f, y1 - y0);
+    // Merge contiguous horizontal runs of identical non-default cell backgrounds
+    // with pixel-snapped edges so adjacent cells and rows tile with zero seams.
+    size_t ncells = row.cells.size();
+    for (size_t i = 0; i < ncells;) {
+      auto cell_bg = [&](size_t idx) -> Tint {
+        const auto &c = row.cells[idx];
+        return (c.attrs & Inverse) ? paint(c.fg, term_fg)
+                                   : paint(c.bg, term_bg);
+      };
+      Tint bg = cell_bg(i);
+      size_t j = i + 1;
+      while (j < ncells && cell_bg(j) == bg)
+        ++j;
+      if (bg != term_bg) {
+        float x0 = std::floor(box.x + i * f.cell);
+        float x1 = std::floor(box.x + j * f.cell);
+        scene.rect({x0, y0, std::max(1.0f, x1 - x0), rh}, bg);
       }
+      i = j;
     }
-    for (size_t i = 0; i < row.cells.size(); ++i) {
+    if (has_sel && row_idx >= sy0 && row_idx <= sy1 && ncells > 0) {
+      int c0 = std::clamp(row_idx == sy0 ? sx0 : 0, 0, int(ncells) - 1);
+      int c1 = std::clamp(row_idx == sy1 ? sx1 : int(ncells) - 1, c0,
+                          int(ncells) - 1);
+      float x0 = std::floor(box.x + c0 * f.cell);
+      float x1 = std::floor(box.x + (c1 + 1) * f.cell);
+      scene.rect({x0, y0, std::max(1.0f, x1 - x0), rh}, term_sel);
+    }
+    for (size_t i = 0; i < ncells; ++i) {
       auto &c = row.cells[i];
       if (c.wide >= 2)
         continue;
       float x = box.x + i * f.cell;
-      Tint fg = (c.attrs & Inverse) ? paint(c.bg, term_bg)
-                                    : paint(c.fg, term_fg);
+      Tint fg = paint(c.fg, term_fg), bg = paint(c.bg, term_bg);
+      if (c.attrs & Inverse)
+        std::swap(fg, bg);
+      bool intentionally_hidden =
+          c.fg.tag != ColorTag::Default && c.bg.tag != ColorTag::Default &&
+          fg == bg;
+      if (!intentionally_hidden)
+        fg = ensure_contrast(fg, bg, min_contrast);
       if (c.attrs & Faint)
         fg = (fg & 0xffffff00) | 140;
       float width = f.cell * (c.wide == 1 ? 2 : 1);

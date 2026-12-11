@@ -170,6 +170,24 @@ local function hover_zoom_checks(s)
         end))
         assert(zoom.on_event(s, key("Escape")) and not s.zoomed)
     end
+    -- Zoom state persists per (host, tab) across tab switches.
+    ws, sp, current = nav.active()
+    local pty_leaf = assert(find_leaf(current, g.pty))
+    assert(nav.focus_leaf(current, pty_leaf) and zoom.toggle(s) and s.zoomed)
+    spaces.tab_select(g.space, g.twins)
+    ws, sp, current = nav.active()
+    assert(not zoom.draw_zoom_overlay(s, ws, sp, current, current.active_leaf, s.content_r, function()
+        error("unzoomed tab must not render zoom overlay")
+    end) and not s.zoomed)
+    spaces.tab_select(g.space, g.tab)
+    ws, sp, current = nav.active()
+    local restored
+    assert(zoom.draw_zoom_overlay(s, ws, sp, current, current.active_leaf, s.content_r, function(t, j, r)
+        assert(t.id == g.tab and Tpl.entity_key(t.nodes[j]) == g.pty)
+        render(s, t, j, r)
+        restored = true
+    end) and restored and s.zoomed)
+    assert(zoom.toggle(s) and not s.zoomed)
 end
 
 local function close_kill_checks(s)

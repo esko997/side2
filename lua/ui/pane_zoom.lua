@@ -1,18 +1,88 @@
 local ui, d = side2.ui, side2.draw
 local nav = ui.load("navigation.lua")
+local Tpl = ui.load("templates.lua")
 local W = ui.load("pane_windows.lua")
 local T = ui.load("toolkit.lua")
 local M = {}
 
+local function host_id(host)
+    if host then return tostring(host) end
+    local info = side2.state and side2.state.info and side2.state.info()
+    return tostring((info and info.host) or "local")
+end
+
+local function tab_key(tab, host)
+    if not tab or not tab.id then return nil end
+    return host_id(host) .. ":" .. tostring(tab.id)
+end
+
+local function resolve_leaf(tab, entry)
+    if not tab or not tab.nodes or not entry then return nil end
+    local idx = entry.leaf
+    local node = idx and tab.nodes[idx]
+    if node and not node.is_split then
+        if not entry.entity or Tpl.entity_key(node) == entry.entity then
+            return idx
+        end
+    end
+    if entry.entity then
+        for _, j in ipairs(nav.leaves(tab)) do
+            if Tpl.entity_key(tab.nodes[j]) == entry.entity then
+                entry.leaf = j
+                return j
+            end
+        end
+    end
+    return nil
+end
+
+function M.is_zoomed(s, tab, host)
+    local tabs = s.zoomed_tabs
+    if not tabs then return false, nil end
+    if not tab then
+        local _, _, active_tab = nav.active()
+        tab = active_tab
+    end
+    local key = tab_key(tab, host)
+    if not key then return false, nil end
+    local entry = tabs[key]
+    if not entry then return false, nil end
+    local leaf = resolve_leaf(tab, entry)
+    if not leaf then
+        tabs[key] = nil
+        return false, nil
+    end
+    return true, leaf
+end
+
+function M.sync(s, tab, host)
+    local z, leaf = M.is_zoomed(s, tab, host)
+    s.zoomed = z
+    if not z then
+        s.zoom_body, s.zoom_content, s.zoom_prefix = nil, nil, nil
+    end
+    return z, leaf
+end
+
 function M.toggle(s)
-    if s.zoomed then
-        s.zoomed, s.zoom_tab, s.zoom_body, s.zoom_content = false, nil, nil, nil
-        s.zoom_prefix = nil
+    local _, _, tab = nav.active()
+    if not tab then
+        s.zoomed, s.zoom_body, s.zoom_content, s.zoom_prefix = false, nil, nil, nil
+        return false
+    end
+    s.zoomed_tabs = s.zoomed_tabs or {}
+    local key = tab_key(tab)
+    if s.zoomed_tabs[key] then
+        s.zoomed_tabs[key] = nil
+        s.zoomed, s.zoom_body, s.zoom_content, s.zoom_prefix = false, nil, nil, nil
         return true
     end
-    local _, _, tab = nav.active()
-    if not tab or not nav.current_leaf(tab) then return false end
-    s.zoomed, s.zoom_tab, s.zoom_host = true, tab.id, side2.state.info().host
+    local leaf = nav.current_leaf(tab)
+    if not leaf or not tab.nodes or not tab.nodes[leaf] or tab.nodes[leaf].is_split then
+        return false
+    end
+    s.zoomed_tabs[key] = {leaf = leaf, entity = Tpl.entity_key(tab.nodes[leaf])}
+    s.zoomed = true
     return true
 end
 
@@ -23,16 +93,14 @@ function M.register(s)
     })
 end
 
--- Render this instead of the normal interactive tree while zoomed. The
--- backdrop shows the split geometry without mounting duplicate native views.
+-- Render this instead of the normal interactive tree while the active tab is
+-- zoomed. Zoom state persists per (host, tab), so navigating to another space
+-- or tab shows it normally and returning restores the zoomed pane.
 -- Both floating views call draw_leaf_fn(tab, leaf_idx, rect, space, summaries).
 function M.draw_zoom_overlay(s, ws, sp, tab, i, content_r, draw_leaf_fn)
-    if not s.zoomed then return false end
-    if not tab or not tab.nodes[i] or tab.nodes[i].is_split or
-        (s.zoom_tab and (s.zoom_tab ~= tab.id or s.zoom_host ~= side2.state.info().host)) then
-        M.toggle(s)
-        return false
-    end
+    local is_z, z_leaf = M.sync(s, tab)
+    if not is_z or not z_leaf then return false end
+    local leaf_idx = z_leaf
     local th, r = T.theme, content_r
     for j, box in pairs(nav.leaf_rects(tab, r)) do
         d.rect(box.x, box.y, box.w, box.h, tab.nodes[j].kind == "editor" and th.editor_bg or th.terminal_bg)
@@ -49,10 +117,10 @@ function M.draw_zoom_overlay(s, ws, sp, tab, i, content_r, draw_leaf_fn)
     d.border(x, y, w, h, th.header_bg, 9, 1, th.accent)
     local hint = "Zoomed · Esc / Space f z to restore"
     local hw = math.min(d.measure_text(hint), w * 0.66)
-    d.text(x + 10, y + 5, T.truncate(W.leaf_title(tab, i), w - hw - 30), th.ink)
+    d.text(x + 10, y + 5, T.truncate(W.leaf_title(tab, leaf_idx), w - hw - 30), th.ink)
     d.text(x + w - hw - 10, y + 5, T.truncate(hint, hw), th.muted)
     d.push_clip(body.x, body.y, body.w, body.h)
-    draw_leaf_fn(tab, i, body, sp)
+    draw_leaf_fn(tab, leaf_idx, body, sp)
     d.pop_clip()
     d.pop_clip()
     return true
@@ -68,7 +136,7 @@ function M.on_event(s, ev)
         and side2.commands.get("pane.zoom_toggle").shortcut == "Ctrl+Shift+Z" then
         return M.toggle(s)
     end
-    if not s.zoomed then return false end
+    if not M.sync(s) then return false end
     -- A held Space leader can restore even from a text input or terminal TUI,
     -- except while the user is actively recording a keybind in Settings.
     local st = ui.state("settings")
@@ -99,7 +167,8 @@ function M.on_event(s, ev)
         return M.toggle(s)
     end
     if ev.kind == "down" or ev.kind == "up" or ev.kind == "wheel" or ev.kind == "move" then
-        return T.inside(s.zoom_content, ev.x, ev.y) and not T.inside(s.zoom_body, ev.x, ev.y)
+        return s.zoom_content and s.zoom_body
+            and T.inside(s.zoom_content, ev.x, ev.y) and not T.inside(s.zoom_body, ev.x, ev.y)
     end
     return false
 end

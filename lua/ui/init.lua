@@ -850,6 +850,7 @@ return {
 
         -- Top Tab Bar
         local tb = ui.mount("tabbar", {x = main_x, y = 0, w = main_w, h = tabbar_h})
+        if Z and Z.sync then Z.sync(s, active_tab) end
         if tb then tb.zoomed = s.zoomed end
 
         -- Active Space / Tab SplitTree Body (+ optional docked Project Results panel)

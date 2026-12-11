@@ -9,7 +9,7 @@ struct FontFamily {
   std::string family;
   bool monospace{};
 };
-std::vector<FontFamily> list_font_families();
+std::vector<FontFamily> list_font_families(bool reload = false);
 
 struct Font {
   static constexpr int atlas_size = 2048;
