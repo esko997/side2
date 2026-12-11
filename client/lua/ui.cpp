@@ -429,13 +429,11 @@ int binding(lua_State *l) {
       if (!sc)
         return 1;
       uint32_t y = 0;
-      if (id == ws.screen.session_id) {
-        for (auto &row : ws.history) {
-          if (y >= sc->rows)
-            break;
-          push_row(l, row, y);
-          lua_rawseti(l, -2, ++y);
-        }
+      for (auto &row : ws.history_for(id)) {
+        if (y >= sc->rows)
+          break;
+        push_row(l, row, y);
+        lua_rawseti(l, -2, ++y);
       }
       for (auto &row : sc->changed) {
         if (y >= sc->rows)

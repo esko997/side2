@@ -31,9 +31,12 @@ struct Fixture {
   std::string root, socket, daemon;
   std::string script;
   bool use_holders{false};
+  bool isolate_home{false};
   pid_t pid{-1};
-  explicit Fixture(std::string exe, bool holders = false)
-      : daemon(std::move(exe)), use_holders(holders) {
+  explicit Fixture(std::string exe, bool holders = false,
+                   bool home_isolated = false)
+      : daemon(std::move(exe)), use_holders(holders),
+        isolate_home(home_isolated) {
     std::string tmp = fs::absolute(".side2-test-XXXXXX");
     check(mkdtemp(tmp.data()), "mkdtemp");
     root = tmp;
@@ -51,6 +54,7 @@ struct Fixture {
     sys_check(pid >= 0, "fork daemon");
     if (pid == 0) {
       prctl(PR_SET_PDEATHSIG, SIGTERM);
+      if (isolate_home) setenv("HOME", root.c_str(), 1);
       if (!script.empty()) setenv("SIDE2_DAEMON_LUA", script.c_str(), 1);
       if (use_holders) {
         execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
@@ -173,13 +177,45 @@ void codec(Fixture &f) {
             ErrorCode::Limit,
         "oversized frame");
   Client fresh(f.socket);
-  check(fresh.welcome.version == fold_server_revision,
+  check(fresh.welcome.version == transcript_server_revision,
         "v1 client receives advertised extension revision");
   auto extended = connect_local(f.socket);
   send_packet(extended.fd, {{1}, Hello{fold_server_revision, "fold-test"}});
   check(std::get<Welcome>(receive_packet(extended.fd).message).version ==
-            fold_server_revision,
+            transcript_server_revision,
         "client may require advertised fold revision");
+}
+
+void transcripts(Fixture &f) {
+  Client c(f.socket);
+  fs::path project = fs::path(f.root) / ".claude/projects/-work";
+  fs::create_directories(project);
+  auto path = project / "chat.jsonl";
+  std::ofstream(path) << "abcdef";
+  auto t = c.call<TerminalCreated>(TerminalCreate{
+      80, 24, f.root, {"/bin/sh", "-c", "printf 'OpenAI Codex\\n'; read x"}});
+  if (!contains(t.frame, "OpenAI Codex"))
+    see(c, "OpenAI Codex");
+  bool detected = false;
+  for (auto &ag : c.call<AgentStatusListing>(AgentStatusList{}).items)
+    if (ag.session_id == t.session_id)
+      detected = ag.harness == "codex";
+  check(detected, "detect agent banner in ordinary shell");
+  c.call<AgentStatusUpdate>(AgentReport{t.session_id, AgentState::Idle, "hook",
+                                        "ready", "claude", "chat", 1});
+  auto found = c.call<TranscriptPath>(TranscriptFind{t.session_id, "", "", ""});
+  check(found.path == fs::canonical(path) &&
+            found.external_session_id == "chat",
+        "resolve hook identity over visible banner");
+  auto chunk = c.call<TranscriptChunk>(TranscriptTail{found.path, 99, 3});
+  check(chunk.truncated && chunk.file_size == 6 && chunk.next_offset == 6 &&
+            chunk.data == "def",
+        "recover tail past EOF");
+  fs::create_symlink(f.socket, project / "outside");
+  auto reply = c.request(TranscriptTail{(project / "outside").string()});
+  check(std::get<ErrorResponse>(reply).code == ErrorCode::Invalid,
+        "reject escaping symlink");
+  c.call<Ack>(TerminalInputBytes{t.session_id, "\n"});
 }
 void terminal(Fixture &f, const std::string &self) {
   Client c(f.socket);
@@ -1566,8 +1602,11 @@ int main(int argc, char **argv) {
       spaces(f);
     else if (suite == "pass_a")
       pass_a(f);
-    else if (suite == "agent_status")
+    else if (suite == "agent_status") {
       agent_status(f);
+      Fixture tf(argv[2], false, true);
+      transcripts(tf);
+    }
     else if (suite == "holder_survives_restart")
       holder_survives_restart(f);
     else if (suite == "holder_self_rebuild")
