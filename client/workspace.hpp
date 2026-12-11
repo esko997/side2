@@ -75,9 +75,14 @@ public:
   void scroll_terminal(int lines);
   void resize(int cols, int rows, int cw, int ch);
   void resize_session(SessionId, int cols, int rows, int cw, int ch);
+  void claim_terminal_resize(SessionId id = {});
 
 private:
+  struct SentResize {
+    uint16_t cols{}, rows{}, cw{}, ch{};
+    bool operator==(const SentResize &) const = default;
+  };
   uint16_t last_cw{}, last_ch{};
-  std::map<SessionId, std::pair<uint16_t, uint16_t>> last_cell_px;
+  std::map<SessionId, SentResize> last_sent_resize;
 };
 } // namespace side2::ui

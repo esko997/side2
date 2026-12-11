@@ -252,7 +252,20 @@ function M.invalidate_cache()
     cached_at = 0
 end
 
+function M.is_daemon_running()
+    if M._exec then return true end
+    local xdg = os.getenv("XDG_RUNTIME_DIR")
+    if not xdg or xdg == "" then return false end
+    local sock = xdg .. "/herdr-core/default.sock"
+    local f, err = io.open(sock, "r")
+    if f then f:close(); return true end
+    return type(err) == "string" and err:find("No such file", 1, true) == nil
+end
+
 function M.cached_list(max_age_sec)
+    if not M._exec and not M.is_daemon_running() then
+        return {available = false, machines = {}, terminals = {}, error = "herdr-core not running"}
+    end
     local ttl = max_age_sec or 12
     local now = os.time()
     if cached_snapshot and (now - cached_at) < ttl then

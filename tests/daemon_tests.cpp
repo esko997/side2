@@ -687,6 +687,50 @@ void terminal_kill(Fixture &f) {
         "already exited session removed immediately");
 }
 
+void multi_client_resize_no_pingpong(Fixture &f) {
+  ui::Workspace a(f.socket, [] {});
+  ui::Workspace b(f.socket, [] {});
+  auto sid = a.terminal_create(f.root, {"/bin/sleep", "60"});
+  b.terminal(sid);
+  a.resize_session(sid, 143, 36, 9, 18);
+  b.resize_session(sid, 138, 36, 9, 18);
+  // Wait for Client A to observe Client B's 138x36 frame.
+  auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    a.drain();
+    if (auto *sc = a.screen_for(sid); sc && sc->cols == 138)
+      break;
+    std::this_thread::sleep_for(1ms);
+  }
+  check(a.screen_for(sid) && a.screen_for(sid)->cols == 138,
+        "client A received client B resize");
+  // Passive repaint on Client A at 143x36 must NOT ping-pong back!
+  a.resize_session(sid, 143, 36, 9, 18);
+  std::this_thread::sleep_for(30ms);
+  a.drain();
+  b.drain();
+  check(b.screen_for(sid) && b.screen_for(sid)->cols == 138,
+        "passive repaint must not fight over PTY size");
+  // Explicit user interaction / focus claim on Client A cleanly reclaims 143x36 once.
+  a.claim_terminal_resize(sid);
+  a.resize_session(sid, 143, 36, 9, 18);
+  deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    b.drain();
+    if (auto *sc = b.screen_for(sid); sc && sc->cols == 143)
+      break;
+    std::this_thread::sleep_for(1ms);
+  }
+  check(b.screen_for(sid) && b.screen_for(sid)->cols == 143,
+        "active client claims PTY size after interaction");
+  // Passive repaint on Client B at 138x36 must NOT fight back either!
+  b.resize_session(sid, 138, 36, 9, 18);
+  std::this_thread::sleep_for(30ms);
+  a.drain();
+  check(a.screen_for(sid) && a.screen_for(sid)->cols == 143,
+        "other client stays passive after losing ownership");
+}
+
 void rapid_editor_input(Fixture &f) {
   ui::Workspace ws(f.socket, [] {});
   ws.open({});
@@ -1414,6 +1458,7 @@ int main(int argc, char **argv) {
     else if (suite == "client_input") {
       rapid_editor_input(f);
       terminal_kill(f);
+      multi_client_resize_no_pingpong(f);
     }
 #endif
     else if (suite == "lag")

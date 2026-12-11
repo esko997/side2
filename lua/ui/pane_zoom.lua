@@ -68,8 +68,11 @@ function M.on_event(s, ev)
         and side2.commands.get("pane.zoom_toggle").shortcut == "Ctrl+Shift+Z" then
         return M.toggle(s)
     end
-    -- A held Space leader can restore even from a text input or terminal TUI.
-    -- Normal Space-f navigation keeps its full command map outside modals.
+    if not s.zoomed then return false end
+    -- A held Space leader can restore even from a text input or terminal TUI,
+    -- except while the user is actively recording a keybind in Settings.
+    local st = ui.state("settings")
+    if st and st.open and st.capturing_cmd then return false end
     if s.zoom_prefix and ev.kind == "key" then
         s.zoom_prefix = nil
         if k == "Z" and not (ev.ctrl or ev.shift or ev.alt or ev.super) then
@@ -87,7 +90,6 @@ function M.on_event(s, ev)
         end
         return false
     end
-    if not s.zoomed then return false end
     if ev.kind == "key" and k == "Escape" and not (ev.ctrl or ev.shift or ev.alt or ev.super) then
         if nav.modal_open() or side2.keys.is_pending() then return false end
         local info, km = side2.state.info(), ui.state("keymap")

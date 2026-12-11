@@ -363,6 +363,7 @@ int run(const Options &o) {
     }
     if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
       windows.active = id;
+      panes.ws().claim_terminal_resize(SessionId{});
       ui.window_focus(true);
       windows.invalidate();
       return;

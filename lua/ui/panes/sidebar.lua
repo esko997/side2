@@ -175,10 +175,11 @@ return {
         table.sort(active_hosts, by_label)
         table.sort(offline_hosts, by_label)
 
-        -- Optional Herdr migration bridge section (auto-hidden when disabled or hc unavailable).
+        -- Optional Herdr migration bridge section (auto-hidden when disabled, hc unavailable, or daemon not running).
         local show_herdr = (not side2._settings or side2._settings.show_herdr_sidebar ~= false)
             and (not os.getenv("SIDE2_NO_USER_CONFIG"))
             and herdr_mod and herdr_mod.find_hc and herdr_mod.find_hc() ~= nil
+            and (not herdr_mod.is_daemon_running or herdr_mod.is_daemon_running())
         local herdr_tree, herdr_snap = {}, nil
         local herdr_total = 0
         if show_herdr then

@@ -357,7 +357,7 @@ void Workspace::forget_terminal(SessionId sid) {
   subscribed.erase(sid);
   unread.erase(sid);
   attention.erase(sid);
-  last_cell_px.erase(sid);
+  last_sent_resize.erase(sid);
   if (screen.session_id == sid) {
     screen = {};
     history.clear();
@@ -489,6 +489,12 @@ void Workspace::save(std::string path) {
 void Workspace::resize(int cols, int rows, int cw, int ch) {
   resize_session(screen.session_id, cols, rows, cw, ch);
 }
+void Workspace::claim_terminal_resize(SessionId id) {
+  if (!id.value)
+    last_sent_resize.clear();
+  else
+    last_sent_resize.erase(id);
+}
 void Workspace::resize_session(SessionId id, int cols, int rows, int cw,
                                int ch) {
   if (!id.value)
@@ -499,21 +505,25 @@ void Workspace::resize_session(SessionId id, int cols, int rows, int cw,
     return;
   cols = std::clamp(cols, 1, 512);
   rows = std::clamp(rows, 1, std::min(512, 32768 / cols));
-  auto *sc = screen_for(id);
-  auto prev_px = last_cell_px[id];
-  if (sc && sc->cols == cols && sc->rows == rows && prev_px.first == cw &&
-      prev_px.second == ch)
+  SentResize want{uint16_t(cols), uint16_t(rows), uint16_t(cw), uint16_t(ch)};
+  if (auto it = last_sent_resize.find(id);
+      it != last_sent_resize.end() && it->second == want)
     return;
+  auto *sc = screen_for(id);
+  if (sc && sc->cols == want.cols && sc->rows == want.rows &&
+      last_cw == want.cw && last_ch == want.ch) {
+    last_sent_resize[id] = want;
+    return;
+  }
   try {
-    request(TerminalResize{id, uint16_t(cols), uint16_t(rows), uint16_t(cw),
-                           uint16_t(ch)});
+    request(TerminalResize{id, want.cols, want.rows, want.cw, want.ch});
   } catch (const Problem &) {
     return;
   }
-  last_cell_px[id] = {uint16_t(cw), uint16_t(ch)};
+  last_sent_resize[id] = want;
   if (id == screen.session_id) {
-    last_cw = cw;
-    last_ch = ch;
+    last_cw = want.cw;
+    last_ch = want.ch;
   }
 }
 void Workspace::scroll_terminal(int lines) {

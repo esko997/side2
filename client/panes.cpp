@@ -718,6 +718,7 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
         ws.terminal(it->session_id);
       else
         ws.clear_flags(it->session_id);
+      ws.claim_terminal_resize(it->session_id);
       ws.focus = "terminal";
       int col = std::max(0, int((x - it->box.x) / std::max(1.f, f.cell)));
       int row = std::max(0, int((y - it->box.y) / std::max(1.f, f.line)));
@@ -849,8 +850,10 @@ bool Panes::paste_clipboard() {
   if (data.empty())
     return false;
   if (ws.focus == "terminal") {
-    if (!ws.terminal_exited && ws.screen.session_id.value)
+    if (!ws.terminal_exited && ws.screen.session_id.value) {
+      ws.claim_terminal_resize(ws.screen.session_id);
       ws.paste_terminal(ws.screen.session_id, data);
+    }
     return true;
   }
   if (save_prompt) {
@@ -876,6 +879,7 @@ void Panes::text(std::string_view value) {
     return;
   }
   if (ws.focus == "terminal") {
+    ws.claim_terminal_resize(ws.screen.session_id);
     ws.request(TerminalInputBytes{ws.screen.session_id, std::string(value)});
     return;
   }
@@ -909,6 +913,7 @@ void Panes::key(const SDL_KeyboardEvent &k) {
                    (code >= SDL_SCANCODE_F1 && code <= SDL_SCANCODE_UP);
     if (!special && !ctrl && !(k.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)))
       return;
+    ws.claim_terminal_resize(ws.screen.session_id);
     uint16_t mods = (ctrl ? GHOSTTY_MODS_CTRL : 0) |
                     (k.mod & SDL_KMOD_SHIFT ? GHOSTTY_MODS_SHIFT : 0) |
                     (k.mod & SDL_KMOD_ALT ? GHOSTTY_MODS_ALT : 0) |
