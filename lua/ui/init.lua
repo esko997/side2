@@ -699,6 +699,13 @@ return {
         P = ui.load("pane_popout.lua")
         HV = ui.load("panes/harness_view.lua")
         register_shell_commands(s)
+        pcall(function()
+            local smod = ui.load("panes/settings.lua")
+            if smod and smod.load_settings then smod.load_settings() end
+        end)
+        if side2.commands and side2.commands.load_user_keybinds then
+            side2.commands.load_user_keybinds()
+        end
         if s.default_split ~= default_split then
             s.split = math.max(0.1, math.min(0.9, default_split))
             s.default_split = default_split

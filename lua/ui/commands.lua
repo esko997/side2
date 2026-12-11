@@ -159,7 +159,9 @@ function commands.register(id, spec)
     if effective ~= "" then
         keys.bind(effective, id, {when = spec.when})
     end
-    bind_extra_chords(id, spec)
+    if user_overrides[id] == nil then
+        bind_extra_chords(id, spec)
+    end
     return spec
 end
 
@@ -171,21 +173,26 @@ function commands.rebind(id, new_chord)
     local conflict = nil
     if norm ~= "" then
         if bindings[norm] then
-            for _, b in ipairs(bindings[norm]) do
+            for i = #bindings[norm], 1, -1 do
+                local b = bindings[norm][i]
                 if type(b.target) == "string" and b.target ~= id and (b.when == (c.when or "global")) then
                     conflict = b.target
-                    if cmds[conflict] then
+                    table.remove(bindings[norm], i)
+                    if cmds[conflict] and normalize_chord(cmds[conflict].shortcut) == norm then
                         cmds[conflict].shortcut = ""
                         user_overrides[conflict] = ""
                     end
                 end
             end
+            if #bindings[norm] == 0 then bindings[norm] = nil end
         end
-        for _, sb in ipairs(seq_bindings) do
+        for i = #seq_bindings, 1, -1 do
+            local sb = seq_bindings[i]
             if table.concat(sb.steps, " ") == norm and type(sb.target) == "string" and sb.target ~= id
                 and (sb.when == (c.when or "global")) then
                 conflict = sb.target
-                if cmds[conflict] then
+                table.remove(seq_bindings, i)
+                if cmds[conflict] and normalize_chord(cmds[conflict].shortcut) == norm then
                     cmds[conflict].shortcut = ""
                     user_overrides[conflict] = ""
                 end
@@ -246,6 +253,25 @@ function commands.load_user_keybinds()
                 unbind_target(id)
                 c.shortcut = chord
                 if chord ~= "" then
+                    local norm = normalize_chord(chord)
+                    if norm ~= "" then
+                        if bindings[norm] then
+                            for i = #bindings[norm], 1, -1 do
+                                local b = bindings[norm][i]
+                                if type(b.target) == "string" and b.target ~= id and (b.when == (c.when or "global")) then
+                                    table.remove(bindings[norm], i)
+                                end
+                            end
+                            if #bindings[norm] == 0 then bindings[norm] = nil end
+                        end
+                        for i = #seq_bindings, 1, -1 do
+                            local sb = seq_bindings[i]
+                            if table.concat(sb.steps, " ") == norm and type(sb.target) == "string"
+                                and sb.target ~= id and (sb.when == (c.when or "global")) then
+                                table.remove(seq_bindings, i)
+                            end
+                        end
+                    end
                     keys.bind(chord, id, {when = c.when})
                 end
             end
