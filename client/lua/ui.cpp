@@ -2,6 +2,7 @@
 #include "client/theme.hpp"
 #include "shared/embedded_assets.hpp"
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -144,6 +145,11 @@ enum Op {
   TermStatus,
   FindTranscript,
   TailTranscript,
+  HostConfigManifest,
+  HostConfigGet,
+  HostConfigPut,
+  HostConfigChanges,
+  NowMs,
   HostList,
   HostAdd,
   HostRemove,
@@ -1618,6 +1624,87 @@ int binding(lua_State *l) {
       }
       return 1;
     }
+    case NowMs:
+      lua_pushnumber(l, std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count());
+      return 1;
+    case HostConfigManifest:
+    case HostConfigGet:
+    case HostConfigPut: {
+      try {
+        auto id = str(l, 1);
+        auto *host = u.hosts ? u.hosts->workspace_for(id)
+                             : (id == "local" ? &ws : nullptr);
+        if (!host)
+          throw Problem(ErrorCode::Missing, "host is not connected");
+        auto push_file = [&](const auto &file) {
+          lua_createtable(l, 0, 4);
+          push(l, file.relpath);
+          lua_setfield(l, -2, "relpath");
+          lua_pushnumber(l, file.mtime_ms);
+          lua_setfield(l, -2, "mtime_ms");
+          push(l, file.sha256);
+          lua_setfield(l, -2, "sha256");
+        };
+        if (op == HostConfigManifest) {
+          auto manifest = host->config_manifest();
+          lua_createtable(l, int(manifest.files.size()), 0);
+          int i = 0;
+          for (const auto &file : manifest.files) {
+            push_file(file);
+            lua_pushnumber(l, file.size);
+            lua_setfield(l, -2, "size");
+            lua_rawseti(l, -2, ++i);
+          }
+        } else if (op == HostConfigGet) {
+          auto file = host->config_get(str(l, 2));
+          push_file(file);
+          push(l, file.content);
+          lua_setfield(l, -2, "content");
+        } else {
+          double ms = luaL_checknumber(l, 3);
+          if (!(ms >= 0 && ms <= 0x1p53 && ms == std::floor(ms)))
+            throw Problem(ErrorCode::Invalid,
+                          "mtime_ms must be an exact nonnegative integer");
+          host->config_put(str(l, 2), uint64_t(ms), str(l, 4));
+          lua_pushboolean(l, true);
+        }
+        return 1;
+      } catch (const std::exception &e) {
+        if (op == HostConfigPut)
+          lua_pushboolean(l, false);
+        else
+          lua_pushnil(l);
+        push(l, e.what());
+        return 2;
+      }
+    }
+    case HostConfigChanges: {
+      lua_newtable(l);
+      int i = 0;
+      auto drain = [&](const std::string &host, Workspace &source) {
+        for (const auto &change : source.pending_config_changes) {
+          lua_createtable(l, 0, 3);
+          push(l, host);
+          lua_setfield(l, -2, "host");
+          push(l, change.relpath);
+          lua_setfield(l, -2, "relpath");
+          lua_pushnumber(l, change.mtime_ms);
+          lua_setfield(l, -2, "mtime_ms");
+          lua_rawseti(l, -2, ++i);
+        }
+        source.pending_config_changes.clear();
+      };
+      if (u.hosts) {
+        for (const auto &h : u.hosts->list())
+          if (auto *host = u.hosts->workspace_for(h.id))
+            drain(h.id, *host);
+      } else {
+        drain("local", ws);
+      }
+      return 1;
+    }
     case HostList: {
       lua_newtable(l);
       if (!u.hosts) {
@@ -2005,7 +2092,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
   table(L, this, "clipboard", {{"get", ClipGet}, {"set", ClipSet}});
   table(L, this, "fs", {{"list", FsList}});
   table(L, this, "system",
-        {{"hostname", Hostname},
+        {{"now_ms", NowMs},
+         {"hostname", Hostname},
          {"get_space_chord", GetSpaceChord},
          {"set_space_chord", SetSpaceChord},
          {"set_cursor", SetCursor},
@@ -2037,7 +2125,11 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"clear_flags", ClearFlags},
          {"status", TermStatus}});
   table(L, this, "hosts",
-        {{"set_local_label", HostLocalLabel},
+        {{"config_manifest", HostConfigManifest},
+         {"config_get", HostConfigGet},
+         {"config_put", HostConfigPut},
+         {"config_changes", HostConfigChanges},
+         {"set_local_label", HostLocalLabel},
          {"list", HostList},
          {"add", HostAdd},
          {"remove", HostRemove},

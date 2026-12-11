@@ -17,6 +17,7 @@ constexpr uint16_t protocol_version = 1;
 // inspect Welcome before sending extension opcodes to older daemons.
 constexpr uint16_t fold_server_revision = 2;
 constexpr uint16_t transcript_server_revision = 3;
+constexpr uint16_t config_server_revision = 4;
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
 #define FIELDS(...)                                                            \
@@ -793,6 +794,41 @@ struct TranscriptChunk {
   bool truncated{};
   FIELDS(data, next_offset, file_size, truncated)
 };
+struct ConfigFileMeta {
+  std::string relpath;
+  uint64_t mtime_ms{};
+  std::string sha256;
+  uint64_t size{};
+  FIELDS(relpath, mtime_ms, sha256, size)
+};
+struct ConfigManifestGet {
+  FIELDS()
+};
+struct ConfigManifest {
+  std::vector<ConfigFileMeta> files;
+  FIELDS(files)
+};
+struct ConfigFileGet {
+  std::string relpath;
+  FIELDS(relpath)
+};
+struct ConfigFileData {
+  std::string relpath;
+  uint64_t mtime_ms{};
+  std::string sha256, content;
+  FIELDS(relpath, mtime_ms, sha256, content)
+};
+struct ConfigFilePut {
+  std::string relpath;
+  uint64_t mtime_ms{};
+  std::string content;
+  FIELDS(relpath, mtime_ms, content)
+};
+struct ConfigChanged {
+  std::string relpath;
+  uint64_t mtime_ms{};
+  FIELDS(relpath, mtime_ms)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -819,7 +855,9 @@ using Message = std::variant<
     BufferSetCursor, TerminalPaste, AgentReport, AgentStatusUpdate,
     AgentStatusList, AgentStatusListing, BufferAstRange, BufferRange,
     BufferFoldsRead, BufferFolds, TranscriptFind, TranscriptPath,
-    TranscriptTail, TranscriptChunk>;
+    TranscriptTail, TranscriptChunk, ConfigFileMeta, ConfigManifestGet,
+    ConfigManifest, ConfigFileGet, ConfigFileData, ConfigFilePut,
+    ConfigChanged>;
 struct Packet {
   RequestId request_id;
   Message message;
