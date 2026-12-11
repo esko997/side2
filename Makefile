@@ -1,4 +1,4 @@
-.PHONY: all build daemon test test-headless install static update clean help
+.PHONY: all build daemon test test-headless install install-service switch-service restart-daemon deploy static update clean help
 
 PREFIX_BIN ?= $(HOME)/.local/bin
 JOBS ?= 4
@@ -26,6 +26,20 @@ install: build
 	@ln -sf "$(CURDIR)/dist/side2d" "$(PREFIX_BIN)/side2"
 	@echo "Installed symlinks in $(PREFIX_BIN) -> $(CURDIR)/dist/side2d"
 
+install-service:
+	@./tools/install-service.sh
+
+switch-service:
+	@./tools/install-service.sh --switch
+
+restart-daemon:
+	@systemctl --user restart side2d.service
+	@$(PREFIX_BIN)/side2ctl status
+
+deploy:
+	@test -n "$(HOST)" || { echo "Usage: make deploy HOST=user@host"; exit 2; }
+	@./tools/deploy-host.sh "$(HOST)"
+
 static:
 	@./tools/build-static.sh
 
@@ -41,6 +55,10 @@ help:
 	  'SIDE2 build targets:' \
 	  '  make / make build      Incremental native build -> dist/side2d (auto-bootstraps .tools/)' \
 	  '  make install           Build + symlink side2d/side2ctl/side2 into ~/.local/bin' \
+	  '  make install-service   Install & enable systemd --user side2d.service (KillMode=process)' \
+	  '  make switch-service    Install unit, stop any manual daemon, start/restart side2d.service' \
+	  '  make restart-daemon    Zero-downtime restart of side2d.service (keeps held terminals alive)' \
+	  '  make deploy HOST=...   Atomically rsync dist/side2d + git pull + switch-service on HOST' \
 	  '  make update            git pull --ff-only && make install' \
 	  '  make daemon            Headless daemon-only native build (no SDL3/Vulkan needed)' \
 	  '  make test              Build + run full CTest suite' \
