@@ -3,6 +3,9 @@
 -- path resolution, the polished view (toggle pill, collapsible tool cards,
 -- scrolling + "Jump to latest", composer submit / history / paste), the
 -- harness.toggle_view command + Alt+V binding, and Behavior settings persistence.
+-- Remote hosts: transcript_find + transcript_tail streaming through a fake
+-- daemon (O(delta), partial lines, truncation, backfill window, poll cadence),
+-- shell-launched agent detection, and non-silent Alt+V on non-agent terminals.
 --
 -- Two ways to run it:
 --   luajit tests/harness_view.lua            (from the repo root; stub draw backend,
@@ -370,6 +373,232 @@ local function check_wrap()
 end
 
 ---------------------------------------------------------------------------
+-- fake daemon: side2.state.transcript_find / transcript_tail over in-memory
+-- "remote" files (paths that do not exist on this machine)
+---------------------------------------------------------------------------
+local function fake_daemon()
+    local D = {files = {}, calls = {}, finds = {}, found = {}}
+    function D.tail(path, offset, max_bytes)
+        local c = {path = path, offset = offset, max = max_bytes, bytes = 0}
+        D.calls[#D.calls + 1] = c
+        local data = D.files[path]
+        if not data then return nil, "ENOENT" end
+        local size = #data
+        if offset > size then
+            if D.restart_on_truncate then -- daemon variant: re-reads from 0 itself
+                local chunk = data:sub(1, max_bytes)
+                c.bytes = #chunk
+                return {data = chunk, next_offset = #chunk, file_size = size, truncated = true}
+            end
+            return {data = "", next_offset = 0, file_size = size, truncated = true}
+        end
+        local chunk = data:sub(offset + 1, offset + max_bytes)
+        c.bytes = #chunk
+        -- `truncated` here means "capped by max_bytes": contiguous data must still be accepted
+        return {data = chunk, next_offset = offset + #chunk, file_size = size, truncated = offset + #chunk < size}
+    end
+    function D.find(sid, harness, cwd, ext)
+        D.finds[#D.finds + 1] = {sid = sid, harness = harness, cwd = cwd, ext = ext}
+        return D.found[sid]
+    end
+    function D.bytes_since(n)
+        local b, k = 0, 0
+        for i = n + 1, #D.calls do b = b + D.calls[i].bytes; k = k + 1 end
+        return b, k
+    end
+    return D
+end
+
+local function check_remote_tail()
+    local D = fake_daemon()
+    local P = "/remote/home/.claude/projects/-work-proj/R1.jsonl"
+    local lines = {}
+    for l in CLAUDE:gmatch("[^\n]+") do lines[#lines + 1] = l end
+    D.files[P] = table.concat(lines, "\n", 1, 3) .. "\n"
+    local r = HT.new_reader("claude", P, {transport = HT.remote_transport(D.tail), poll_bytes = HT.REMOTE_POLL_BYTES, remote = true})
+    assert(r:poll() and #r.entries == 1 and r.remote, "remote first poll")
+    assert(D.calls[1].offset == 0 and D.calls[1].max == 1, "first poll probes the size with 1 byte")
+    assert(D.calls[2].max == HT.REMOTE_POLL_BYTES, "remote polls use the smaller RPC cap")
+    local n = #D.calls
+    assert(not r:poll(), "no change")
+    local b, k = D.bytes_since(n)
+    assert(b == 0 and k == 1, "idle poll = one empty RPC, no probe")
+    -- partial line: held until its newline arrives
+    local l5 = lines[5]
+    D.files[P] = D.files[P] .. l5:sub(1, 40)
+    assert(not r:poll() and r.partial == l5:sub(1, 40), "remote partial line buffered")
+    n = #D.calls
+    local add = l5:sub(41) .. "\n" .. lines[6] .. "\n"
+    D.files[P] = D.files[P] .. add
+    assert(r:poll() and #r.entries == 3 and r.entries[2].role == "thinking", "remote completed line parsed")
+    b = D.bytes_since(n)
+    assert(b == #add, "O(delta): only appended bytes cross the wire (" .. b .. " vs " .. #add .. ")")
+    n = #D.calls
+    add = lines[7] .. "\n" .. lines[8] .. "\n"
+    D.files[P] = D.files[P] .. add
+    r:poll()
+    assert(D.bytes_since(n) == #add and r.entries[4].role == "tool" and r.entries[4].done, "tool_result attached over RPC")
+    -- truncation, both daemon behaviours
+    D.files[P] = lines[3] .. "\n"
+    assert(r:poll() and #r.entries == 1 and r.entries[1].role == "user", "remote truncation resets (empty restart)")
+    D.files[P] = D.files[P] .. lines[5] .. "\n" .. lines[6] .. "\n"
+    r:poll()
+    D.restart_on_truncate = true
+    D.files[P] = lines[3] .. "\n"
+    n = #D.calls
+    assert(r:poll() and #r.entries == 1 and r.offset == #lines[3] + 1, "remote truncation resets (daemon restarted at 0)")
+    assert(select(2, D.bytes_since(n)) == 1, "restart data reused, no extra round trip")
+    D.restart_on_truncate = false
+    -- RPC cap: a backlog drains over several polls; "truncated = capped" is not a reset
+    local big = {}
+    for i = 1, 40 do big[#big + 1] = (lines[3]:gsub("Fix the build please", "prompt " .. i)) end
+    local Q = "/remote/big.jsonl"
+    D.files[Q] = table.concat(big, "\n") .. "\n"
+    local r3 = HT.new_reader("claude", Q, {transport = HT.remote_transport(D.tail), poll_bytes = 700})
+    r3:poll()
+    assert(not r3:caught_up() and #r3.entries < 40, "capped RPC leaves a backlog")
+    for _ = 1, 100 do if r3:caught_up() then break end; r3:poll() end
+    assert(r3:caught_up() and #r3.entries == 40 and r3.bytes_read == #D.files[Q], "backlog drained, every byte read once")
+    -- backfill window: a huge remote transcript only streams its tail
+    local saved = HT.BACKFILL_BYTES
+    HT.BACKFILL_BYTES = 600
+    n = #D.calls
+    local r2 = HT.new_reader("claude", Q, {transport = HT.remote_transport(D.tail)})
+    r2:poll()
+    HT.BACKFILL_BYTES = saved
+    b = D.bytes_since(n)
+    assert(b <= 601 and r2.truncated_head and r2.entries[#r2.entries].text == "prompt 40", "remote backfill tail only (" .. b .. " bytes)")
+    for _, e in ipairs(r2.entries) do assert(e.text:match("^prompt %d+$"), "no torn first line over RPC") end
+    -- missing file / RPC error
+    local r4 = HT.new_reader("codex", "/remote/nope.jsonl", {transport = HT.remote_transport(D.tail)})
+    assert(not r4:poll() and r4.missing and r4.last_error == "ENOENT", "missing remote file reported")
+    local r5 = HT.new_reader("codex", "/x", {transport = HT.remote_transport(function() error("rpc down") end)})
+    assert(not r5:poll() and r5.missing and tostring(r5.last_error):find("rpc down", 1, true), "RPC errors are contained")
+end
+
+-- Shell-launched agents (template "shell": the user typed `codex` in a shell).
+local function check_shell_detection()
+    local statuses = {}
+    local real_status = side2.spaces.status
+    side2.spaces.status = function(sid) return statuses[sid] or {agent_state = "unknown"} end
+    local function shell(sid) return {is_split = false, kind = "terminal", session_id = sid,
+        keep = {enabled = false, template = "shell", harness = "", cwd = "/work/proj", external_session_id = "", argv = {"bash"}}} end
+    local cases = {
+        {"Gemini 4 Neon", "agy"}, {"accept-edits · Gemini", "agy"}, {"OpenAI Codex v0.175", "codex"},
+        {"GPT-6.2 high", "codex"}, {"Claude Code 2.1", "claude"}, {"Opus 5.5 · thinking", "claude"},
+        {"Sonnet 5.5", "claude"},
+    }
+    for i, c in ipairs(cases) do
+        local sid = 900 + i
+        statuses[sid] = {agent_state = "working", agent_detail = c[1]}
+        assert(HV.harness_of(shell(sid), {alive = true}, statuses[sid]) == c[2], "detail cue '" .. c[1] .. "' -> " .. c[2])
+        assert(HV.should_offer(shell(sid), {alive = true}), "shell-launched " .. c[2] .. " offered")
+    end
+    statuses[920] = {agent_state = "idle", agent_harness = "codex"}
+    assert(HV.harness_of(shell(920), nil, statuses[920]) == "codex", "daemon auto-detected agent_harness")
+    statuses[921] = {agent_state = "idle", agent_source = "claude-hooks"}
+    assert(HV.harness_of(shell(921), nil, statuses[921]) == "claude", "agent_source cue")
+    assert(HV.harness_of(shell(922), nil, {}) == nil and not HV.should_offer(shell(922), {alive = true}), "plain shell still not offered")
+    -- titles: first word only, so directory-named tabs do not count
+    assert(HT.harness_from_title("✳ Claude Code") == "claude" and HT.harness_from_title("codex") == "codex"
+        and HT.harness_from_title("agy: fix tests") == "agy", "title cues")
+    assert(HT.harness_from_title("side2-codex2") == nil and HT.harness_from_title("~/Repos/claude-notes") == nil, "dir-like titles ignored")
+    local real_state = side2.spaces.state
+    side2.spaces.state = function() return {active_space_id = 1, spaces = {{id = 1, active_tab_id = 5}},
+        tabs = {{id = 5, title = "codex", nodes = {shell(923)}}}} end
+    HV.shared.titles_at = nil
+    assert(HV.harness_of(shell(923), nil, {}) == "codex", "tab title cue")
+    side2.spaces.state = real_state
+    HV.shared.titles_at = nil
+    side2.spaces.status = real_status
+end
+
+-- Remote host: transcript_find + transcript_tail drive the whole view.
+local function check_remote_view()
+    local D = fake_daemon()
+    local real_info, real_status = side2.state.info, side2.spaces.status
+    local had_find, had_tail = side2.state.transcript_find, side2.state.transcript_tail
+    local statuses = {}
+    side2.state.info = function() local i = {}; for k, v in pairs(real_info()) do i[k] = v end; i.host = "steam-machine1"; return i end
+    side2.spaces.status = function(sid) return statuses[sid] or {agent_state = "unknown"} end
+    local sid = 950
+    local node = {is_split = false, kind = "terminal", session_id = sid,
+        keep = {enabled = false, template = "shell", harness = "", cwd = "/home/me/proj", external_session_id = "", argv = {"bash"}}}
+    statuses[sid] = {agent_state = "idle", agent_detail = "Gemini 4 Neon"}
+    side2.state.transcript_find, side2.state.transcript_tail = nil, nil
+    assert(HV.is_remote() and not HV.should_offer(node, {alive = true}), "remote without transcript_tail: not offered")
+    local msg = HV.notice_text(sid, "agy", nil)
+    assert(msg:find("not available on steam%-machine1"), "remote without daemon support explains why: " .. msg)
+    side2.state.transcript_find, side2.state.transcript_tail = D.find, D.tail
+    assert(HV.should_offer(node, {alive = true}), "remote + transcript_tail: offered")
+    -- nothing found yet: waiting notice names the host
+    local rs = HV.reader_for(sid, node, {alive = true})
+    assert(rs and not rs.reader and #D.finds == 1, "transcript_find queried once")
+    local f = D.finds[1]
+    assert(f.sid == sid and f.harness == "agy" and f.cwd == "/home/me/proj" and f.ext == "", "find args (sid, harness, cwd, ext)")
+    assert(HV.notice_text(sid, "agy", rs):find("Waiting for Antigravity transcript on steam%-machine1"), "remote waiting notice")
+    assert(HV.reader_for(sid, node, {alive = true}) == rs and #D.finds == 1, "find throttled between frames")
+    -- the daemon finds it: streamed through transcript_tail, never the local disk
+    local RP = "/home/me/.gemini/antigravity-cli/brain/abc/.system_generated/logs/transcript.jsonl"
+    D.files[RP] = AGY
+    D.found[sid] = {path = RP, harness = "agy", external_session_id = "abc"}
+    HV.shared.readers[sid] = nil
+    rs = HV.reader_for(sid, node, {alive = true})
+    assert(rs.reader and rs.reader.remote and rs.how == "find" and rs.ext == "abc", "remote reader via find")
+    assert(#rs.reader.entries == 10 and rs.reader.entries[1].text == "Please list the files", "agy transcript streamed from the daemon")
+    -- cadence: gentle when idle, faster while working
+    assert(HV._interval(rs, sid) == 350, "remote idle poll interval")
+    statuses[sid].agent_state = "working"
+    assert(HV._interval(rs, sid) == 150, "remote working poll interval")
+    HV.shared.seen = {[sid] = {node, {alive = true}}}
+    local n = #D.calls
+    local delay = HV.poll_all(150)
+    assert(delay == 150 and #D.calls == n + 1 and D.calls[#D.calls].offset == #AGY, "poll loop speeds up while working; one O(1) RPC")
+    -- appended step streams O(delta)
+    local add = [[{"step_index":13,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-11T03:41:00Z","model":"gemini-4-neon-high","content":"Remote reply."}]] .. "\n"
+    D.files[RP] = D.files[RP] .. add
+    n = #D.calls
+    HV.shared.seen = {[sid] = {node, {alive = true}}}
+    HV.poll_all(150)
+    assert(D.bytes_since(n) == #add and rs.reader.entries[#rs.reader.entries].text == "Remote reply.", "remote append O(delta)")
+    -- idle again: the next tick waits 350 ms and skips a too-early poll
+    statuses[sid].agent_state = "idle"
+    HV.shared.seen = {[sid] = {node, {alive = true}}}
+    n = #D.calls
+    assert(HV.poll_all(100) == 350 and #D.calls == n, "not polled before its interval")
+    -- shell-launched + undetected: harness comes from transcript_find
+    local sid2 = 951
+    local node2 = {is_split = false, kind = "terminal", session_id = sid2,
+        keep = {enabled = false, template = "shell", harness = "", cwd = "/home/me/other", external_session_id = "", argv = {"bash"}}}
+    D.files["/home/me/.codex/sessions/r.jsonl"] = CODEX
+    D.found[sid2] = {path = "/home/me/.codex/sessions/r.jsonl", harness = "codex", external_session_id = "019a-c0de"}
+    assert(not HV.should_offer(node2, {alive = true}), "no cue yet")
+    HV.set_mode(sid2, "chat"); HV.shared.forced[sid2] = true
+    rs = HV.reader_for(sid2, node2, {alive = true})
+    assert(rs.harness == "codex" and rs.reader and rs.reader.remote and #rs.reader.entries == 8, "find with empty harness detects codex")
+    assert(D.finds[#D.finds].harness == "", "queried with harness ''")
+    assert(HV.should_offer(node2, {alive = true}), "found harness is remembered")
+    HV.set_mode(sid2, "raw"); HV.shared.forced[sid2] = nil
+    -- local host: an unreadable local path falls back to transcript_tail
+    side2.state.info = real_info
+    local sid3 = 952
+    HV.set_override(sid3, nil)
+    D.files["/root-only/t.jsonl"] = CLAUDE
+    D.found[sid3] = {path = "/root-only/t.jsonl", harness = "claude", external_session_id = "S1"}
+    local node3 = {is_split = false, kind = "terminal", session_id = sid3,
+        keep = {enabled = true, template = "claude", harness = "claude", cwd = tmp .. "/none", external_session_id = "", argv = {"claude"}}}
+    local saved_home = HV.shared.home
+    HV.shared.home = tmp .. "/emptyhome"
+    rs = HV.reader_for(sid3, node3, {alive = true})
+    HV.shared.home = saved_home
+    assert(rs.reader and rs.reader.remote and #rs.reader.entries == 7, "local miss -> find -> tail fallback")
+    for _, k in ipairs({sid, sid2, sid3}) do HV.shared.readers[k] = nil; HV.shared.found[k] = nil end
+    HV.shared.seen = {}
+    side2.state.transcript_find, side2.state.transcript_tail = had_find, had_tail
+    side2.spaces.status = real_status
+end
+
+---------------------------------------------------------------------------
 -- view fixture (long enough to scroll) + staged UI checks
 ---------------------------------------------------------------------------
 local VIEW_PATH = tmp .. "/view.jsonl"
@@ -390,7 +619,7 @@ for i = 1, 12 do
 end
 write_file(VIEW_PATH, table.concat(view_lines, "\n") .. "\n")
 
-local SID
+local SID, SID2
 local sent = {}
 local function node_for(sid)
     return {is_split = false, kind = "terminal", session_id = sid,
@@ -446,12 +675,15 @@ end
 app.draw = function(s, w, h, id)
     app._win = id
     side2.draw.rect(0, 0, w, h, 0x101418ff)
-    local node = node_for(SID)
-    local summary = {id = SID, alive = true}
+    local sid = app.leaf_sid or SID
+    local node = app.leaf_node or node_for(SID)
+    local summary = {id = sid, alive = true}
     local info = side2.state.info()
-    if not HV.draw_leaf(s, side2.draw, LEAF, SID, node, summary, info) then
-        side2.draw.terminal(SID, LEAF.x, LEAF.y, LEAF.w, LEAF.h)
-        HV.draw_leaf(s, side2.draw, LEAF, SID, node, summary, info) -- pill on top of the PTY
+    if HV.is_active(sid, node, summary) then
+        HV.draw_leaf(s, side2.draw, LEAF, sid, node, summary, info)
+    else
+        side2.draw.terminal(sid, LEAF.x, LEAF.y, LEAF.w, LEAF.h)
+        HV.draw_leaf(s, side2.draw, LEAF, sid, node, summary, info) -- pill on top of the PTY
     end
     if done then return end
     wait = wait + 1
@@ -460,7 +692,7 @@ app.draw = function(s, w, h, id)
     assert(wait < 30, "stage " .. stage .. " timed out")
     if not stages[stage] then
         done = true
-        print(("harness_view parsing (claude/codex/agy), O(delta) tailing, resolution, chat view, tool cards, scrolling, composer, toggle and Behavior settings verified (%s)")
+        print(("harness_view parsing (claude/codex/agy), O(delta) tailing (local + remote transcript_tail), resolution, shell-launched detection, chat view, tool cards, scrolling, composer, toggle + non-silent Alt+V notices and Behavior settings verified (%s)")
             :format(STUB and "luajit stub backend" or "desktop client"))
     end
 end
@@ -471,7 +703,7 @@ local tool_uid
 stages = {
     function() -- pure checks
         check_json(); check_claude(); check_codex(); check_agy(); check_tailing(); check_resolution(); check_wrap()
-        check_settings()
+        check_settings(); check_remote_tail(); check_shell_detection(); check_remote_view()
         assert(not HV.is_active(SID, node_for(SID), {alive = true}), "starts in raw mode")
         assert(HV.should_offer(node_for(SID), {alive = true}), "harness leaf offers chat")
         assert(not HV.should_offer({kind = "terminal", session_id = 3, keep = {argv = {"bash"}}}, {alive = true}), "plain shell not offered")
@@ -623,6 +855,91 @@ stages = {
         return true
     end,
     function() return HV.mode(SID) == "raw" end,
+    -- Alt+V on a plain shell (no agent detected, nothing found): never silent
+    function()
+        SID2 = STUB and 8 or side2.state.terminal_create(tmp, {"/bin/sh", "-c", "read answer"})
+        app.leaf_sid = SID2
+        app.leaf_node = {is_split = false, kind = "terminal", session_id = SID2,
+            keep = {enabled = false, template = "shell", harness = "", cwd = tmp, external_session_id = "", argv = {"bash"}}}
+        HV.shared.nodes[SID2] = app.leaf_node
+        side2.state.transcript_find = function() return nil end
+        side2.state.terminal(SID2); side2.state.focus("terminal")
+        return true
+    end,
+    function()
+        local info = side2.state.info()
+        if not (info.focus == "terminal" and info.session == SID2) then return false end
+        assert(not HV.should_offer(app.leaf_node, {alive = true}), "plain shell not detected")
+        HV.shared.last_notice = nil
+        assert(side2.keys.dispatch(key("V", "alt"), app._s), "Alt+V handled on a non-agent terminal")
+        assert(HV.mode(SID2) == "chat" and HV.shared.forced[SID2], "still toggles into the chat view")
+        assert(HV.shared.last_notice and HV.shared.last_notice:find("No Claude / Codex / Antigravity session detected", 1, true),
+            "status notice explains why: " .. tostring(HV.shared.last_notice))
+        return true
+    end,
+    function() -- inline notice card with agent picker + Raw PTY
+        local st = ui.state("harness_view_" .. tostring(SID2))
+        if not (st and st.notice_buttons) then return false end
+        assert(st.notice == "No Claude / Codex / Antigravity session detected in this pane", "inline notice: " .. tostring(st.notice))
+        assert(st.notice_buttons.claude and st.notice_buttons.codex and st.notice_buttons.agy and st.notice_buttons.raw, "picker buttons")
+        if STUB then
+            local seen = false
+            for _, t in ipairs(stub.drawn) do if t == st.notice then seen = true end end
+            assert(seen, "notice text drawn")
+        end
+        inject(click(st.notice_buttons.codex))
+        return true
+    end,
+    function()
+        if HV.shared.picked[SID2] ~= "codex" then return false end
+        assert(HV.should_offer(app.leaf_node, {alive = true}) and not HV.shared.forced[SID2], "picked agent sticks")
+        local st = ui.state("harness_view_" .. tostring(SID2))
+        if not st or st.notice ~= "Waiting for Codex transcript…" then return false end
+        return true
+    end,
+    function() -- notice Raw PTY button returns to the terminal
+        local st = ui.state("harness_view_" .. tostring(SID2))
+        if not st.notice_buttons or not st.notice_buttons.raw then return false end
+        inject(click(st.notice_buttons.raw))
+        return true
+    end,
+    function()
+        if HV.mode(SID2) ~= "raw" then return false end
+        -- no terminal focused at all: the command still answers
+        HV.shared.picked[SID2] = nil
+        side2.state.focus("editor")
+        local real_state = side2.spaces.state
+        side2.spaces.state = function() return {spaces = {}, tabs = {}} end
+        HV.shared.last_notice = nil
+        local res = HV.toggle_focused()
+        side2.spaces.state = real_state
+        assert(res == "notice" and HV.shared.last_notice:find("focus an agent terminal", 1, true), "editor focus -> notice")
+        -- transcript_find answers on demand: Alt+V goes straight to the found session
+        side2.state.transcript_find = function(sid, h, cwd, ext)
+            if sid == SID2 then return {path = VIEW_PATH, harness = "claude", external_session_id = "V1"} end
+        end
+        HV.shared.seen, HV.shared.found[SID2], HV.shared.readers[SID2] = {}, nil, nil -- only the toggle may ask
+        side2.state.terminal(SID2); side2.state.focus("terminal")
+        return true
+    end,
+    function()
+        local info = side2.state.info()
+        if not (info.focus == "terminal" and info.session == SID2) then return false end
+        assert(not HV.shared.found[SID2], "nothing found before the toggle")
+        assert(side2.commands.run("harness.toggle_view", app._s), "Space f v / command handled")
+        assert(HV.mode(SID2) == "chat" and not HV.shared.forced[SID2] and HV.shared.found[SID2].harness == "claude",
+            "found on demand: " .. tostring(HV.shared.last_notice))
+        assert(HV.shared.last_notice:find("found Claude Code session", 1, true), "found notice: " .. tostring(HV.shared.last_notice))
+        return true
+    end,
+    function()
+        local st = ui.state("harness_view_" .. tostring(SID2))
+        local rs = HV.shared.readers[SID2]
+        if not (st and st.content_h and rs and rs.reader) then return false end
+        assert(rs.how == "find" and #rs.reader.entries >= 36, "on-demand transcript shown")
+        side2.state.transcript_find = nil
+        return true
+    end,
 }
 
 -- stub driver: real runtime wrap, timers + injected events between frames

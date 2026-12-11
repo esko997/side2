@@ -7,10 +7,16 @@
 --   Codex        ~/.codex/sessions/YYYY/MM/DD/rollout-<stamp>-<session-id>.jsonl
 --   Antigravity  ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
 --
--- Readers only ever read newly appended bytes (file:seek from the last offset),
--- so polling a 50 MB transcript costs O(delta). Lines that cannot produce chat
--- entries (API request dumps, token counts, world state) are rejected by a cheap
+-- Readers only ever read newly appended bytes (from the last offset), so polling
+-- a 50 MB transcript costs O(delta). Lines that cannot produce chat entries (API
+-- request dumps, token counts, world state) are rejected by a cheap
 -- prefix/substring check before any JSON decoding.
+--
+-- Bytes come from a pluggable tail transport: fn(path, offset, max_bytes) ->
+-- {data, next_offset, file_size, truncated} | nil, err. M.local_tail reads the
+-- file directly; M.remote_transport(side2.state.transcript_tail) streams the
+-- same window from the daemon, which works on remote SSH hosts too. The reader
+-- keeps one cursor / partial-line / truncation / backfill logic for both.
 --
 -- Self-contained: no side2.* calls, so it runs under plain LuaJIT for tests.
 
@@ -19,6 +25,7 @@ local M = {}
 M.MAX_ENTRIES = 600              -- oldest entries are dropped beyond this
 M.BACKFILL_BYTES = 6 * 1024 * 1024 -- first open of a huge transcript reads only its tail
 M.POLL_BYTES = 4 * 1024 * 1024   -- per-poll read cap keeps frames smooth while catching up
+M.REMOTE_POLL_BYTES = 1024 * 1024 -- smaller per-RPC cap for the daemon transport
 M.PREVIEW_CHARS = 6000           -- stored tool input/output is capped (UI shows less)
 
 ---------------------------------------------------------------------------
@@ -319,6 +326,48 @@ function M.detect_harness(node, summary)
     local argv = keep.argv
     if type(argv) == "table" and type(argv[1]) == "string" then
         return M.canonical(argv[1]:match("([^/]+)$"))
+    end
+    return nil
+end
+
+-- Harness from free text: agent status detail / source, terminal or tab title.
+-- Shell-launched agents (template "shell", user typed `codex`) have no keep
+-- harness, so these cues are what identify them. Specific phrases first.
+local text_cues = {
+    {"claude code", "claude"}, {"openai codex", "codex"}, {"antigravity", "agy"},
+    {"%f[%a]gemini%f[%A]", "agy"}, {"%f[%a]claude%f[%A]", "claude"},
+    {"%f[%a]codex%f[%A]", "codex"}, {"%f[%a]agy%f[%A]", "agy"},
+    {"%f[%a]opus%f[%A]", "claude"}, {"%f[%a]sonnet%f[%A]", "claude"},
+    {"%f[%a]haiku%f[%A]", "claude"}, {"%f[%a]gpt%-", "codex"},
+    {"accept%-edits", "agy"},
+}
+function M.harness_from_text(...)
+    for i = 1, select("#", ...) do
+        local s = select(i, ...)
+        if type(s) == "string" and s ~= "" then
+            local l = s:lower()
+            for _, c in ipairs(text_cues) do
+                if l:find(c[1]) then return c[2] end
+            end
+        end
+    end
+    return nil
+end
+
+-- Harness from a tab / terminal title: stricter than status text, since shell
+-- tabs are often named after a directory. Only the first word counts
+-- ("✳ Claude Code", "codex", "agy: fix tests"), or an unambiguous product name.
+function M.harness_from_title(...)
+    for i = 1, select("#", ...) do
+        local s = select(i, ...)
+        if type(s) == "string" and s ~= "" then
+            local l = s:lower()
+            if l:find("claude code", 1, true) then return "claude" end
+            if l:find("openai codex", 1, true) then return "codex" end
+            local w = l:match("^[^%w]*(%a[%w%-_]*)")
+            local h = w and aliases[w]
+            if h then return h end
+        end
     end
     return nil
 end
@@ -788,20 +837,58 @@ local formats = {claude = claude, codex = codex, agy = agy}
 ---------------------------------------------------------------------------
 -- Reader
 ---------------------------------------------------------------------------
-function M.new_reader(harness, path)
+---------------------------------------------------------------------------
+-- Tail transports: fn(path, offset, max_bytes) ->
+--   {data = bytes from offset, next_offset = offset + #data,
+--    file_size = current size, truncated = file shrank below offset}
+-- or nil, err when the file cannot be read.
+---------------------------------------------------------------------------
+function M.local_tail(path, offset, max_bytes)
+    local f, err = io.open(path, "rb")
+    if not f then return nil, err or "cannot open" end
+    local size = f:seek("end") or 0
+    if size < offset then
+        f:close()
+        return {data = "", next_offset = 0, file_size = size, truncated = true}
+    end
+    local want = math.max(0, math.min(size - offset, max_bytes or M.POLL_BYTES))
+    local data = ""
+    if want > 0 then
+        f:seek("set", offset)
+        data = f:read(want) or ""
+    end
+    f:close()
+    return {data = data, next_offset = offset + #data, file_size = size, truncated = false}
+end
+
+-- Wraps a daemon RPC with the same contract (side2.state.transcript_tail).
+function M.remote_transport(fn)
+    return function(path, offset, max_bytes)
+        local ok, res, err = pcall(fn, path, offset, max_bytes)
+        if not ok then return nil, tostring(res) end
+        if type(res) ~= "table" then return nil, err or "unavailable" end
+        return res
+    end
+end
+
+-- opts: {transport = fn, poll_bytes = n, remote = bool}
+function M.new_reader(harness, path, opts)
+    opts = opts or {}
     harness = M.canonical(harness) or harness
     local self = setmetatable({
         harness = harness, path = path, offset = 0, partial = "",
         entries = {}, by_call = {}, agy_pending = {}, agy_steps = {},
         meta = {}, rev = 0, dropped = 0, truncated_head = false,
         lines = 0, bad_lines = 0, changed = false,
+        transport = opts.transport, poll_bytes = opts.poll_bytes, remote = opts.remote or false,
+        bytes_read = 0, calls = 0,
     }, Reader)
     self.fmt = formats[harness]
     return self
 end
 
 function Reader:reset()
-    self.offset, self.partial = 0, ""
+    self.offset, self.partial, self.sized, self.skip_partial = 0, "", false, false
     self.entries, self.by_call, self.agy_pending, self.agy_steps = {}, {}, {}, {}
     self.dropped, self.truncated_head = 0, false
     self.rev = self.rev + 1
@@ -843,38 +930,61 @@ function Reader:feed(data)
     self.partial = sub(buf, start)
 end
 
--- Read newly appended bytes. Returns true when entries changed.
+-- Read newly appended bytes through the transport. Returns true when entries
+-- changed. The first read of a file probes its size (1 byte) so a huge
+-- transcript only backfills its last BACKFILL_BYTES.
 function Reader:poll(max_bytes)
     self.changed = false
     if not self.path then return false end
-    local f = io.open(self.path, "rb")
-    if not f then
-        self.missing = true
-        return false
+    local tr = self.transport or M.local_tail
+    local cap = max_bytes or self.poll_bytes or M.POLL_BYTES
+    for _ = 1, 3 do -- a truncation restarts at most a couple of times per poll
+        if self.offset == 0 and not self.sized then
+            self.calls = self.calls + 1
+            local probe, err = tr(self.path, 0, 1)
+            if not probe then
+                self.missing, self.last_error = true, err
+                return false
+            end
+            self.sized = true
+            local size = tonumber(probe.file_size) or 0
+            if size > M.BACKFILL_BYTES then
+                self.offset = size - M.BACKFILL_BYTES
+                self.skip_partial = true
+                self.truncated_head = true
+            end
+        end
+        self.calls = self.calls + 1
+        local res, err = tr(self.path, self.offset, cap)
+        if not res then
+            self.missing, self.last_error = true, err
+            break
+        end
+        self.missing = false
+        local data = type(res.data) == "string" and res.data or ""
+        local size = tonumber(res.file_size) or 0
+        local nexto = tonumber(res.next_offset) or (self.offset + #data)
+        local start = nexto - #data
+        local accept = true
+        if size < self.offset or (res.truncated and start < self.offset) then
+            self:reset() -- truncated or replaced: start over (with the backfill window)
+            self.changed = true
+            -- a transport that already restarted at 0 saves a round trip
+            if start == 0 and #data > 0 and size <= M.BACKFILL_BYTES then self.sized = true else accept = false end
+        end
+        if accept then
+            if start > self.offset then
+                -- the transport skipped ahead: drop the stale partial line
+                self.partial, self.skip_partial, self.truncated_head = "", true, true
+            end
+            self.offset = nexto
+            self.size = size
+            self.pending_bytes = math.max(0, size - nexto)
+            self.bytes_read = self.bytes_read + #data
+            if #data > 0 then self:feed(data) end
+            break
+        end
     end
-    self.missing = false
-    local size = f:seek("end") or 0
-    if size < self.offset then
-        self:reset() -- truncated or replaced
-        self.changed = true
-    end
-    if size == self.offset then
-        f:close()
-        if self.changed then self.rev = self.rev + 1 end
-        return self.changed
-    end
-    if self.offset == 0 and size > M.BACKFILL_BYTES then
-        self.offset = size - M.BACKFILL_BYTES
-        self.skip_partial = true
-        self.truncated_head = true
-    end
-    f:seek("set", self.offset)
-    local want = math.min(size - self.offset, max_bytes or M.POLL_BYTES)
-    local data = f:read(want) or ""
-    f:close()
-    self.offset = self.offset + #data
-    self.pending_bytes = size - self.offset
-    self:feed(data)
     if self.changed then self.rev = self.rev + 1 end
     return self.changed
 end

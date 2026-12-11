@@ -19,6 +19,13 @@
 -- and once at startup / reload: HV.register(s). M.on_event(s, ev) is an optional
 -- root-level hook (Alt+V fallback when no command registry exists).
 --
+-- Remote hosts and shell-launched agents: when the daemon offers
+-- side2.state.transcript_find / transcript_tail, transcripts are located and
+-- streamed through it (local or over SSH), so the view works on remote hosts
+-- too; agents typed into a plain shell are recognized from agent status /
+-- title cues or found on demand when you press Alt+V. The toggle never does
+-- nothing silently: undetected panes get an inline notice with an agent picker.
+--
 -- This file is both a helper module (ui.load) and the mounted pane (ui.mount):
 -- mounted pane states carry `_hv = true`, and everything shared lives in
 -- side2._harness_ui so both instances (and reloads) see the same views.
@@ -31,8 +38,11 @@ local HT = ui.load("harness_transcript.lua")
 local M = {}
 
 local SELF_PATH = (SIDE2_UI_DIR or "lua/ui") .. "/panes/harness_view.lua"
-local POLL_MS = 300
+local POLL_MS = 300          -- local transcript polls
+local REMOTE_IDLE_MS = 350   -- daemon (transcript_tail) polls while the agent is idle
+local REMOTE_BUSY_MS = 150   -- ... while it is working or catching up
 local RERESOLVE_S = 5
+local REMOTE_RERESOLVE_S = 10
 
 local shared = side2._harness_ui or {}
 side2._harness_ui = shared
@@ -43,6 +53,11 @@ shared.history = shared.history or {}   -- sid -> sent prompts
 shared.seen = shared.seen or {}         -- sids drawn since the last poll tick
 shared.pill_rects = shared.pill_rects or {} -- sid -> raw-mode Chat/Terminal pill rect
 shared.nodes = shared.nodes or {}       -- sid -> last drawn leaf node (toggle fallback)
+shared.picked = shared.picked or {}     -- sid -> harness chosen in the inline picker
+shared.found = shared.found or {}       -- sid -> last transcript_find result
+shared.forced = shared.forced or {}     -- sid -> chat requested on an undetected pane
+shared.titles = shared.titles or {}     -- sid -> tab title (cached once a second)
+shared.clock = shared.clock or 0        -- virtual ms clock advanced by the poll loop
 shared.gen = (shared.gen or 0) + 1      -- poll loops from older module loads stop
 local GEN = shared.gen
 shared.loop = false
@@ -100,6 +115,22 @@ local function clipboard_get()
     return ""
 end
 
+local function state_fn(name)
+    local st = side2.state
+    local f = st and st[name]
+    return type(f) == "function" and f or nil
+end
+
+local function has_remote_tail() return state_fn("transcript_tail") ~= nil end
+
+-- Status line feedback (keymap bar) + remembered for tests.
+local function notify(msg)
+    shared.last_notice = msg
+    local km = ui.state and ui.state("keymap")
+    if km then km.message = msg end
+end
+M.notify = notify
+
 local function clipboard_set(text)
     if side2.clipboard and side2.clipboard.set then pcall(side2.clipboard.set, text) end
 end
@@ -128,30 +159,99 @@ local function view(sid)
     return v
 end
 
-local function is_remote()
-    local info = api_info()
-    return info.host ~= nil and info.host ~= "" and info.host ~= "local"
+local function host_name()
+    local h = api_info().host
+    return (type(h) == "string" and h ~= "") and h or "local"
 end
 
-function M.harness_of(node, summary, status)
+local function is_remote() return host_name() ~= "local" end
+M.is_remote = is_remote
+
+-- Tab titles by session id, refreshed at most once a second.
+local function tab_title(sid)
+    if not sid then return nil end
+    local t = os.time()
+    if shared.titles_at ~= t then
+        shared.titles_at = t
+        local titles = {}
+        local ok, ws = pcall(function() return side2.spaces.state() end)
+        if ok and type(ws) == "table" then
+            for _, tab in ipairs(ws.tabs or {}) do
+                for _, n in ipairs(tab.nodes or {}) do
+                    if n.session_id and n.session_id ~= 0 and not titles[n.session_id] then
+                        titles[n.session_id] = tab.title
+                    end
+                end
+            end
+        end
+        shared.titles = titles
+    end
+    return shared.titles[sid]
+end
+
+local function term_title(sid)
+    local f = side2.terminal and side2.terminal.title
+    if type(f) ~= "function" or not sid then return nil end
+    local ok, t = pcall(f, sid)
+    return ok and type(t) == "string" and t or nil
+end
+
+-- Harness without the transcript_find fallback (stable cache key).
+local function detect(node, summary, status, sid)
+    sid = sid or (type(node) == "table" and node.session_id) or nil
+    if sid and shared.picked[sid] then return shared.picked[sid] end
     local h = HT.detect_harness(node, summary)
     if h then return h end
     status = status or {}
-    return HT.canonical(status.agent_harness)
+    h = HT.canonical(status.agent_harness) or HT.canonical(status.harness)
+    if h then return h end
+    -- shell-launched agents: status detail / source and titles
+    return HT.harness_from_text(status.agent_detail, status.detail, status.agent_source, status.source)
+        or HT.harness_from_title(type(node) == "table" and node.title or nil, tab_title(sid), term_title(sid))
 end
 
-function M.should_offer(node, summary)
+-- node.keep → picker choice → agent status → status / title cues → last
+-- transcript_find result.
+function M.harness_of(node, summary, status, sid)
+    sid = sid or (type(node) == "table" and node.session_id) or nil
+    local h = detect(node, summary, status, sid)
+    if h then return h end
+    local f = sid and shared.found[sid]
+    return f and f.harness or nil
+end
+
+-- A live, plain terminal leaf (not an editor, tool pane or dead session).
+local function eligible(node, summary)
     if type(node) ~= "table" or node.is_split or node.kind == "editor" then return false end
     if node.pane_name and node.pane_name ~= "" then return false end
     if summary and summary.alive == false then return false end
-    if is_remote() then return false end -- transcripts live on the remote host
+    return true
+end
+
+function M.should_offer(node, summary)
+    if not eligible(node, summary) then return false end
+    -- remote transcripts are only reachable through the daemon's transcript_tail
+    if is_remote() and not has_remote_tail() then return false end
     local sid = node.session_id
     local st = (sid and sid ~= 0) and status_of(sid) or {}
-    return M.harness_of(node, summary, st) ~= nil
+    return M.harness_of(node, summary, st, sid) ~= nil
 end
 
 function M.is_active(sid, node, summary)
-    return M.should_offer(node, summary) and view(sid).mode == "chat"
+    if view(sid).mode ~= "chat" or not eligible(node, summary) then return false end
+    return shared.forced[sid] == true or M.should_offer(node, summary)
+end
+
+-- Inline picker / manual choice.
+function M.pick(sid, harness)
+    harness = HT.canonical(harness)
+    shared.picked[sid] = harness
+    shared.readers[sid] = nil
+    if harness then
+        shared.forced[sid] = nil
+        view(sid).mode = "chat"
+    end
+    return harness
 end
 
 function M.set_mode(sid, mode)
@@ -197,56 +297,137 @@ local function leaf_cwd(node, summary)
     return (ui.cwd and ui.cwd()) or ""
 end
 
+-- side2.state.transcript_find(sid, harness, cwd, ext_id), remembered per sid.
+local function find_transcript(sid, h, cwd, ext)
+    local find = state_fn("transcript_find")
+    if not find then return nil end
+    local ok, res = pcall(find, sid, h or "", cwd or "", ext or "")
+    if not ok or type(res) ~= "table" or type(res.path) ~= "string" or res.path == "" then return nil end
+    local f = {
+        path = res.path, harness = HT.canonical(res.harness) or HT.canonical(h),
+        external_session_id = type(res.external_session_id) == "string" and res.external_session_id or "",
+    }
+    shared.found[sid] = f
+    return f
+end
+M._find_transcript = find_transcript
+
+local function remote_reader(h, path)
+    return HT.new_reader(h, path, {
+        transport = HT.remote_transport(state_fn("transcript_tail")),
+        poll_bytes = HT.REMOTE_POLL_BYTES, remote = true,
+    })
+end
+
 -- Returns the reader slot for a leaf, resolving / re-resolving its path.
+-- Local host: the CLI's files on disk (HT.resolve_path), else transcript_find.
+-- Remote host: transcript_find + transcript_tail through the daemon.
 function M.reader_for(sid, node, summary)
     local status = status_of(sid)
-    local h = M.harness_of(node, summary, status)
-    if not h then return nil end
+    local hq = detect(node, summary, status, sid)
+    local remote = is_remote()
+    local can_find = state_fn("transcript_find") ~= nil
+    if not hq and not can_find and not shared.found[sid] then return nil end
+    if remote and not has_remote_tail() then return nil end
     local ext = ext_session_id(node, summary, status)
     local cwd = leaf_cwd(node, summary)
     local override = shared.overrides[sid]
-    local key = table.concat({h, ext, cwd, override or ""}, "|")
+    local key = table.concat({hq or "?", ext, cwd, override or "", host_name()}, "|")
     local rs = shared.readers[sid]
     if rs and rs.key == key then
+        local every = remote and REMOTE_RERESOLVE_S or RERESOLVE_S
         local stale = (not rs.reader and now() - rs.tried >= 3)
-            or (rs.how == "cwd" and now() - rs.tried >= RERESOLVE_S)
+            or ((rs.how == "cwd" or (rs.how == "find" and ext == "")) and now() - rs.tried >= every)
         if not stale then return rs end
     end
-    local path, how = HT.resolve_path(h, {
-        external_session_id = ext, cwd = cwd, override = override, home = shared.home,
-    })
+    local h, path, how, ext_found = hq, nil, nil, nil
+    if override and override ~= "" then
+        path, how = override, "override"
+    elseif not remote and hq then
+        path, how = HT.resolve_path(hq, {external_session_id = ext, cwd = cwd, home = shared.home})
+    end
+    if not path and can_find then
+        local f = find_transcript(sid, hq, cwd, ext)
+        if f then
+            path, how, ext_found = f.path, "find", f.external_session_id
+            h = h or f.harness
+        end
+    end
+    if not h then
+        local f = shared.found[sid]
+        h = f and f.harness
+    end
+    if not h then
+        rs = {key = key, tried = now(), cwd = cwd, ext = ext, remote = remote}
+        shared.readers[sid] = rs
+        return rs
+    end
     if rs and rs.key == key and rs.path == path and rs.reader then
         rs.tried = now()
         return rs
     end
-    rs = {key = key, harness = h, path = path, how = how, tried = now(), cwd = cwd, ext = ext}
+    rs = {key = key, harness = h, path = path, how = how, tried = now(), cwd = cwd, remote = remote,
+        ext = (ext ~= "" and ext) or ext_found or ""}
     if path then
-        rs.reader = HT.new_reader(h, path)
+        if remote and how ~= "override" then
+            rs.reader = remote_reader(h, path)
+        else
+            rs.reader = HT.new_reader(h, path)
+        end
         rs.reader:poll()
+        -- local file unreadable from this process (other user / sandbox): stream
+        -- it through the daemon instead
+        if rs.reader.missing and not rs.reader.remote and has_remote_tail() and how ~= "override" then
+            rs.reader = remote_reader(h, path)
+            rs.reader:poll()
+        end
     end
     shared.readers[sid] = rs
     return rs
 end
 
-local function poll_all()
+-- Poll cadence per reader: local files every POLL_MS; daemon streams gently,
+-- faster while the agent works or the backfill is still catching up.
+local function interval(rs, sid)
+    local r = rs.reader
+    if not r.remote then return POLL_MS end
+    local busy = status_of(sid).agent_state == "working" or r.meta.status_hint == "working" or not r:caught_up()
+    return busy and REMOTE_BUSY_MS or REMOTE_IDLE_MS
+end
+M._interval = interval
+
+-- One loop tick: advance the virtual clock by dt, poll readers that are due,
+-- and return the delay until the next tick.
+local function poll_all(dt)
+    shared.clock = shared.clock + (dt or POLL_MS)
+    local delay
     for sid, args in pairs(shared.seen) do
         local rs = M.reader_for(sid, args[1], args[2])
-        if rs and rs.reader then rs.reader:poll() end
+        if rs and rs.reader then
+            local iv = interval(rs, sid)
+            if shared.clock >= (rs.next_at or 0) then
+                rs.reader:poll()
+                rs.next_at = shared.clock + iv - 20
+                iv = interval(rs, sid)
+            end
+            delay = math.min(delay or iv, iv)
+        end
     end
     shared.seen = {}
+    return delay or POLL_MS
 end
 M.poll_all = poll_all
 
 local function ensure_loop()
     if shared.loop then return end
     shared.loop = true
-    local function tick()
+    local function tick(dt)
         if shared.gen ~= GEN then return end
         if next(shared.seen) == nil then shared.loop = false; return end
-        poll_all()
-        after(POLL_MS, tick)
+        local delay = poll_all(dt)
+        after(delay, function() tick(delay) end)
     end
-    after(POLL_MS, tick)
+    after(POLL_MS, function() tick(POLL_MS) end)
 end
 
 ---------------------------------------------------------------------------
@@ -1009,6 +1190,100 @@ local function draw_header(st, sid, r, ctx, rs, status_key)
     if info ~= "" and room > 40 then d.text(x, y, T.truncate(info, room), th.dim) end
 end
 
+-- Why there is nothing to show yet. Returns title, subtitle.
+function M.notice_text(sid, harness, rs)
+    local host = host_name()
+    local remote = host ~= "local"
+    if remote and not has_remote_tail() then
+        return "Chat view is not available on " .. host,
+            "This side2 daemon cannot stream transcripts (needs transcript_tail). Use the raw terminal."
+    end
+    if not harness then
+        return "No Claude / Codex / Antigravity session detected in this pane",
+            "Pick the agent running here, or go back to the raw terminal."
+    end
+    local label = HT.LABELS[harness] or harness
+    local sub
+    if rs and rs.ext and rs.ext ~= "" then sub = "session " .. short_id(rs.ext)
+    elseif rs and rs.cwd and rs.cwd ~= "" then sub = "newest session in " .. T.short_path(rs.cwd) end
+    if remote then
+        return ("Waiting for %s transcript on %s…"):format(label, host), sub
+    end
+    return ("Waiting for %s transcript…"):format(label), sub
+end
+
+local PICK = {{"claude", "Claude Code"}, {"codex", "Codex"}, {"agy", "Antigravity"}}
+
+local function draw_notice(st, sid, area, ctx, msg, sub, harness)
+    local th = T.theme
+    local lh = ctx.lh
+    local bh, gap = lh + 10, 8
+    -- buttons: one per agent (the current one highlighted) + Raw PTY
+    local buttons = {}
+    if not (is_remote() and not has_remote_tail()) then
+        for _, p in ipairs(PICK) do buttons[#buttons + 1] = {id = p[1], label = p[2]} end
+    end
+    buttons[#buttons + 1] = {id = "raw", label = "Raw PTY (" .. toggle_shortcut() .. ")"}
+    local max_w = math.max(120, area.w - 32)
+    -- greedy rows of buttons that fit inside the card
+    local rows, row, row_w = {}, {}, 0
+    for _, b in ipairs(buttons) do
+        b.w = tw(b.label) + 24
+        local need = (#row > 0 and gap or 0) + b.w
+        if #row > 0 and row_w + need > max_w - 32 then
+            rows[#rows + 1] = {items = row, w = row_w}
+            row, row_w, need = {}, 0, b.w
+        end
+        row[#row + 1] = b
+        row_w = row_w + need
+    end
+    rows[#rows + 1] = {items = row, w = row_w}
+    local widest = 0
+    for _, r in ipairs(rows) do widest = math.max(widest, r.w) end
+    local card_w = math.max(tw(msg), sub and tw(sub) or 0, widest) + 48
+    card_w = math.min(max_w, math.max(math.min(max_w, 360), card_w))
+    local card_h = 16 + lh + (sub and (lh + 6) or 0) + 18 + #rows * (bh + gap) - gap + 16
+    local cx = area.x + math.floor((area.w - card_w) / 2)
+    local cy = area.y + math.max(8, math.floor((area.h - card_h) / 2))
+    d.shadow(cx, cy, card_w, card_h, 10, 12, th.shadow)
+    d.border(cx, cy, card_w, card_h, th.panel_bg, 10, 1, th.panel_border)
+    local y = cy + 16
+    local m = T.truncate(msg, card_w - 24)
+    d.text(cx + math.max(12, math.floor((card_w - tw(m)) / 2)), y, m, th.ink, true)
+    y = y + lh + 6
+    if sub then
+        local sb = T.truncate(sub, card_w - 24)
+        d.text(cx + math.max(12, math.floor((card_w - tw(sb)) / 2)), y, sb, th.dim)
+        y = y + lh
+    end
+    y = y + 18
+    st.notice_buttons = {}
+    for _, r in ipairs(rows) do
+        local bx = cx + math.max(12, math.floor((card_w - r.w) / 2))
+        for _, b in ipairs(r.items) do
+            local cur = b.id == harness
+            local col = b.id == "raw" and th.muted or harness_color(b.id)
+            local rect = {x = bx, y = y, w = math.min(b.w, card_w - 24), h = bh}
+            local hit = T.button("hv_pick_" .. b.id, rect, b.label, {
+                bg = cur and with_alpha(col, 0x33) or th.hover_bg, fg = b.id == "raw" and th.muted or th.ink,
+                border = with_alpha(col, cur and 0xcc or 0x66), radius = 6,
+            })
+            st.notice_buttons[b.id] = rect
+            if hit.clicked then
+                if b.id == "raw" then
+                    M.set_mode(sid, "raw")
+                    shared.forced[sid] = nil
+                else
+                    M.pick(sid, b.id)
+                end
+                focus_leaf(sid)
+            end
+            bx = bx + b.w + gap
+        end
+        y = y + bh + gap
+    end
+end
+
 -- Pane draw: mounted by M.draw_leaf via ui.mount.
 function M.draw(st, dd, r, sid, node, summary, info)
     if not st._hv then M.init(st) end
@@ -1019,8 +1294,9 @@ function M.draw(st, dd, r, sid, node, summary, info)
     local rs = M.reader_for(sid, node, summary)
     ensure_loop()
     local reader = rs and rs.reader
-    local harness = rs and rs.harness or M.harness_of(node, summary, status_of(sid)) or "claude"
-    local ctx = {lh = lh, cw = cw, mlh = mlh, label = HT.LABELS[harness] or harness, hcolor = harness_color(harness)}
+    local harness = rs and rs.harness or M.harness_of(node, summary, status_of(sid), sid)
+    local ctx = {lh = lh, cw = cw, mlh = mlh, label = harness and (HT.LABELS[harness] or harness) or "Agent",
+        hcolor = harness_color(harness), harness = harness}
     info = info or api_info()
     local focused = info.focus == "terminal" and info.session == sid
     st.focused = focused
@@ -1109,15 +1385,12 @@ function M.draw(st, dd, r, sid, node, summary, info)
     end
     local content_h = y + 16
 
-    -- empty state
+    -- empty state: explain why, offer the agent picker and the way back
+    st.notice = nil
     if not reader then
-        local msg = ("Waiting for %s transcript…"):format(ctx.label)
-        local sub
-        if rs and rs.ext and rs.ext ~= "" then sub = "session " .. short_id(rs.ext)
-        elseif rs and rs.cwd and rs.cwd ~= "" then sub = "newest session in " .. T.short_path(rs.cwd) end
-        local cy = stream_r.y + math.floor(stream_r.h / 2) - lh
-        d.text(stream_r.x + math.floor((stream_r.w - tw(msg)) / 2), cy, msg, th.muted)
-        if sub then d.text(stream_r.x + math.floor((stream_r.w - tw(sub)) / 2), cy + lh + 6, sub, th.dim) end
+        local msg, sub = M.notice_text(sid, harness, rs)
+        st.notice = msg
+        draw_notice(st, sid, stream_r, ctx, msg, sub, harness)
     end
 
     -- scrolling
@@ -1257,14 +1530,19 @@ function M.draw_pill(dd, r, sid)
 end
 
 function M.draw_leaf(s, dd, r, sid, node, summary, info)
-    if not M.should_offer(node, summary) then return false end
-    shared.nodes[sid] = node
-    -- self-heal if init.lua has not registered the toggle (or commands reloaded)
-    if side2.commands and side2.commands.get and not side2.commands.get("harness.toggle_view") then M.register(s) end
-    if view(sid).mode == "chat" then
+    if M.is_active(sid, node, summary) then
+        shared.nodes[sid] = node
+        if side2.commands and side2.commands.get and not side2.commands.get("harness.toggle_view") then M.register(s) end
         ui.mount("harness_view_" .. tostring(sid), r, SELF_PATH, sid, node, summary, info)
         return true
     end
+    if not M.should_offer(node, summary) then
+        if eligible(node, summary) then shared.nodes[sid] = node end
+        return false
+    end
+    shared.nodes[sid] = node
+    -- self-heal if init.lua has not registered the toggle (or commands reloaded)
+    if side2.commands and side2.commands.get and not side2.commands.get("harness.toggle_view") then M.register(s) end
     M.draw_pill(dd, r, sid)
     return false
 end
@@ -1272,8 +1550,7 @@ end
 ---------------------------------------------------------------------------
 -- commands
 ---------------------------------------------------------------------------
--- Toggle the focused harness terminal (falls back to the active tab's leaf).
-function M.toggle_focused()
+local function focused_leaf()
     local info = api_info()
     local sid = info.focus == "terminal" and info.session or nil
     local node
@@ -1286,7 +1563,7 @@ function M.toggle_focused()
                 for _, n in ipairs(tab.nodes or {}) do
                     if not n.is_split and sid and n.session_id == sid then node = n end
                 end
-                if not node then
+                if not node and not sid then
                     local n = tab.nodes and tab.nodes[tab.active_leaf or 0]
                     if n and not n.is_split and n.kind ~= "editor" then node = n; sid = n.session_id end
                 end
@@ -1294,9 +1571,44 @@ function M.toggle_focused()
         end
     end
     if not sid or sid == 0 then return nil end
-    node = node or shared.nodes[sid] or {kind = "terminal", session_id = sid}
-    if not M.should_offer(node, nil) and view(sid).mode ~= "chat" then return nil end
-    local mode = M.toggle(sid)
+    return sid, node or shared.nodes[sid] or {kind = "terminal", session_id = sid}
+end
+
+-- Toggle the focused terminal between chat and raw PTY. Never silent: returns
+-- the new mode, or "notice" after telling the user why nothing could toggle.
+function M.toggle_focused()
+    local sid, node = focused_leaf()
+    if not sid then
+        notify("Chat view: focus an agent terminal first (Claude Code, Codex or Antigravity)")
+        return "notice"
+    end
+    if view(sid).mode == "chat" then
+        local mode = M.toggle(sid)
+        shared.forced[sid] = nil
+        focus_leaf(sid)
+        return mode
+    end
+    if not eligible(node, nil) then
+        notify("Chat view: this pane is not a live terminal")
+        return "notice"
+    end
+    if is_remote() and not has_remote_tail() then
+        -- still switch: the view explains that this daemon cannot stream
+        shared.forced[sid] = true
+        notify("Chat view needs transcript support from the daemon on " .. host_name())
+    elseif not M.should_offer(node, nil) then
+        -- not detected yet: ask the daemon on demand, else show the picker
+        local f = find_transcript(sid, nil, leaf_cwd(node, nil), ext_session_id(node, nil, status_of(sid)))
+        if f and f.harness then
+            shared.readers[sid] = nil
+            notify("Chat view: found " .. (HT.LABELS[f.harness] or f.harness) .. " session")
+        else
+            shared.forced[sid] = true
+            notify("No Claude / Codex / Antigravity session detected in this pane: pick one or press "
+                .. toggle_shortcut() .. " to go back")
+        end
+    end
+    local mode = M.set_mode(sid, "chat")
     focus_leaf(sid)
     return mode
 end
