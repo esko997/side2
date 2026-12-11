@@ -447,8 +447,12 @@ int run(const Options &o) {
         constexpr uint64_t kSpaceHoldThresholdNs = 150ull * 1000000ull;
         auto &sc = win.space_chord;
         sc.swallow_nested_text = false;
+        auto emit_space = [&]() {
+          if (!ui.event("text", 0, 0, 0, " "))
+            panes.text(" ");
+        };
         auto replay_nested = [&]() {
-          panes.text(" ");
+          emit_space();
           if (sc.state == DesktopWindow::SpaceChord::State::Nested) {
             auto nk = sc.nested_key;
             auto nt = std::move(sc.nested_text);
@@ -568,12 +572,14 @@ int run(const Options &o) {
         if (k.scancode == SDL_SCANCODE_SPACE) {
           if (sc.state == DesktopWindow::SpaceChord::State::Holding) {
             sc = {};
-            panes.text(" ");
+            if (!ui.event("text", 0, 0, 0, " "))
+              panes.text(" ");
           } else if (sc.state == DesktopWindow::SpaceChord::State::Nested) {
             auto nk = sc.nested_key;
             auto nt = std::move(sc.nested_text);
             sc = {};
-            panes.text(" ");
+            if (!ui.event("text", 0, 0, 0, " "))
+              panes.text(" ");
             if (!ui.event("key", 0, 0, 0, SDL_GetScancodeName(nk.scancode),
                           nk.mod))
               panes.key(nk);

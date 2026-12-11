@@ -198,7 +198,7 @@ local function register_shell_commands(s)
         category = "View",
         shortcut = "Ctrl+B",
         when = "editor",
-        chords = {"Space b s", "Alt+Space b s"},
+        chords = {"Alt+Space b s"},
         run = function() s.sidebar_open = not s.sidebar_open end,
     })
     C.register("view.explorer_toggle", {
@@ -242,7 +242,7 @@ local function register_shell_commands(s)
         title = "Command Palette",
         category = "General",
         shortcut = "Ctrl+Shift+P",
-        chords = {"Space p p", "Alt+Space p p"},
+        chords = {"Alt+Space p p"},
         run = function()
             local pal = ui.state("palette")
             if pal then
@@ -255,7 +255,7 @@ local function register_shell_commands(s)
         title = "Open Settings (Fonts & Keybinds)",
         category = "General",
         shortcut = "Ctrl+,",
-        chords = {"Space ,", "Alt+Space ,"},
+        chords = {"Alt+Space ,"},
         run = function()
             local st = ui.state("settings")
             if st then
@@ -291,7 +291,7 @@ local function register_shell_commands(s)
         title = "Toggle Cross-Host Attention Inbox",
         category = "Agents",
         shortcut = "Alt+I",
-        chords = {"Space a i", "Alt+Space a i"},
+        chords = {"Alt+Space a i"},
         run = function()
             local ib = ui.state("inbox")
             if ib then
@@ -304,7 +304,7 @@ local function register_shell_commands(s)
         title = "Toggle Live UI Inspector",
         category = "View",
         shortcut = "Ctrl+Shift+I",
-        chords = {"Space u i", "Alt+Space u i"},
+        chords = {"Alt+Space u i"},
         run = function()
             local insp = ui.state("inspector")
             if insp then
@@ -317,7 +317,7 @@ local function register_shell_commands(s)
         title = "Toggle Project Results Panel",
         category = "View",
         shortcut = "Alt+R",
-        chords = {"Space r r", "Alt+Space r r"},
+        chords = {"Alt+Space r r"},
         run = function() s.results_open = not s.results_open end,
     })
     C.register("view.results_open", {
@@ -349,7 +349,7 @@ local function register_shell_commands(s)
         title = "Toggle Agent Task Review Workspace",
         category = "Agents",
         shortcut = "Alt+T",
-        chords = {"Space a r", "Alt+Space a r"},
+        chords = {"Alt+Space a r"},
         run = function()
             local tr = ui.state("task_review")
             if tr then
@@ -402,7 +402,7 @@ local function register_shell_commands(s)
             -- Ctrl+Shift+T works everywhere (terminals too); plain Ctrl+T stays editor-only.
             shortcut = tpl.id == "shell" and "Ctrl+Shift+T" or nil,
             chords = tpl.id == "shell"
-                and {{"Ctrl+T", when = "editor"}, {"Space t n", when = "editor"}, "Alt+Space t n"} or nil,
+                and {{"Ctrl+T", when = "editor"}, "Alt+Space t n"} or nil,
             run = function()
                 local _, sp = active_space_and_tab()
                 templates.spawn_tab(tpl.id, sp)

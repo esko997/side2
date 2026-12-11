@@ -400,6 +400,7 @@ function keys.allow_hold_space()
     if #pending_steps > 0 then return false end
     local focus = side2.state and side2.state.focus() or "editor"
     if bare_space_allowed(focus) then return false end
+    if focus == "editor" and (side2._editor_mode or "NORMAL") == "COMMAND" then return false end
     local _, has_more = query_sequences({"space"}, focus, true)
     return has_more
 end
