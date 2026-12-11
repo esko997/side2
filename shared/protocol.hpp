@@ -16,6 +16,7 @@ constexpr uint16_t protocol_version = 1;
 // the highest supported additive revision. Clients can still request v1 and
 // inspect Welcome before sending extension opcodes to older daemons.
 constexpr uint16_t fold_server_revision = 2;
+constexpr uint16_t transcript_server_revision = 3;
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
 #define FIELDS(...)                                                            \
@@ -771,6 +772,27 @@ struct BufferRange {
   bool found{};
   FIELDS(buffer_rev, start_byte, end_byte, found)
 };
+struct TranscriptFind {
+  SessionId session_id;
+  std::string harness, cwd, external_session_id;
+  FIELDS(session_id, harness, cwd, external_session_id)
+};
+struct TranscriptPath {
+  std::string path, harness, external_session_id;
+  FIELDS(path, harness, external_session_id)
+};
+struct TranscriptTail {
+  std::string path;
+  uint64_t offset{};
+  uint32_t max_bytes{262144};
+  FIELDS(path, offset, max_bytes)
+};
+struct TranscriptChunk {
+  std::string data;
+  uint64_t next_offset{}, file_size{};
+  bool truncated{};
+  FIELDS(data, next_offset, file_size, truncated)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -796,7 +818,8 @@ using Message = std::variant<
     TerminalStatusUpdate, TerminalClearFlags, SpaceState, TabState,
     BufferSetCursor, TerminalPaste, AgentReport, AgentStatusUpdate,
     AgentStatusList, AgentStatusListing, BufferAstRange, BufferRange,
-    BufferFoldsRead, BufferFolds>;
+    BufferFoldsRead, BufferFolds, TranscriptFind, TranscriptPath,
+    TranscriptTail, TranscriptChunk>;
 struct Packet {
   RequestId request_id;
   Message message;
