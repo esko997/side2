@@ -2,6 +2,7 @@
 #include "client/theme.hpp"
 #include "shared/embedded_assets.hpp"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -57,6 +58,7 @@ enum Op {
   SetLayout,
   Focus,
   Info,
+  WinCurrent,
   WinOpen,
   WinClose,
   WinList,
@@ -97,6 +99,7 @@ enum Op {
   Redo,
   SaveFile,
   OpenFile,
+  TermKill,
   TermCreate,
   ClipGet,
   ClipSet,
@@ -139,6 +142,10 @@ enum Op {
   HostSelect,
   HostReconnect,
   HostActiveLabel,
+  HostLocalLabel,
+  Hostname,
+  GetSpaceChord,
+  SetSpaceChord,
   ListFonts,
   GetFont,
   SetFont,
@@ -805,7 +812,7 @@ int binding(lua_State *l) {
         lua_rawseti(l, -2, idx);
       };
       if (!u.hosts) {
-        push_host_entry(1, "local", "Local", "connected", true, &ws, "");
+        push_host_entry(1, "local", u.standalone_host_label, "connected", true, &ws, "");
         return 1;
       }
       int idx = 0;
@@ -920,13 +927,16 @@ int binding(lua_State *l) {
         }
       };
       if (!u.hosts) {
-        scan_host("local", "Local", &ws);
+        scan_host("local", u.standalone_host_label, &ws);
         return 1;
       }
       for (const auto &h : u.hosts->list())
         scan_host(h.id, h.label, u.hosts->workspace_for(h.id));
       return 1;
     }
+    case WinCurrent:
+      lua_pushinteger(l, u.current);
+      return 1;
     case WinOpen: {
       WindowOptions o;
       if (lua_istable(l, 1)) {
@@ -1189,6 +1199,13 @@ int binding(lua_State *l) {
       if (op == Editor)
         u.panes->editor(c, *u.font, r, {id});
       break;
+    }
+    case TermKill: {
+      auto id = luaL_checkinteger(l, 1);
+      auto sig = luaL_optinteger(l, 2, 0);
+      lua_pushboolean(l, id > 0 && sig >= 0 && sig <= INT_MAX &&
+                             ws.kill_terminal({uint64_t(id)}, int(sig)));
+      return 1;
     }
     case TermCreate: {
       std::string cwd = lua_isstring(l, 1) ? str(l, 1) : std::string();
@@ -1552,7 +1569,7 @@ int binding(lua_State *l) {
         lua_newtable(l);
         push(l, "local");
         lua_setfield(l, -2, "id");
-        push(l, "Local");
+        push(l, u.standalone_host_label);
         lua_setfield(l, -2, "label");
         push(l, "connected");
         lua_setfield(l, -2, "status");
@@ -1634,8 +1651,41 @@ int binding(lua_State *l) {
         u.hosts->reconnect(str(l, 1));
       return 0;
     }
+    case Hostname:
+      push(l, system_hostname());
+      return 1;
+    case HostLocalLabel: {
+      auto label = str(l, 1);
+      if (u.hosts)
+        u.hosts->set_local_label(std::move(label));
+      else
+        u.standalone_host_label = label.empty() ? system_hostname() : std::move(label);
+      u.windows.invalidate();
+      return 0;
+    }
+    case SetSpaceChord: {
+      luaL_checktype(l, 1, LUA_TTABLE);
+      lua_getfield(l, 1, "threshold_ms");
+      auto ms = luaL_optinteger(l, -1, u.space_chord_threshold_ms);
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "instant_prefix");
+      if (!lua_isnil(l, -1)) {
+        luaL_checktype(l, -1, LUA_TBOOLEAN);
+        u.instant_space_prefix = lua_toboolean(l, -1);
+      }
+      lua_pop(l, 1);
+      u.space_chord_threshold_ms = int(std::clamp<lua_Integer>(ms, 30, 300));
+      return 0;
+    }
+    case GetSpaceChord:
+      lua_createtable(l, 0, 2);
+      lua_pushinteger(l, u.space_chord_threshold_ms);
+      lua_setfield(l, -2, "threshold_ms");
+      lua_pushboolean(l, u.instant_space_prefix);
+      lua_setfield(l, -2, "instant_prefix");
+      return 1;
     case HostActiveLabel: {
-      push(l, u.hosts ? u.hosts->active_label() : "Local");
+      push(l, u.hosts ? u.hosts->active_label() : u.standalone_host_label);
       return 1;
     }
     case ListFonts: {
@@ -1875,7 +1925,9 @@ void table(lua_State *l, Ui *u, const char *name,
 }
 } // namespace
 Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
-    : path(std::move(script)), panes(&p), windows(win), hosts(h) {
+    : path(std::move(script)), panes(&p), windows(win), hosts(h), current(win.active) {
+  if (!hosts)
+    standalone_host_label = system_hostname();
   L = luaL_newstate();
   if (!L)
     throw std::runtime_error("Lua allocation failed");
@@ -1891,7 +1943,10 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
   table(L, this, "clipboard", {{"get", ClipGet}, {"set", ClipSet}});
   table(L, this, "fs", {{"list", FsList}});
   table(L, this, "system",
-        {{"set_cursor", SetCursor},
+        {{"hostname", Hostname},
+         {"get_space_chord", GetSpaceChord},
+         {"set_space_chord", SetSpaceChord},
+         {"set_cursor", SetCursor},
          {"zoom", ZoomFont},
          {"font_size", FontSize},
          {"after", AfterTimer},
@@ -1920,7 +1975,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"clear_flags", ClearFlags},
          {"status", TermStatus}});
   table(L, this, "hosts",
-        {{"list", HostList},
+        {{"set_local_label", HostLocalLabel},
+         {"list", HostList},
          {"add", HostAdd},
          {"remove", HostRemove},
          {"select", HostSelect},
@@ -1960,7 +2016,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"fold_vertical", FoldVertical},
          {"paste", PasteClip}});
   table(L, this, "window",
-        {{"open", WinOpen},
+        {{"current", WinCurrent},
+         {"open", WinOpen},
          {"close", WinClose},
          {"list", WinList},
          {"describe", WinDescribe},
@@ -1993,6 +2050,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"buffers", Buffers},
          {"terminal", Attach},
          {"terminal_create", TermCreate},
+         {"terminal_kill", TermKill},
          {"buffer", Open},
          {"layout_get", GetLayout},
          {"layout_set", SetLayout},
@@ -2181,6 +2239,20 @@ bool Ui::event(const char *kind, float x, float y, float delta, const char *key,
 void Ui::notify(const char *name) {
   if (module != -1)
     call(module, name, 0);
+}
+void Ui::window_focus(bool gained) {
+  if (module != -1) {
+    lua_pushinteger(L, current);
+    lua_pushboolean(L, gained);
+    call(module, "on_window_focus", 2);
+  }
+}
+void Ui::window_closed(const std::string &role) {
+  if (module != -1) {
+    lua_pushinteger(L, current);
+    push(L, role);
+    call(module, "on_window_closed", 2);
+  }
 }
 void Ui::focus(std::string name) {
   if (module == -1)

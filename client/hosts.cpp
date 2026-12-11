@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <csignal>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -89,10 +90,27 @@ void HostManager::Remote::join_connector() {
     connector.join();
 }
 
+std::string system_hostname() {
+  char name[HOST_NAME_MAX + 1]{};
+  if (gethostname(name, sizeof(name)) != 0)
+    return {};
+  std::string result(name);
+  result.erase(result.find_last_not_of(" \t\r\n\f\v") + 1);
+  return result;
+}
+
+void HostManager::set_local_label(std::string label) {
+  if (label.empty())
+    label = system_hostname();
+  local_label = label.empty() ? "Local" : std::move(label);
+}
+
 HostManager::HostManager(Workspace &local, std::function<void()> wake,
                          std::function<void(Workspace &)> on_switch)
     : local_ws(local), wake_ui(std::move(wake)),
-      on_active_changed(std::move(on_switch)) {}
+      on_active_changed(std::move(on_switch)) {
+  set_local_label({});
+}
 
 HostManager::~HostManager() { remotes.clear(); }
 
@@ -337,16 +355,16 @@ Workspace *HostManager::workspace_for(const std::string &id) {
 
 std::string HostManager::active_label() const {
   if (current_id == "local")
-    return "Local";
+    return local_label;
   for (const auto &r : remotes)
     if (r->spec.id == current_id)
       return r->spec.label;
-  return "Local";
+  return local_label;
 }
 
 std::vector<HostInfo> HostManager::list() const {
   std::vector<HostInfo> out;
-  out.push_back({"local", "Local", "", "", HostStatus::Connected,
+  out.push_back({"local", local_label, "", "", HostStatus::Connected,
                  current_id == "local", local_ws.space_state.spaces.size()});
   for (const auto &r : remotes) {
     out.push_back({r->spec.id, r->spec.label, r->spec.ssh, r->error, r->status,

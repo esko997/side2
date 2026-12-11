@@ -20,6 +20,12 @@ public:
   Windows &windows;
   HostManager *hosts{};
   WindowId current{};
+  int space_chord_threshold_ms{85};
+  bool instant_space_prefix{true};
+  uint64_t space_chord_threshold_ns() const {
+    return uint64_t(space_chord_threshold_ms) * 1000000;
+  }
+  std::string standalone_host_label;
   Scene *scene{};
   Font *font{};
   int base_font_px{14};
@@ -39,6 +45,8 @@ public:
              const char *key = "", SDL_Keymod mods = SDL_KMOD_NONE,
              int button = 0, int clicks = 0);
   void notify(const char *name);
+  void window_focus(bool gained);
+  void window_closed(const std::string &role);
   void draw(Scene &, Font &, int w, int h);
   void focus(std::string name);
 };

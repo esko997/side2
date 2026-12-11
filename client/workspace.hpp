@@ -19,6 +19,9 @@ class Workspace {
   uint64_t serial{};
   std::function<void()> wake_ui;
   bool wake_pending{};
+  std::set<SessionId> waiting_for_exit;
+  void forget_terminal(SessionId);
+  void remove_exited_terminal(SessionId);
   void init_connection();
   void read_loop();
   void apply(Message &);
@@ -56,6 +59,7 @@ public:
   Message request(Message);
   void drain();
   void refresh_workspace();
+  bool kill_terminal(SessionId sid, int sig = 0);
   void terminal(SessionId); // zero creates
   SessionId terminal_create(const std::string &cwd,
                             const std::vector<std::string> &argv,

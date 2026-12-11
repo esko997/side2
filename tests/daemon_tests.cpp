@@ -644,6 +644,49 @@ uint64_t hash_bytes(std::string_view data) {
   return value;
 }
 #ifdef SIDE2_TEST_DESKTOP
+void terminal_kill(Fixture &f) {
+  ui::Workspace ws(f.socket, [] {});
+  Client observer(f.socket);
+  auto other = ws.terminal_create(f.root, {"/bin/sleep", "60"});
+  for (int sig : {0, SIGTERM}) {
+    auto sid = ws.terminal_create(f.root, {"/bin/sleep", "60"});
+    observer.call<TerminalFrame>(TerminalAttach{sid, {}});
+    if (sig)
+      ws.terminal(other); // Killing a background pane preserves the active one.
+    check(!ws.kill_terminal(sid, -1) && ws.statuses.at(sid).alive,
+          "invalid signal leaves terminal alive");
+    check(sig ? ws.kill_terminal(sid, sig) : ws.kill_terminal(sid),
+          "live terminal kill accepted");
+    auto exited = observer.push<TerminalExited>(
+        [&](auto &e) { return e.session_id == sid; });
+    check(exited.term_signal == (sig ? sig : SIGHUP),
+          "child received requested signal");
+    auto deadline = std::chrono::steady_clock::now() + 2s;
+    do {
+      ws.drain();
+      if (!ws.statuses.contains(sid))
+        break;
+      std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    auto list = observer.call<TerminalListing>(TerminalList{});
+    check(list.terminals.size() == 1 &&
+              list.terminals.front().session_id == other,
+          "live PTY removed from daemon after exit");
+    check(!ws.statuses.contains(sid) && !ws.screens.contains(sid) &&
+              !ws.subscribed.contains(sid) && !ws.agent_statuses.contains(sid) &&
+              !ws.unread.contains(sid) && !ws.attention.contains(sid),
+          "retired terminal caches cleared");
+    check(ws.screen.session_id == (sig ? other : SessionId{}),
+          "only the killed active screen is cleared");
+    check(!ws.kill_terminal(sid), "missing terminal returns false");
+  }
+  auto finished = ws.terminal_create(f.root, {"/bin/true"});
+  observer.push<TerminalStatusUpdate>(
+      [&](auto &st) { return st.session_id == finished && !st.alive; });
+  check(ws.kill_terminal(finished) && !ws.statuses.contains(finished),
+        "already exited session removed immediately");
+}
+
 void rapid_editor_input(Fixture &f) {
   ui::Workspace ws(f.socket, [] {});
   ws.open({});
@@ -1368,8 +1411,10 @@ int main(int argc, char **argv) {
     else if (suite == "client_hydration")
       reconnect(f, argv[3], argv[4]);
 #ifdef SIDE2_TEST_DESKTOP
-    else if (suite == "client_input")
+    else if (suite == "client_input") {
       rapid_editor_input(f);
+      terminal_kill(f);
+    }
 #endif
     else if (suite == "lag")
       lag(f);
