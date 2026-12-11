@@ -260,6 +260,12 @@ function M.save_to_fleet(spec)
     elseif side2.system and side2.system.config_write then
         side2.system.config_write("fleet.lua", content)
     end
+    if side2.ui and side2.ui.load then
+        local ok, cs = pcall(side2.ui.load, "config_sync.lua")
+        if ok and cs and cs.broadcast_file then
+            pcall(cs.broadcast_file, "fleet.lua", content)
+        end
+    end
     if not M.is_self(spec) and side2.hosts and side2.hosts.add then
         side2.hosts.add(spec)
     end

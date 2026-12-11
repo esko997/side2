@@ -129,7 +129,14 @@ local function save_user_keybinds()
         lines[#lines + 1] = ("    [%q] = %q,"):format(id, user_overrides[id])
     end
     lines[#lines + 1] = "}"
-    pcall(side2.system.config_write, "keybinds.lua", table.concat(lines, "\n") .. "\n")
+    local content = table.concat(lines, "\n") .. "\n"
+    pcall(side2.system.config_write, "keybinds.lua", content)
+    if side2.ui and side2.ui.load then
+        local ok, cs = pcall(side2.ui.load, "config_sync.lua")
+        if ok and cs and cs.broadcast_file then
+            pcall(cs.broadcast_file, "keybinds.lua", content)
+        end
+    end
 end
 
 -- Extra chords may be plain strings (inherit the command's `when`) or
