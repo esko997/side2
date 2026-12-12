@@ -7,6 +7,15 @@
 -- Self-host detection: any entry matching this machine's hostname is NOT added
 -- as an SSH remote; instead its label is applied to the local host via
 -- side2.hosts.set_local_label() so the sidebar looks identical on every host.
+--
+-- LAN -> Tailscale fallback: every remote gets an ordered `ssh_fallbacks` list
+-- that the desktop client tries, within the same connect attempt, when the
+-- primary `ssh` target is unreachable (laptop off the home network):
+--   ssh_fallbacks = {...} / ssh_fallback = "..."   explicit targets
+--   tailscale = "steam-machine1" or "me@100.96.43.31"  (user@ from ssh if omitted)
+--   tailscale_host / tailscale_ip                   discovered (e.g. Switchyard)
+--   synthesized "<user>@<hostname or id>" when `ssh` is a LAN address, unless
+--   no_tailscale_fallback = true (which also drops discovered Tailscale targets)
 
 local M = {}
 
@@ -66,6 +75,124 @@ function M.is_self(spec, self_name)
         end
     end
     return false
+end
+
+-- Transport class of an ssh target; mirrors classify_transport() in
+-- client/hosts.cpp: "tailscale" (100.64/10, fd7a:115c:a1e0::/48, *.ts.net,
+-- short MagicDNS names), "lan" (RFC 1918, link-local, *.lan/.local/.home.arpa)
+-- or "custom".
+function M.classify_transport(target)
+    local h = trim(target):lower()
+    h = h:match("@([^@]*)$") or h
+    if h:sub(1, 1) == "[" then h = h:match("^%[([^%]]*)%]") or h:sub(2) end
+    if h == "" then return "custom" end
+    local a, b, c, d = h:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if a then
+        a, b = tonumber(a), tonumber(b)
+        if a > 255 or b > 255 or tonumber(c) > 255 or tonumber(d) > 255 then return "custom" end
+        if a == 100 and b >= 64 and b <= 127 then return "tailscale" end
+        if a == 10 or (a == 192 and b == 168) or (a == 172 and b >= 16 and b <= 31)
+            or (a == 169 and b == 254) then
+            return "lan"
+        end
+        return "custom"
+    end
+    local hostport = h:match("^([^:]+):%d+$")
+    if h:find(":", 1, true) and not hostport then -- IPv6 literal
+        if h:match("^fd7a:115c:a1e0:") then return "tailscale" end
+        if h:match("^f[cd]%x%x:") or h:match("^fe[89ab]%x:") then return "lan" end
+        return "custom"
+    end
+    h = hostport or h
+    h = h:gsub("%.$", "")
+    if h:match("%.ts%.net$") then return "tailscale" end
+    if h:match("%.lan$") or h:match("%.local$") or h:match("%.home%.arpa$") or h:match("%.localdomain$") then
+        return "lan"
+    end
+    if h == "localhost" then return "custom" end
+    if not h:find(".", 1, true) then return "tailscale" end
+    return "custom"
+end
+
+local function ssh_user(target)
+    return trim(target):match("^(.*)@")
+end
+
+local function ssh_host(target)
+    local t = trim(target)
+    return t:match("@([^@]*)$") or t
+end
+
+-- A bare MagicDNS-style machine name (steam-machine1), not an IP or FQDN.
+local function machine_name(n)
+    if type(n) ~= "string" then return nil end
+    n = trim(n):lower()
+    if n == "" or n == "local" or n == "localhost" or not n:match("^%a[%w%-]*$") then return nil end
+    return n
+end
+
+-- Ordered, de-duplicated fallback targets for a host spec.
+-- Returns the list and a set of entries derived from other fields (Tailscale
+-- names, synthesized targets) so serialization only persists explicit ones.
+function M.fallbacks_for(spec)
+    local out, derived, seen = {}, {}, {}
+    if type(spec) ~= "table" then return out, derived end
+    local primary = trim(spec.ssh or "")
+    seen[primary] = true
+    local user = ssh_user(primary)
+    local function with_user(t)
+        if not t:find("@", 1, true) and user and user ~= "" then return user .. "@" .. t end
+        return t
+    end
+    local function add(t, is_derived, add_user)
+        if type(t) ~= "string" then return end
+        t = trim(t)
+        if t == "" then return end
+        if add_user then t = with_user(t) end
+        if seen[t] then return end
+        seen[t] = true
+        out[#out + 1] = t
+        if is_derived then derived[t] = true end
+    end
+    local was_derived = type(spec._derived_fallbacks) == "table" and spec._derived_fallbacks or {}
+    if type(spec.ssh_fallbacks) == "table" then
+        for _, t in ipairs(spec.ssh_fallbacks) do
+            if not was_derived[t] then add(t, false, false) end
+        end
+    elseif type(spec.ssh_fallbacks) == "string" then
+        add(spec.ssh_fallbacks, false, false)
+    end
+    add(spec.ssh_fallback, true, false)
+    add(spec.tailscale, true, true)
+    if primary == "" then return out, derived end
+    if spec.no_tailscale_fallback ~= true then
+        add(spec.tailscale_host, true, true)
+        add(spec.tailscale_ip, true, true)
+        local has_ts = false
+        for _, t in ipairs(out) do
+            if M.classify_transport(t) == "tailscale" then has_ts = true end
+        end
+        if not has_ts and M.classify_transport(primary) == "lan" then
+            local primary_host = ssh_host(primary):lower()
+            local cands = {spec.hostname, spec.expected_hostname, spec.id}
+            for i = 1, 3 do -- not ipairs: earlier candidates may be nil
+                local name = machine_name(cands[i])
+                if name and name ~= primary_host then
+                    add(name, true, true)
+                    break
+                end
+            end
+        end
+    end
+    return out, derived
+end
+
+-- Copy of a spec with `ssh_fallbacks` resolved, as handed to side2.hosts.add.
+function M.host_spec(spec)
+    local copy = {}
+    for k, v in pairs(spec or {}) do copy[k] = v end
+    copy.ssh_fallbacks, copy._derived_fallbacks = M.fallbacks_for(spec)
+    return copy
 end
 
 local function read_lua_table(src, chunk_name)
@@ -153,18 +280,48 @@ function M.parse_switchyard_hosts(raw, auto_connect)
     local data = decode(raw:sub(start_idx))
     if type(data) ~= "table" or type(data.hosts) ~= "table" then return {} end
     local out = {}
+    -- Tailscale coordinates may sit on the host or its collector, flat or nested.
+    local function tailscale_of(h)
+        local host, ip
+        for _, src in ipairs({h, h.collector}) do
+            if type(src) == "table" then
+                local ts = src.tailscale
+                if type(ts) == "table" then
+                    host = host or ts.host or ts.hostname or ts.dns_name or ts.name
+                    ip = ip or ts.ip or (type(ts.ips) == "table" and ts.ips[1]) or nil
+                elseif type(ts) == "string" and ts ~= "" then
+                    if M.classify_transport(ts) == "tailscale" and ts:match("^[%d%.]+$") then ip = ip or ts
+                    else host = host or ts end
+                end
+                host = host or src.tailscale_host or src.tailscale_dns or src.tailscale_hostname
+                ip = ip or src.tailscale_ip
+            end
+        end
+        local function clean(v)
+            if type(v) ~= "string" then return nil end
+            v = trim(v):gsub("%.$", "")
+            return v ~= "" and v or nil
+        end
+        return clean(host), clean(ip)
+    end
     for _, h in ipairs(data.hosts) do
         if type(h) == "table" and h.platform == "linux" and type(h.collector) == "table"
             and h.collector.transport == "ssh" and type(h.collector.target) == "string"
             and h.collector.target ~= "" and type(h.id) == "string" and h.id ~= "" then
-            out[#out + 1] = {
+            local ts_host, ts_ip = tailscale_of(h)
+            local spec = {
                 id = h.id,
                 label = (type(h.id) == "string" and h.id ~= "") and h.id or h.name,
                 ssh = h.collector.target,
                 hostname = h.collector.expected_hostname or h.id,
+                tailscale_host = ts_host,
+                tailscale_ip = ts_ip,
                 auto_connect = auto_connect == true,
                 source = "switchyard",
             }
+            -- LAN target + Tailscale/hostname: works off-LAN out of the box.
+            spec.ssh_fallbacks, spec._derived_fallbacks = M.fallbacks_for(spec)
+            out[#out + 1] = spec
         end
     end
     return out
@@ -198,11 +355,21 @@ end
 -- Serialize one host entry for hosts.lua / fleet.lua.
 local function entry(h)
     local fields = {"id = " .. string.format("%q", h.id)}
-    for _, key in ipairs({"label", "ssh", "hostname"}) do
-        if h[key] and h[key] ~= "" then
+    for _, key in ipairs({"label", "ssh", "hostname", "ssh_fallback", "tailscale", "tailscale_host", "tailscale_ip"}) do
+        if type(h[key]) == "string" and h[key] ~= "" then
             fields[#fields + 1] = key .. " = " .. string.format("%q", h[key])
         end
     end
+    -- Only explicit fallbacks; derived ones are recomputed on every load.
+    if type(h.ssh_fallbacks) == "table" then
+        local derived = type(h._derived_fallbacks) == "table" and h._derived_fallbacks or {}
+        local list = {}
+        for _, t in ipairs(h.ssh_fallbacks) do
+            if type(t) == "string" and t ~= "" and not derived[t] then list[#list + 1] = string.format("%q", t) end
+        end
+        if #list > 0 then fields[#fields + 1] = "ssh_fallbacks = {" .. table.concat(list, ", ") .. "}" end
+    end
+    if h.no_tailscale_fallback == true then fields[#fields + 1] = "no_tailscale_fallback = true" end
     if h.cmd then
         local args = {}
         for i, arg in ipairs(h.cmd) do args[i] = string.format("%q", arg) end
@@ -227,7 +394,7 @@ function M.edit(id, spec)
         end
     end
     if spec then
-        if side2.hosts and side2.hosts.add then side2.hosts.add(spec) end
+        if side2.hosts and side2.hosts.add then side2.hosts.add(M.host_spec(spec)) end
     else
         if side2.hosts and side2.hosts.remove then side2.hosts.remove(id) end
     end
@@ -267,7 +434,7 @@ function M.save_to_fleet(spec)
         end
     end
     if not M.is_self(spec) and side2.hosts and side2.hosts.add then
-        side2.hosts.add(spec)
+        side2.hosts.add(M.host_spec(spec))
     end
     return true
 end
@@ -318,6 +485,7 @@ function M.resolve_fleet(opts)
                 self_label = h.label or h.id or self_label
             else
                 if h.auto_connect == nil then h.auto_connect = (h.source ~= "switchyard") end
+                h.ssh_fallbacks, h._derived_fallbacks = M.fallbacks_for(h)
                 remotes[#remotes + 1] = h
                 meta[h.id] = h
             end

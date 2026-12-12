@@ -1,5 +1,6 @@
 #include "daemon/agent_status.hpp"
 #include "shared/io.hpp"
+#include "tools/ws_bridge.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -145,7 +146,9 @@ void usage() {
       "  wait <session_id> [--timeout SEC]\n"
       "  hook-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
       "  mcp-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
-      "  register-session <session_id> --harness <name> --external-id <id> [--cwd DIR]");
+      "  register-session <session_id> --harness <name> --external-id <id> [--cwd DIR]\n"
+      "  ws-serve [--listen ADDR:PORT] [--token TOK | --token-file PATH] [--socket SOCK] [--print-token]\n"
+      "           Phone Protocol v1 WebSocket bridge (docs/PHONE_PROTOCOL.md)");
 }
 
 int install_mcp_config(const std::string &harness, bool dry_run,
@@ -425,6 +428,8 @@ int main(int argc, char **argv) {
       }
       return install_mcp_config(harness, dry_run, std::move(cfg));
     }
+    if (cmd == "ws-serve") // connects per phone; must not hold a socket here
+      return side2::phone::ws_serve_main(argc - i, argv + i, path);
     auto sock = connect_local(path);
     if (cmd == "connect")
       return stdio_connect_bridge(sock.fd);

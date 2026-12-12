@@ -55,7 +55,7 @@ add_executable(side2d
   daemon/server.cpp daemon/store.cpp daemon/terminal.cpp daemon/agent_status.cpp
   daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
   daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
-  tools/side2ctl.cpp tools/mcp_bridge.cpp)
+  tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp)
 target_compile_definitions(side2d PRIVATE SIDE2_UNIFIED_BINARY=1)
 
 find_package(PkgConfig REQUIRED)
@@ -83,7 +83,7 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-  foreach(suite mcp_server mcp_benchmark cli_and_resume)
+  foreach(suite mcp_server mcp_benchmark cli_and_resume phone_ws_test)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 40 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
   endforeach()

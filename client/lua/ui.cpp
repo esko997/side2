@@ -1742,6 +1742,16 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "active");
         lua_pushinteger(l, int(h.spaces));
         lua_setfield(l, -2, "spaces");
+        lua_newtable(l);
+        for (size_t j = 0; j < h.ssh_fallbacks.size(); ++j) {
+          push(l, h.ssh_fallbacks[j]);
+          lua_rawseti(l, -2, int(j + 1));
+        }
+        lua_setfield(l, -2, "ssh_fallbacks");
+        push(l, h.active_target);
+        lua_setfield(l, -2, "active_target");
+        push(l, h.transport);
+        lua_setfield(l, -2, "transport");
         lua_rawseti(l, -2, ++idx);
       }
       return 1;
@@ -1761,6 +1771,26 @@ int binding(lua_State *l) {
       lua_getfield(l, 1, "ssh");
       if (lua_isstring(l, -1))
         spec.ssh = str(l, -1);
+      lua_pop(l, 1);
+      auto add_fallback = [&](std::string t) {
+        if (!t.empty() && t != spec.ssh &&
+            std::find(spec.ssh_fallbacks.begin(), spec.ssh_fallbacks.end(), t) ==
+                spec.ssh_fallbacks.end())
+          spec.ssh_fallbacks.push_back(std::move(t));
+      };
+      lua_getfield(l, 1, "ssh_fallbacks");
+      if (lua_istable(l, -1)) {
+        for (int j = 1; j <= int(lua_objlen(l, -1)); ++j) {
+          lua_rawgeti(l, -1, j);
+          if (lua_type(l, -1) == LUA_TSTRING)
+            add_fallback(str(l, -1));
+          lua_pop(l, 1);
+        }
+      }
+      lua_pop(l, 1);
+      lua_getfield(l, 1, "ssh_fallback");
+      if (lua_type(l, -1) == LUA_TSTRING)
+        add_fallback(str(l, -1));
       lua_pop(l, 1);
       lua_getfield(l, 1, "auto_connect");
       if (!lua_isnil(l, -1))
