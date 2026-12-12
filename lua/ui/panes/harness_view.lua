@@ -640,6 +640,7 @@ local function open_ref(ref, st)
         templates.split_leaf(tab, source, true, {kind = "editor", buffer_id = bid})
     end
 end
+
 M.open_ref = open_ref
 
 local function md_blocks(text)
@@ -696,7 +697,7 @@ M._md_blocks = md_blocks
 ---------------------------------------------------------------------------
 -- entry layout → cached draw ops (positions relative to the entry origin)
 ---------------------------------------------------------------------------
--- ops: {k="rect"|"border"|"text"|"mono"|"hit"|"circle", ...}; colors are theme
+-- ops: {k = "rect"|"border"|"text"|"mono"|"hit"|"circle", ...}; colors are theme
 -- keys (strings) or numbers, resolved at draw time so themes repaint live.
 
 local function diff_color(line)
@@ -732,20 +733,24 @@ local function linked_lines(ops, text, x, y, width, ctx, uid, style)
             ranges = wrap_ranges(line, width)
         end
         local tint = style.diff and diff_color(line)
+        local first_ref = 1
         for _, span in ipairs(ranges) do
             if style.max_rows and rows >= style.max_rows then return y, true end
             rows = rows + 1
             local a, b = span[1], span[2]
             if tint then
-                ops[#ops + 1] = {k="tint", x=x-4, y=y, w=width+8, h=height, c=tint}
+                ops[#ops + 1] = {k = "tint", x = x - 4, y = y, w = width + 8, h = height, c = tint}
             end
-            ops[#ops + 1] = {k=style.mono and "mono" or "text", x=x, y=y, s=line:sub(a,b),
-                c=tint or style.color, bold=style.bold}
-            for _, ref in ipairs(refs) do
+            ops[#ops + 1] = {k = style.mono and "mono" or "text", x = x, y = y, s = line:sub(a, b),
+                c=tint or style.color, bold = style.bold}
+            while refs[first_ref] and refs[first_ref].last < a do first_ref = first_ref + 1 end
+            for i = first_ref, #refs do
+                local ref = refs[i]
+                if ref.first > b then break end
                 local l, r = math.max(a, ref.first), math.min(b, ref.last)
                 if l <= r then
-                    ops[#ops + 1] = {k="link", ref=ref, id="ref_"..uid.."_"..#ops.."_"..y,
-                        x=x+measure(line:sub(a,l-1)), y=y, w=measure(line:sub(l,r)), h=height}
+                    ops[#ops + 1] = {k = "link", ref = ref, id = "ref_" .. uid .. "_" .. #ops .. "_" .. y,
+                        x = x + measure(line:sub(a, l - 1)), y = y, w = measure(line:sub(l, r)), h = height}
                 end
             end
             y = y + height
@@ -780,9 +785,9 @@ local function layout_markdown(ops, text, y, w, ctx, uid, fg)
             y = y + math.floor(ctx.lh * 0.5)
         elseif b.text then
             local x = b.mark and tw(b.mark) or 0
-            if b.mark then ops[#ops + 1] = {k="text", x=0, y=y, s=b.mark, c="accent"} end
+            if b.mark then ops[#ops + 1] = {k = "text", x = 0, y = y, s = b.mark, c = "accent"} end
             if b.kind == "heading" then y = y + 4 end
-            y = linked_lines(ops, b.source, x, y, w-x, ctx, uid, {color=fg, bold=b.kind=="heading"})
+            y = linked_lines(ops, b.source, x, y, w - x, ctx, uid, {color = fg, bold = b.kind == "heading"})
             y = y + (b.kind == "heading" and 4 or b.kind == "para" and 2 or 0)
         elseif b.kind == "code" or b.kind == "table" then
             n = n + 1
@@ -806,7 +811,7 @@ local function layout_entry(e, w, ctx, st, prev)
         local bx = w - bw
         local bubble = {k = "border", x = bx, y = 0, w = bw, bg = "active_bg", r = 10, bc = "accent_dim"}
         ops[#ops + 1] = bubble
-        h = linked_lines(ops, e.text, bx+14, 8, bw-28, ctx, e.uid, {color="ink"}) + 8
+        h = linked_lines(ops, e.text, bx + 14, 8, bw - 28, ctx, e.uid, {color = "ink"}) + 8
         bubble.h = h
     elseif e.role == "assistant" then
         h = layout_markdown(ops, e.text, 0, w, ctx, e.uid, "ink")
@@ -842,13 +847,13 @@ local function layout_entry(e, w, ctx, st, prev)
         if open then
             local function section(title, text, diff)
                 if not text or text == "" then return end
-                body[#body + 1] = {k="text", x=12, y=hh+bh+4, s=title, c="dim"}
+                body[#body + 1] = {k = "text", x = 12, y = hh + bh + 4, s = title, c = "dim"}
                 bh = bh + lh + 6
-                local box = {k="rect", x=10, y=hh+bh, w=w-20, c="input_bg", r=5}
+                local box = {k = "rect", x = 10, y = hh + bh, w = w - 20, c = "input_bg", r = 5}
                 body[#body + 1] = box
-                local bottom = linked_lines(body, text, 18, box.y+6, w-36, ctx, e.uid, {
-                    mono=true, diff=diff or text:match("^@@") or text:find("\n@@",1,true),
-                    color=title=="Output" and e.is_error and "exited" or "ink"})
+                local bottom = linked_lines(body, text, 18, box.y + 6, w - 36, ctx, e.uid, {
+                    mono=true, diff = diff or text:match("^@@") or text:find("\n@@", 1, true),
+                    color=title == "Output" and e.is_error and "exited" or "ink"})
                 box.h = bottom - box.y + 6
                 bh = bh + box.h + 4
             end
@@ -875,14 +880,14 @@ local function layout_entry(e, w, ctx, st, prev)
         local end_x = w - tw(chev) - 18
         if end_x - sx > tw(count_label) + 30 then
             end_x = end_x - tw(count_label) - 6
-            ops[#ops+1] = {k="text", x=end_x, y=6, s=count_label, c="dim"}
+            ops[#ops + 1] = {k = "text", x = end_x, y = 6, s = count_label, c = "dim"}
         end
         local summary, room = e.target or e.summary, end_x - sx - 6
         if summary and summary ~= "" and room > 12 then
             local label = T.truncate(summary, room)
-            ops[#ops+1] = {k="text", x=sx, y=6, s=label, c="muted"}
+            ops[#ops + 1] = {k = "text", x = sx, y = 6, s = label, c = "muted"}
             local ref = e.target and file_ref(e.target, true)
-            if ref then ops[#ops+1] = {k="link", id="target_"..e.uid, ref=ref, x=sx, y=6, w=tw(label), h=lh} end
+            if ref then ops[#ops + 1] = {k = "link", id = "target_" .. e.uid, ref = ref, x = sx, y = 6, w = tw(label), h = lh} end
         end
         ops[#ops + 1] = {k = "text", x = w - tw(chev) - 10, y = 6, s = chev, c = "dim"}
         for _, op in ipairs(body) do ops[#ops + 1] = op end
@@ -936,19 +941,19 @@ local function run_ops(st, ops, ox, oy, clip)
             end
         elseif k == "tint" then
             if y + op.h > clip.y and y < clip.y + clip.h then
-                d.rect(ox+op.x, y, op.w, op.h, with_alpha(color(op.c), 0x20))
+                d.rect(ox + op.x, y, op.w, op.h, with_alpha(color(op.c), 0x20))
             end
         elseif k == "link" then
             local x, hy = ox + op.x, math.max(y, clip.y)
             local h = math.min(y + op.h, clip.y + clip.h) - hy
             if h > 0 then
-                st.hit_rects[op.id] = {x=x, y=hy, w=op.w, h=h}
+                st.hit_rects[op.id] = {x = x, y = hy, w = op.w, h = h}
                 local hit = ui.hit(op.id, x, hy, op.w, h)
                 if hit.hovered then
-                    ui.set_cursor("pointer")
+                    if ui.set_cursor then ui.set_cursor("pointer") end
                     d.rect(x, hy, op.w, h, with_alpha(T.theme.accent, 0x25))
                 end
-                d.rect(x, y+op.h-1, op.w, 1, with_alpha(T.theme.accent, hit.hovered and 0xff or 0x88))
+                d.rect(x, y + op.h - 1, op.w, 1, with_alpha(T.theme.accent, hit.hovered and 0xff or 0x88))
                 if hit.clicked then open_ref(op.ref, st) end
             end
         elseif k == "rect" then
@@ -969,7 +974,9 @@ local function run_ops(st, ops, ox, oy, clip)
                 end
                 if hit.clicked and op.act == "expand" then
                     st.expanded[op.uid] = not st.expanded[op.uid]
-                    st.relayout = true
+                    -- Keep the header in place when opening a large result at the live edge.
+                    st.follow, st.to_bottom, st.check_follow = false, false, true
+                    d.request_animation_frame()
                 end
             end
         elseif k == "copy" then
@@ -1593,7 +1600,6 @@ function M.draw(st, dd, r, sid, node, summary, info)
             if it.faded then d.rect(ox, top, content_w, it.l.h, with_alpha(th.editor_bg, 0x77)) end
         end
     end
-    if st.relayout then st.relayout = false end
     -- scrollbar
     if max_scroll > 0 then
         local th_h = math.max(24, math.floor(stream_r.h * stream_r.h / content_h))
@@ -1612,7 +1618,10 @@ function M.draw(st, dd, r, sid, node, summary, info)
         d.shadow(jx, jy, w, lh + 10, 8, 8, th.shadow)
         local hit = pill("hv_jump", jx, jy, lbl, st.unseen and th.accent or th.ink, th.panel_bg, th.border_hi)
         st.jump_r = {x = jx, y = jy, w = w, h = lh + 10}
-        if hit.clicked then st.follow, st.to_bottom, st.unseen = true, true, false; d.request_animation_frame() end
+        if hit.clicked then
+            st.follow, st.to_bottom, st.unseen = true, true, false
+            d.request_animation_frame()
+        end
     end
 
     -- blocked banner

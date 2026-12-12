@@ -154,24 +154,22 @@ function M.json_decode(s)
 end
 
 -- Compact JSON-ish rendering for tool arguments (stable key order).
-local function render_value(v, indent, depth, out)
+local function render_value(v, indent, out)
     local t = type(v)
     if t == "table" then
-        if depth > 4 then out[#out + 1] = "…"; return end
         local keys = {}
         for k in pairs(v) do keys[#keys + 1] = k end
         if #v > 0 and #keys == #v then
-            for i, x in ipairs(v) do
+            for _, x in ipairs(v) do
                 out[#out + 1] = "\n" .. indent .. "- "
-                render_value(x, indent .. "  ", depth + 1, out)
-                if i > 40 then out[#out + 1] = "\n" .. indent .. "…"; break end
+                render_value(x, indent .. "  ", out)
             end
             return
         end
         table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
         for _, k in ipairs(keys) do
             out[#out + 1] = "\n" .. indent .. tostring(k) .. ": "
-            render_value(v[k], indent .. "  ", depth + 1, out)
+            render_value(v[k], indent .. "  ", out)
         end
     else
         out[#out + 1] = tostring(v)
@@ -181,7 +179,7 @@ end
 function M.pretty(v)
     if type(v) ~= "table" then return tostring(v or "") end
     local out = {}
-    render_value(v, "", 0, out)
+    render_value(v, "", out)
     return (concat(out):gsub("^\n", ""))
 end
 
@@ -521,7 +519,7 @@ local function tool_edit(name, args)
             or args:match("%*%*%* Delete File: ([^\n]+)")
     end
     if type(args) ~= "table" then return end
-    local target = args.file_path or args.path or args.TargetFile or args.AbsolutePath or args.Path
+    local target = args.file_path or args.path or args.TargetFile or args.AbsolutePath or args.Path or args.filePath
     local diff = {}
     local function lines(prefix, text)
         if type(text) ~= "string" or text == "" then return end
@@ -531,7 +529,8 @@ local function tool_edit(name, args)
     local edits = args.edits or args.ReplacementChunks
     for _, edit in ipairs(type(edits) == "table" and edits or {args}) do
         if type(edit) ~= "table" then edit = {} end
-        local old, new = edit.old_string or edit.TargetContent, edit.new_string or edit.ReplacementContent
+        local old = edit.old_string or edit.old_text or edit.TargetContent
+        local new = edit.new_string or edit.new_text or edit.ReplacementContent
         if name == "Write" or name == "write" or name == "write_to_file" then
             new = args.content or args.CodeContent
         end
@@ -548,7 +547,8 @@ function Reader:_tool(name, input, call_id)
     local input_s = type(input) == "table" and M.pretty(input) or tostring(input or "")
     local target, diff = tool_edit(name or "tool", input)
     return self:_push({
-        target = target, diff = diff, role = "tool", name = name or "tool", summary = M.tool_summary(name, input),
+        role = "tool", name = name or "tool", summary = M.tool_summary(name, input),
+        target = target, diff = diff,
         input = input_s, call_id = call_id, done = false,
     })
 end

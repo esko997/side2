@@ -698,6 +698,11 @@ local function check_chat_cards()
     assert(refs[2].path == "client/panes.cpp" and refs[2].line == 120 and refs[2].col == 3)
     assert(displayed:sub(refs[1].first, refs[1].last) == "notes")
 
+    local args = {steps = {}, deep = {a = {b = {c = {d = {e = "deep-value"}}}}}}
+    for i = 1, 60 do args.steps[i] = "step-" .. i end
+    local long = HT.new_reader("claude"):_tool("fixture", args, "long")
+    assert(long.input:find("deep-value", 1, true) and long.input:find("step-60", 1, true),
+        "expanded input retains all arguments")
     local old_hit, old_reader, old_info = ui.hit, HV.reader_for, side2.state.info
     local old_file, old_jump, old_search = side2.editor.is_file, side2.editor.jump, side2.state.search
     local old_spaces, old_update = side2.spaces.state, side2.spaces.tab_update
@@ -735,7 +740,9 @@ local function check_chat_cards()
     assert(jumped[1] == "/work/src/main.c" and jumped[2] == 1 and not st.expanded[tool.uid])
     assert(layout.nodes[layout.active_leaf].buffer_id == 31 and layout.nodes[2].session_id == sid,
         "file target opens beside chat")
+    local header_y = st.hit_rects["tool_" .. tool.uid].y
     draw("tool_" .. tool.uid); draw()
+    assert(st.hit_rects["tool_" .. tool.uid].y == header_y, "opening a diff keeps its header in place")
     local tints = {}
     for _, op in ipairs(st.cache.items[tool.uid].ops) do
         if op.k == "tint" then tints[#tints+1] = op.c end
