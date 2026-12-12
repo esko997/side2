@@ -1,5 +1,6 @@
 local ui = side2.ui
 local T = ui.load("toolkit.lua")
+local identity = ui.load("identity.lua")
 local templates = ui.load("templates.lua")
 local spaces = side2.spaces
 
@@ -114,6 +115,18 @@ return {
             if sp.id == ws.active_space_id then active_space = sp; break end
         end
         s.space = active_space
+        local host = identity.enabled() and identity.host_info(side2.state.info().host)
+        local accent = host and identity.space_color(host.id, active_space, host) or th.accent
+        if host then d.rect(r.x, r.y + r.h - 2, r.w, 2, accent) end
+
+        local btn_h = r.h - 8
+        local actions_w = 274
+        local ax = r.x + r.w - actions_w - 8
+        local x = r.x + 6
+        if host then
+            local used = identity.draw_host_pill(d, {x = x, y = r.y, w = math.max(0, math.min(170, ax - x - 42)), h = r.h}, host)
+            if used > 0 then x = x + used + 6 end
+        end
         if not active_space then return end
 
         local tabs_by_id = {}
@@ -126,9 +139,6 @@ return {
         -- Right-hand action buttons (Inbox, Split V, Split H, Zoom, Palette, Settings)
         local attn_items = (side2.hosts and side2.hosts.attention_items and side2.hosts.attention_items()) or {}
         local attn_count = #attn_items
-        local btn_h = r.h - 8
-        local actions_w = 274
-        local ax = r.x + r.w - actions_w - 8
         local ay = r.y + 4
         local btns = T.row({x = ax, y = ay, w = actions_w, h = btn_h},
             {{size = 64}, {size = 28}, {size = 28}, {size = 28}, {size = 48}, {flex = 1}}, {gap = 4})
@@ -160,14 +170,13 @@ return {
         end
 
         -- Tabs strip
-        local strip_w = math.max(40, ax - r.x - 42)
+        local strip_w = math.max(0, ax - x - 36)
         local order = active_space.tab_order or {}
         local count = math.max(1, #order)
         local tab_w = math.max(96, math.min(184, math.floor((strip_w - count * 4) / count)))
-        local x = r.x + 6
         s.tab_rects = {}
 
-        d.push_clip(r.x, r.y, strip_w + 36, r.h)
+        d.push_clip(x, r.y, math.max(0, ax - x), r.h)
         for i, tid in ipairs(order) do
             local tab = tabs_by_id[tid]
             if tab then
@@ -185,7 +194,7 @@ return {
                 local bg = active and th.active_bg or (hit.hovered and th.hover_bg or 0x182028ff)
                 d.rect(tr.x, tr.y, tr.w, tr.h, bg, 6)
                 if active then
-                    d.rect(tr.x + 8, tr.y + tr.h - 2, tr.w - 16, 2, th.accent, 1)
+                    d.rect(tr.x + 8, tr.y + tr.h - 2, tr.w - 16, 2, accent, 1)
                 end
 
                 local icon = tab_icon(tab)

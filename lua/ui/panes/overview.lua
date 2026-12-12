@@ -1,5 +1,6 @@
 local ui = side2.ui
 local T = ui.load("toolkit.lua")
+local identity = ui.load("identity.lua")
 local nav = ui.load("navigation.lua")
 local templates = ui.load("templates.lua")
 local spaces = side2.spaces
@@ -28,7 +29,9 @@ end
 -- a screen, and only from the host to which the terminal API is attached.
 function M.collect_cards(include_unmounted)
     local cards = {}
-    for _, host in ipairs(host_list()) do
+    local roster = host_list()
+    local infos = identity.enabled() and identity.host_infos(roster) or {}
+    for _, host in ipairs(roster) do
         local ws = host.workspace
         if ws and (not host.status or host.status == "connected") then
             local by_id, mounted = {}, {}
@@ -48,7 +51,7 @@ function M.collect_cards(include_unmounted)
                 elseif keep.enabled or nonempty(keep.external_session_id) then status = "recoverable"
                 else status = "exited" end
                 cards[#cards + 1] = {
-                    host_id = host.id, host_label = nonempty(host.label) or host.id, host_active = host.active,
+                    host_info = infos[host.id], host_id = host.id, host_label = nonempty(host.label) or host.id, host_active = host.active,
                     space = sp, tab = tab, leaf_idx = leaf, session_id = sid,
                     status = status, alive = alive, attention = attention, agent_state = st.agent_state,
                     detail = nonempty(st.agent_detail), harness = nonempty(st.agent_harness) or nonempty(keep.harness) or "shell",
@@ -178,9 +181,15 @@ local function draw_card(d, c, x, y, w, h, lh)
     T.panel({x = x, y = y, w = w, h = h}, hit.hovered and th.hover_bg or th.panel_bg,
         c.attention and th.attention or hit.hovered and th.accent or th.panel_border)
     d.push_clip(x, y, w, h)
-    local pill = math.min(d.measure_text(c.host_label) + 14, math.floor(w * 0.46))
-    d.rect(x + 8, y + 8, pill, lh + 4, th.accent_dim, 4)
-    d.text(x + 15, y + 10, T.truncate(c.host_label, pill - 12), th.accent)
+    local pill
+    if c.host_info then
+        d.rect(x, y + 6, 3, h - 12, c.host_info.color, 1)
+        pill = identity.draw_host_pill(d, {x = x + 8, y = y + 8, w = math.floor(w * 0.54), h = lh + 4}, c.host_info)
+    else
+        pill = math.min(d.measure_text(c.host_label) + 14, math.floor(w * 0.46))
+        d.rect(x + 8, y + 8, pill, lh + 4, th.accent_dim, 4)
+        d.text(x + 15, y + 10, T.truncate(c.host_label, pill - 12), th.accent)
+    end
     local status = T.truncate(c.status:upper(), w - pill - 30)
     d.text(x + w - 10 - d.measure_text(status), y + 10, status, c.attention and th.attention or th.muted)
     local title = (c.space and c.space.name or "Space") .. " / " .. c.tab.title

@@ -1,5 +1,6 @@
 local ui = side2.ui
 local T = ui.load("toolkit.lua")
+local identity = ui.load("identity.lua")
 local templates = ui.load("templates.lua")
 local spaces = side2.spaces
 
@@ -158,6 +159,7 @@ return {
         local raw_hosts = (side2.hosts and side2.hosts.all_spaces and side2.hosts.all_spaces()) or {
             {id = "local", label = hosts_mod and hosts_mod.local_label() or "Local", status = "connected", active = true, workspace = ws_state, statuses = {}},
         }
+        local identities = identity.enabled() and identity.host_infos(raw_hosts) or {}
         local active_hosts, offline_hosts = {}, {}
         for _, h in ipairs(raw_hosts) do
             local label = hosts_mod and hosts_mod.display_label(h) or (h.label or h.id)
@@ -240,13 +242,19 @@ return {
             T.status_dot(list_r.x + 16, y + math.floor(host_h / 2), 4, dot_st)
             local hlabel = entry.label
             if host.status ~= "connected" then hlabel = hlabel .. " (" .. tostring(host.status) .. ")" end
-            local right_pad = (host.id == "local") and 44 or 12
-            d.text(list_r.x + 26, y + 5, T.truncate(hlabel, list_r.w - 26 - right_pad), host.active and th.ink or th.muted)
-            if host.id == "local" then
-                local tag = "local"
-                local tw = d.measure_text(tag) + 8
-                d.rect(list_r.x + list_r.w - tw - 10, y + 4, tw, lh + 2, th.chip_bg or th.hover_bg, 4)
-                d.text(list_r.x + list_r.w - tw - 6, y + 5, tag, th.dim)
+            local info = identities[host.id]
+            local tag = host.id == "local" and "local" or ""
+            if info then
+                d.rect(list_r.x + 6, y + 3, 3, host_h - 6, info.color, 1)
+                tag = info.is_remote and "REMOTE" or "LOCAL"
+                local route = identity.transport_tag(info)
+                if route and info.is_remote then tag = tag .. " · " .. route end
+            end
+            local tw = tag ~= "" and d.measure_text(tag) + 8 or 0
+            d.text(list_r.x + 26, y + 5, T.truncate(hlabel, list_r.w - 40 - tw), host.active and th.ink or th.muted)
+            if tw > 0 then
+                d.rect(list_r.x + list_r.w - tw - 8, y + 4, tw, lh + 2, info and info.color_dim or th.chip_bg, 4)
+                d.text(list_r.x + list_r.w - tw - 4, y + 5, tag, th.muted)
             end
             if hhit.hovered and host.error and host.error ~= "" then
                 s.host_error = host.error
@@ -307,17 +315,22 @@ return {
                         local box = {x = list_r.x + 8, y = y, w = list_r.w - 16, h = row_h}
                         local hit = ui.hit("space_" .. host.id .. "_" .. sp.id, box.x, box.y, box.w, box.h)
                         if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+                        local custom = identities[host.id] and identity.space_accent(sp)
                         if active then
                             d.rect(box.x, box.y, box.w, box.h, th.active_bg, 6)
-                            d.rect(box.x, box.y + 6, 3, box.h - 12, th.accent, 2)
+                            d.rect(box.x, box.y + 6, 3, box.h - 12, custom or (identities[host.id] or {}).color or th.accent, 2)
                         elseif hit.hovered then
                             d.rect(box.x, box.y, box.w, box.h, th.hover_bg, 6)
                         end
                         local dot, running = space_status_from(sp, htabs, hst)
                         T.status_dot(box.x + 14, box.y + math.floor(lh / 2) + 5, 4, dot)
                         local idx_str = (host.active and i <= 9) and tostring(i) or ""
-                        local name_max = box.w - 50
-                        d.text(box.x + 24, box.y + 5, T.truncate(sp.name, name_max), active and th.ink or (th.text or th.ink))
+                        local name_x = box.x + 24
+                        if custom then
+                            d.circle(name_x + 3, box.y + 5 + lh / 2, 3, custom)
+                            name_x = name_x + 11
+                        end
+                        d.text(name_x, box.y + 5, T.truncate(sp.name, box.x + box.w - 26 - name_x), active and th.ink or (th.text or th.ink))
                         if running > 0 then
                             local badge = tostring(running)
                             local bw = d.measure_text(badge) + 10
@@ -363,6 +376,14 @@ return {
                                     templates.spawn_tab("dev-split", sp)
                                 end},
                                 {sep = true},
+                                {label = "Cycle Accent Color", action = function()
+                                    if side2.state.info().host ~= host.id and
+                                        not (side2.hosts and side2.hosts.select(host.id)) then return end
+                                    -- IDs are scoped to a daemon. Read the current labels on that host.
+                                    for _, current in ipairs(spaces.state().spaces or {}) do
+                                        if current.id == sp.id then identity.cycle_space_color(current); break end
+                                    end
+                                end},
                                 {label = "Rename Space", action = function()
                                     if not host.active and side2.hosts then side2.hosts.select(host.id) end
                                     s.modal = {

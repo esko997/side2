@@ -1,5 +1,6 @@
 local ui = side2.ui
 local T = ui.load("toolkit.lua")
+local identity = ui.load("identity.lua")
 local overview = ui.load("panes/overview.lua")
 local M = {}
 
@@ -169,12 +170,26 @@ function M.draw(s, d, r)
                 5, 1, selected and th.accent or th.panel_border)
             local color = row.priority == 1 and th.attention or row.priority == 2 and th.running or th.muted
             d.circle(list.x + 12, ry + 8 + lh / 2, 3.5, color)
-            local badge = math.min(d.measure_text(row.harness) + 14, math.floor(rw / 3))
-            local bx = list.x + rw - badge - 8
-            d.rect(bx, ry + 5, badge, lh + 4, th.accent_dim, 4)
-            d.text(bx + 7, ry + 7, T.truncate(row.harness, badge - 12), th.accent)
-            d.text(list.x + 24, ry + 7, T.truncate(row.path, bx - list.x - 32), th.ink)
-            d.text(list.x + 24, ry + lh + 10, T.truncate(row.status .. " · " .. row.detail, rw - 34), color)
+            local title, detail = row.path, row.status .. " · " .. row.detail
+            local bx
+            if row.card.host_info then
+                local info = row.card.host_info
+                d.rect(list.x, ry + 5, 3, row_h - 13, info.color, 1)
+                local limit = math.floor(rw / 3)
+                local used = identity.draw_host_pill(d, {x = list.x + rw - limit - 8, y = ry + 5,
+                    w = limit, h = lh + 4}, info, true)
+                bx = list.x + rw - used - 8
+                title = (row.card.space and row.card.space.name or "Space") .. " / " ..
+                    (row.card.tab and row.card.tab.title or "Unmounted terminal")
+                detail = row.harness .. " · " .. detail
+            else
+                local badge = math.min(d.measure_text(row.harness) + 14, math.floor(rw / 3))
+                bx = list.x + rw - badge - 8
+                d.rect(bx, ry + 5, badge, lh + 4, th.accent_dim, 4)
+                d.text(bx + 7, ry + 7, T.truncate(row.harness, badge - 12), th.accent)
+            end
+            d.text(list.x + 24, ry + 7, T.truncate(title, bx - list.x - 32), th.ink)
+            d.text(list.x + 24, ry + lh + 10, T.truncate(detail, rw - 34), color)
             if hit.hovered then ui.set_cursor("pointer") end
             if hit.clicked then submit(s, row); return end
         end
