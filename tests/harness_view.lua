@@ -779,6 +779,38 @@ local function check_chat_cards()
     side2.spaces.state, side2.spaces.tab_update = old_spaces, old_update
 end
 
+-- Step the delay manually to catch interleaving and host changes between writes.
+local function check_submit_queue()
+    local old_info, old_send, old_after = side2.state.info, side2.terminal.send, ui.after
+    local host, writes, timers = "local", {}, {}
+    side2.state.info = function() return {host = host} end
+    side2.terminal.send = function(sid, data)
+        writes[#writes + 1] = host .. "/" .. sid .. "/" .. data
+    end
+    ui.after = function(ms, fn) assert(ms == 60); timers[#timers + 1] = fn end
+    local function tick() table.remove(timers, 1)() end
+    assert(HV.submit(901, "one") and HV.submit(901, "two"))
+    assert(#writes == 1 and #timers == 1)
+    assert(HV.submit(902, "other"))
+    tick()
+    assert(table.concat(writes, "|") == "local/901/one|local/902/other|local/901/\r|local/901/two")
+    tick()
+    tick()
+    assert(writes[5] == "local/902/\r" and writes[6] == "local/901/\r")
+    assert(HV.submit(901, "local draft") and HV.submit(901, "queued"))
+    host = "peer"
+    assert(HV.submit(901, "peer draft"))
+    tick()
+    assert(#writes == 8 and writes[8] == "peer/901/peer draft", "wrong host must not get Enter or queued text")
+    tick()
+    assert(writes[9] == "peer/901/\r" and #timers == 0)
+    host = "local"
+    assert(HV.submit(901, "fresh"))
+    tick()
+    assert(writes[10] == "local/901/fresh" and writes[11] == "local/901/\r")
+    side2.state.info, side2.terminal.send, ui.after = old_info, old_send, old_after
+end
+
 local stages
 local stage, wait = 1, 0
 local done = false
@@ -793,6 +825,7 @@ app.init = function(s)
     -- record PTY writes instead of typing into the agent
     side2.terminal.send = function(sid, data) sent[#sent + 1] = {sid = sid, data = data} end
     side2.spaces.send = nil
+    check_submit_queue()
     side2.editor.clipboard_get = function() return "pasted text" end
     HV.register(s)
     HV.set_override(SID, VIEW_PATH)

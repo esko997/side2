@@ -1,6 +1,23 @@
 local ui = side2.ui
 local T = ui.load("toolkit.lua")
 
+local function answer(s, item, oi)
+    if item.host_id then
+        local ok, selected = pcall(side2.hosts.select, item.host_id)
+        if not ok or not selected then
+            s.error = "Cannot reach " .. item.host_id .. ". Answer was not sent."
+            return
+        end
+    end
+    local ok, result = pcall(side2.state.answer, item.prompt_id, item.prompt_epoch, oi - 1)
+    if not ok or result ~= "answered" then
+        s.error = "Answer failed — " .. tostring(result or "host disconnected")
+        return
+    end
+    -- The daemon removes just the answered prompt from the shared inbox.
+    s.error = nil
+end
+
 local function jump_to(item)
     if item.host_id and side2.hosts and side2.hosts.select then
         pcall(side2.hosts.select, item.host_id)
@@ -45,6 +62,7 @@ return {
 
     toggle = function(s)
         s.open = not s.open
+        s.error = nil
         s.selected = 1
         s.scroll = 0
     end,
@@ -114,6 +132,10 @@ return {
         end
         d.rect(x + 1, y + hdr_h, w - 2, 1, th.divider)
 
+        if s.error then
+            d.text(x + 16, y + hdr_h + 6, T.truncate(s.error, w - 32), 0xf27d72ff)
+            hdr_h = hdr_h + lh + 8
+        end
         local list_r = {x = x + 10, y = y + hdr_h + 8, w = w - 20, h = h - hdr_h - 16}
         s.list_rect = list_r
         d.push_clip(list_r.x, list_r.y, list_r.w, list_r.h)
@@ -162,22 +184,22 @@ return {
             if has_opts then
                 local ox = rr.x + 12
                 local oy = rr.y + lh * 2 + 18
+                local key = ("inbox_opt_%s_%s_%s_"):format(item.host_id or "local", item.prompt_id, item.prompt_epoch)
                 for oi, opt in ipairs(item.options) do
                     local ow = math.min(200, d.measure_text(opt) + 18)
-                    local ob = T.button(("inbox_opt_%d_%d"):format(idx, oi), {x = ox, y = oy, w = ow, h = lh + 6}, opt, {
+                    local ob = T.button(key .. oi, {x = ox, y = oy, w = ow, h = lh + 6}, opt, {
                         bg = 0x243440ff, fg = th.accent,
                     })
                     if ob.clicked then
-                        if item.host_id and side2.hosts and side2.hosts.select then
-                            pcall(side2.hosts.select, item.host_id)
-                        end
-                        pcall(side2.state.answer, item.prompt_id, item.prompt_epoch, oi)
+                        d.pop_clip()
+                        answer(s, item, oi)
                         return
                     end
                     ox = ox + ow + 8
                     if ox > rr.x + rr.w - 60 then break end
                 end
             elseif hst.clicked then
+                d.pop_clip()
                 jump_to(item)
                 s.open = false
                 return

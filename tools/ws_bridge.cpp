@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <sys/epoll.h>
 #include <sys/random.h>
@@ -772,7 +773,7 @@ void read_lua_hosts_file(const std::filesystem::path &path,
         }
       }
       lua_pop(L, 1);
-      std::string key = short_host_key(!e.id.empty() ? e.id : (!e.label.empty() ? e.label : e.ssh));
+      std::string key = !e.id.empty() ? e.id : (!e.label.empty() ? e.label : ssh_host_part(e.ssh));
       if (!key.empty()) {
         if (!out.contains(key))
           order.push_back(key);
@@ -840,7 +841,7 @@ std::vector<PeerSpec> load_fleet_specs(const std::string &self_host,
       if (!e.auto_connect || e.ssh.empty())
         continue;
       PeerSpec p;
-      p.name = !e.label.empty() ? e.label : (!e.id.empty() ? e.id : short_host_key(e.ssh));
+      p.name = !e.label.empty() ? e.label : (!e.id.empty() ? e.id : ssh_host_part(e.ssh));
       p.color = e.color;
       auto push_unique = [&](const std::string &t) {
         if (t.empty())
@@ -965,6 +966,22 @@ struct Upstream {
   }
 };
 
+struct AttachedPolicy {
+  std::string policy;
+  uint64_t daemon_id{};
+};
+
+struct Answer {
+  std::string host;
+  uint64_t daemon_id{};
+  PromptAnswer request;
+  std::optional<std::string> option; // text that resolves to this exact index
+  bool complete{};
+  json result;
+  std::string err_code, err_msg;
+  std::vector<json> waiting;
+};
+
 struct Conn {
   uint64_t cid{};
   Fd tcp, daemon;
@@ -981,7 +998,8 @@ struct Conn {
   uint64_t welcome_deadline_ms{};
   Welcome hello;
   std::map<uint64_t, std::string> policy;                          // single-host session -> sizing policy
-  std::map<std::pair<std::string, uint64_t>, std::string> fleet_policy; // (host, sid) -> sizing policy
+  std::map<std::pair<std::string, uint64_t>, AttachedPolicy> fleet_policy;
+  std::vector<std::shared_ptr<Answer>> recent_answers;
   std::map<uint64_t, PromptOpened> prompts;                        // open questions
   std::map<uint64_t, std::pair<bool, bool>> flags;                 // session -> attention, unread
   uint64_t answers{};
@@ -1074,6 +1092,9 @@ private:
   void start_daemon(Conn &c);
   void send_hello(Conn &c, uint16_t version);
   void handle_json(Conn &c, std::string_view text);
+  void answer_question(Conn &c, Upstream *u, const json &id, const json &j,
+                       uint64_t pid, uint64_t epoch);
+  void send_answer(Conn &c, const json &id, const Answer &a);
   void handle_packet(Conn &c, Packet p);
   void handle_push(Conn &c, Message &m);
   json inbox(Conn &c, Job &j, size_t terminals, size_t agents, size_t prompts,
@@ -1553,6 +1574,149 @@ void Server::handle_ws(Conn &c) {
   }
 }
 
+// The prompt leaves the live list as soon as the daemon pushes its resolution.
+// Keep the normalized choice and reply together so a retry can use either text
+// or an index, even between the push and the response to our original request.
+void Server::answer_question(Conn &c, Upstream *u, const json &id, const json &j,
+                             uint64_t pid, uint64_t epoch) {
+  const std::string type = "question.answer";
+  if (!pid || !j.contains("prompt_epoch")) {
+    fail(c, type, id, "bad_request", "prompt_id and prompt_epoch are required");
+    return;
+  }
+  const bool cancel = j.value("cancel", false);
+  if (int(cancel) + j.contains("choice") + j.contains("option_index") + j.contains("text") != 1) {
+    fail(c, type, id, "bad_request", "send one choice (index), text or cancel");
+    return;
+  }
+  std::string rid = j.value("request_id", std::string{});
+  if (rid.size() > 128) {
+    fail(c, type, id, "bad_request", "request_id exceeds 128 bytes");
+    return;
+  }
+  const std::string host = u ? u->spec.name : "";
+  const auto daemon_id = (u ? u->hello : c.hello).daemon_id.value;
+  const auto &prompts = u ? u->prompts : c.prompts;
+  auto prompt = prompts.find(pid);
+  const bool open = prompt != prompts.end() && prompt->second.prompt_epoch == epoch;
+  std::shared_ptr<Answer> cached;
+  if (!rid.empty()) {
+    for (auto &a : c.recent_answers) {
+      if (a->host == host && a->daemon_id == daemon_id && a->request.prompt_id == pid &&
+          a->request.prompt_epoch == epoch && a->request.request_id == rid) {
+        cached = a;
+        break;
+      }
+    }
+  }
+
+  int32_t index = -1;
+  if (j.contains("text")) {
+    auto text = j.at("text").get<std::string>();
+    if (cached) {
+      if (!cached->option || *cached->option != text) {
+        fail(c, type, id, "bad_request", "request_id reused with a different answer");
+        return;
+      }
+      index = cached->request.option_index;
+    } else {
+      if (!open) {
+        fail(c, type, id, "stale", "question is no longer open");
+        return;
+      }
+      const auto &opts = prompt->second.options;
+      auto pos = std::find(opts.begin(), opts.end(), text);
+      if (pos == opts.end()) {
+        fail(c, type, id, "unknown_option", "text does not match an option");
+        return;
+      }
+      index = int32_t(pos - opts.begin());
+    }
+  } else if (!cancel) {
+    const auto &choice = j.at(j.contains("choice") ? "choice" : "option_index");
+    if (!choice.is_number_integer() || choice.get<uint64_t>() > INT32_MAX) {
+      fail(c, type, id, "bad_request", "expected a non-negative option index");
+      return;
+    }
+    index = choice.get<int32_t>();
+  }
+
+  if (cached) {
+    if (cached->request.option_index != index)
+      fail(c, type, id, "bad_request", "request_id reused with a different answer");
+    else if (cached->complete)
+      send_answer(c, id, *cached);
+    else if (cached->waiting.size() < 16)
+      cached->waiting.push_back(id);
+    else
+      fail(c, type, id, "limit", "too many pending retries");
+    return;
+  }
+
+  auto a = std::make_shared<Answer>();
+  if (!rid.empty()) {
+    if (c.recent_answers.size() >= 128) {
+      auto &entries = c.recent_answers;
+      auto old = std::find_if(entries.begin(), entries.end(),
+                              [](const auto &e) { return e->complete; });
+      if (old == entries.end()) {
+        fail(c, type, id, "limit", "too many pending answers");
+        return;
+      }
+      entries.erase(old);
+    }
+    c.recent_answers.push_back(a);
+  } else {
+    rid = "phone-" + std::to_string(c.cid) + "-" + std::to_string(++c.answers);
+  }
+  a->host = host;
+  a->daemon_id = daemon_id;
+  a->request = {pid, epoch, rid, index};
+  if (open && index >= 0 && size_t(index) < prompt->second.options.size()) {
+    const auto &opts = prompt->second.options;
+    // Text selects the first match, even if two buttons have the same label.
+    if (std::find(opts.begin(), opts.begin() + index, opts[index]) == opts.begin() + index)
+      a->option = opts[index];
+  }
+
+  auto done = [this, cid = c.cid, a](Job &jb) {
+    auto cit = conns.find(cid);
+    if (cit == conns.end() || cit->second->dead)
+      return;
+    auto &conn = *cit->second;
+    if (jb.failed[0]) {
+      a->err_code = jb.err_code;
+      a->err_msg = jb.err_msg;
+    } else {
+      const auto &r = std::get<PromptResult>(jb.parts[0]);
+      a->result = {{"prompt_id", r.prompt_id}, {"prompt_epoch", r.prompt_epoch},
+                   {"status", r.status}, {"option_index", r.option_index}};
+      if (!a->host.empty())
+        a->result["host"] = a->host;
+      if (r.status != "answered" && r.status != "cancelled") {
+        a->err_code = "stale";
+        a->err_msg = "question already resolved (" + r.status + ")";
+      }
+    }
+    a->complete = true;
+    send_answer(conn, jb.id, *a);
+    for (const auto &retry : a->waiting)
+      send_answer(conn, retry, *a);
+    a->waiting.clear();
+  };
+  if (u)
+    upstream_job(*u, type, id, {a->request}, done);
+  else
+    job(c, type, id, {a->request}, done);
+}
+
+void Server::send_answer(Conn &c, const json &id, const Answer &a) {
+  if (a.err_code.empty())
+    respond(c, "question.answer", id, a.result);
+  else
+    fail(c, "question.answer", id, a.err_code, a.err_msg, a.result);
+}
+
 void Server::handle_json(Conn &c, std::string_view text) {
   json j;
   try {
@@ -1615,55 +1779,7 @@ void Server::handle_json(Conn &c, std::string_view text) {
         return workspace_json(std::get<WorkspaceState>(m));
       });
     } else if (type == "question.answer") {
-      uint64_t pid = u64("prompt_id"), epoch = u64("prompt_epoch");
-      if (!pid || !j.contains("prompt_epoch")) {
-        fail(c, type, id, "bad_request", "prompt_id and prompt_epoch are required");
-        return;
-      }
-      int32_t index;
-      if (j.value("cancel", false)) {
-        index = -1;
-      } else if (j.contains("choice") && j["choice"].is_number_integer()) {
-        index = j["choice"].get<int32_t>();
-      } else if (j.contains("option_index") && j["option_index"].is_number_integer()) {
-        index = j["option_index"].get<int32_t>();
-      } else if (j.contains("text") && j["text"].is_string()) {
-        auto it = c.prompts.find(pid);
-        if (it == c.prompts.end() || it->second.prompt_epoch != epoch) {
-          fail(c, type, id, "stale", "question is no longer open");
-          return;
-        }
-        auto &opts = it->second.options;
-        auto pos = std::find(opts.begin(), opts.end(), j["text"].get<std::string>());
-        if (pos == opts.end()) {
-          fail(c, type, id, "unknown_option", "text does not match an option");
-          return;
-        }
-        index = int32_t(pos - opts.begin());
-      } else {
-        fail(c, type, id, "bad_request", "send choice (index), text or cancel");
-        return;
-      }
-      std::string rid = str("request_id");
-      if (rid.empty())
-        rid = "phone-" + std::to_string(c.cid) + "-" + std::to_string(++c.answers);
-      if (rid.size() > 128)
-        rid.resize(128);
-      job(c, type, id, {PromptAnswer{pid, epoch, rid, index}}, [this, &c](Job &jb) {
-        if (jb.failed[0]) {
-          fail(c, jb.request, jb.id, jb.err_code, jb.err_msg);
-          return;
-        }
-        auto &r = std::get<PromptResult>(jb.parts[0]);
-        json res{{"prompt_id", r.prompt_id},
-                 {"prompt_epoch", r.prompt_epoch},
-                 {"status", r.status},
-                 {"option_index", r.option_index}};
-        if (r.status == "answered" || r.status == "cancelled")
-          respond(c, jb.request, jb.id, res);
-        else // stale tap: another device answered, or the asker went away
-          fail(c, jb.request, jb.id, "stale", "question already resolved (" + r.status + ")", res);
-      });
+      answer_question(c, nullptr, id, j, u64("prompt_id"), u64("prompt_epoch"));
     } else if (type == "terminal.attach") {
       uint64_t sid = u64("session_id");
       std::string policy = str("sizing_policy");
@@ -2081,14 +2197,8 @@ void Server::reconcile_fleet_configs() {
 }
 
 Upstream *Server::find_upstream(const std::string &name) {
-  if (name.empty())
-    return upstreams.empty() ? nullptr : upstreams[0].get();
   for (const auto &u : upstreams)
     if (u->spec.name == name)
-      return u.get();
-  std::string key = short_host_key(name);
-  for (const auto &u : upstreams)
-    if (short_host_key(u->spec.name) == key)
       return u.get();
   return nullptr;
 }
@@ -2241,6 +2351,10 @@ void Server::disconnect_upstream(Upstream &u, bool schedule_retry) {
   u.din.clear();
   u.dout.clear();
   u.attached_phones.clear();
+  for (auto &[cid, conn] : conns)
+    std::erase_if(conn->fleet_policy, [&](const auto &entry) {
+      return entry.first.first == u.spec.name;
+    });
 
   // Fail any pending jobs cleanly so phone clients never hang.
   auto old_pending = std::move(u.pending);
@@ -2602,9 +2716,17 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
   auto str = [&](const char *k) -> std::string {
     return j.contains(k) && j[k].is_string() ? j[k].get<std::string>() : std::string{};
   };
+  if (j.contains("host") && !j["host"].is_string()) {
+    fail(c, type, id, "bad_request", "host must be a string");
+    return;
+  }
   auto target_upstream = [&]() -> Upstream * {
     std::string h = str("host");
-    auto *u = find_upstream(h);
+    if (h.empty() && upstreams.size() != 1) {
+      fail(c, type, id, "bad_request", "host is required in aggregator mode");
+      return nullptr;
+    }
+    auto *u = h.empty() ? upstreams.front().get() : find_upstream(h);
     if (!u) {
       fail(c, type, id, "missing", "unknown host: " + h);
       return nullptr;
@@ -2720,63 +2842,7 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
       auto *u = target_upstream();
       if (!u)
         return;
-      uint64_t pid = u64("prompt_id"), epoch = u64("prompt_epoch");
-      if (!pid || !j.contains("prompt_epoch")) {
-        fail(c, type, id, "bad_request", "prompt_id and prompt_epoch are required");
-        return;
-      }
-      int32_t index;
-      if (j.value("cancel", false)) {
-        index = -1;
-      } else if (j.contains("choice") && j["choice"].is_number_integer()) {
-        index = j["choice"].get<int32_t>();
-      } else if (j.contains("option_index") && j["option_index"].is_number_integer()) {
-        index = j["option_index"].get<int32_t>();
-      } else if (j.contains("text") && j["text"].is_string()) {
-        auto it = u->prompts.find(pid);
-        if (it == u->prompts.end() || it->second.prompt_epoch != epoch) {
-          fail(c, type, id, "stale", "question is no longer open");
-          return;
-        }
-        auto &opts = it->second.options;
-        auto pos = std::find(opts.begin(), opts.end(), j["text"].get<std::string>());
-        if (pos == opts.end()) {
-          fail(c, type, id, "unknown_option", "text does not match an option");
-          return;
-        }
-        index = int32_t(pos - opts.begin());
-      } else {
-        fail(c, type, id, "bad_request", "send choice (index), text or cancel");
-        return;
-      }
-      std::string rid = str("request_id");
-      if (rid.empty())
-        rid = "phone-" + std::to_string(c.cid) + "-" + std::to_string(++c.answers);
-      if (rid.size() > 128)
-        rid.resize(128);
-      std::string uname = u->spec.name;
-      upstream_job(*u, type, id, {PromptAnswer{pid, epoch, rid, index}},
-                   [this, cid, uname](Job &jb) {
-                     auto cit = conns.find(cid);
-                     if (cit == conns.end() || cit->second->dead)
-                       return;
-                     auto &conn = *cit->second;
-                     if (jb.failed[0]) {
-                       fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
-                       return;
-                     }
-                     auto &r = std::get<PromptResult>(jb.parts[0]);
-                     json res{{"host", uname},
-                              {"prompt_id", r.prompt_id},
-                              {"prompt_epoch", r.prompt_epoch},
-                              {"status", r.status},
-                              {"option_index", r.option_index}};
-                     if (r.status == "answered" || r.status == "cancelled")
-                       respond(conn, jb.request, jb.id, res);
-                     else
-                       fail(conn, jb.request, jb.id, "stale",
-                            "question already resolved (" + r.status + ")", res);
-                   });
+      answer_question(c, u, id, j, u64("prompt_id"), u64("prompt_epoch"));
     } else if (type == "terminal.attach") {
       auto *u = target_upstream();
       if (!u)
@@ -2797,7 +2863,7 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
       std::string uname = u->spec.name;
       upstream_job(
           *u, type, id, std::move(parts),
-          [this, cid, uname, sid, policy](Job &jb) {
+          [this, cid, uname, sid, policy, daemon_id = u->hello.daemon_id.value](Job &jb) {
             auto cit = conns.find(cid);
             if (cit == conns.end() || cit->second->dead)
               return;
@@ -2806,9 +2872,13 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
               fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
               return;
             }
-            conn.fleet_policy[{uname, sid}] = policy;
-            if (auto *up = find_upstream(uname))
-              up->attached_phones[sid].insert(cid);
+            auto *up = find_upstream(uname);
+            if (!up || !up->ready || up->hello.daemon_id.value != daemon_id) {
+              fail(conn, jb.request, jb.id, "io", "host disconnected during attach");
+              return;
+            }
+            conn.fleet_policy[{uname, sid}] = {policy, daemon_id};
+            up->attached_phones[sid].insert(cid);
             auto &f = std::get<TerminalFrame>(jb.parts[0]);
             respond(conn, jb.request, jb.id,
                     {{"host", uname},
@@ -2824,17 +2894,16 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
           },
           true);
     } else if (type == "terminal.detach") {
-      auto *u = find_upstream(str("host"));
+      auto *u = target_upstream();
+      if (!u)
+        return;
       uint64_t sid = u64("session_id");
-      if (u) {
-        c.fleet_policy.erase({u->spec.name, sid});
-        if (auto it = u->attached_phones.find(sid); it != u->attached_phones.end()) {
-          it->second.erase(cid);
-          if (it->second.empty()) {
-            u->attached_phones.erase(it);
-            if (u->fd.fd >= 0 && u->ready)
-              upstream_job(*u, "", nullptr, {TerminalDetach{{sid}}}, [](Job &) {}, true);
-          }
+      c.fleet_policy.erase({u->spec.name, sid});
+      if (auto it = u->attached_phones.find(sid); it != u->attached_phones.end()) {
+        it->second.erase(cid);
+        if (it->second.empty()) {
+          u->attached_phones.erase(it);
+          upstream_job(*u, "", nullptr, {TerminalDetach{{sid}}}, [](Job &) {}, true);
         }
       }
       respond(c, type, id, json::object());
@@ -2870,7 +2939,8 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
         return;
       uint64_t sid = u64("session_id");
       auto it = c.fleet_policy.find({u->spec.name, sid});
-      if (it == c.fleet_policy.end() || it->second != "follow-active") {
+      if (it == c.fleet_policy.end() || it->second.policy != "follow-active" ||
+          it->second.daemon_id != u->hello.daemon_id.value) {
         fail(c, type, id, "sizing_policy",
              "resize is only honored after terminal.attach with sizing_policy "
              "\"follow-active\"; the desktop owns the size");
