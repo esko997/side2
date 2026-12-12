@@ -1,5 +1,7 @@
 #include "daemon/store.hpp"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
@@ -53,6 +55,76 @@ void atomic_file(const fs::path &target,
     unlink(temp.c_str());
     throw;
   }
+}
+std::array<uint8_t, 32> sha256_bytes(std::string_view bytes) {
+  static constexpr uint32_t k[] = {
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+      0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+      0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+      0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+      0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+      0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+      0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+      0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+  std::array<uint32_t, 8> hash{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                               0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  auto process_block = [&](const uint8_t *blk) {
+    uint32_t w[64]{};
+    for (size_t i = 0; i < 16; ++i)
+      for (size_t j = 0; j < 4; ++j)
+        w[i] = (w[i] << 8) | blk[i * 4 + j];
+    for (size_t i = 16; i < 64; ++i) {
+      auto x = w[i - 15], y = w[i - 2];
+      w[i] = w[i - 16] + (std::rotr(x, 7) ^ std::rotr(x, 18) ^ (x >> 3)) +
+             w[i - 7] + (std::rotr(y, 17) ^ std::rotr(y, 19) ^ (y >> 10));
+    }
+    auto [a, b, c, d, e, f, g, h] = hash;
+    for (size_t i = 0; i < 64; ++i) {
+      auto t1 = h + (std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25)) +
+                ((e & f) ^ (~e & g)) + k[i] + w[i];
+      auto t2 = (std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22)) +
+                ((a & b) ^ (a & c) ^ (b & c));
+      h = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
+    }
+    std::array state{a, b, c, d, e, f, g, h};
+    for (size_t i = 0; i < hash.size(); ++i)
+      hash[i] += state[i];
+  };
+  size_t full = (bytes.size() / 64) * 64;
+  for (size_t pos = 0; pos < full; pos += 64)
+    process_block(reinterpret_cast<const uint8_t *>(bytes.data() + pos));
+  uint8_t tail[128]{};
+  size_t rem = bytes.size() - full;
+  if (rem)
+    std::memcpy(tail, bytes.data() + full, rem);
+  tail[rem] = 0x80;
+  size_t tail_len = (rem + 1 + 8 <= 64) ? 64 : 128;
+  uint64_t bits = uint64_t(bytes.size()) * 8;
+  for (size_t i = 0; i < 8; ++i)
+    tail[tail_len - 1 - i] = uint8_t(bits >> (8 * i));
+  process_block(tail);
+  if (tail_len == 128)
+    process_block(tail + 64);
+  std::array<uint8_t, 32> out{};
+  for (size_t i = 0; i < 8; ++i)
+    for (size_t j = 0; j < 4; ++j)
+      out[i * 4 + j] = uint8_t((hash[i] >> (24 - 8 * j)) & 0xff);
+  return out;
+}
+DiskFingerprint fingerprint_of(bool exists, std::string_view text) {
+  if (!exists)
+    return {false, 0, {}};
+  return {true, uint64_t(text.size()), sha256_bytes(text)};
 }
 DiskState read_disk_state(const std::string &path) {
   Fd f(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
@@ -183,25 +255,28 @@ HistoryDelta inverse(const BufferSnapshot &old, const BufferEdit &e,
           old.text.substr(e.start_byte, e.end_byte - e.start_byte)};
 }
 } // namespace
+DiskFingerprint DiskState::fingerprint() const {
+  return fingerprint_of(exists, text);
+}
 DiskState Store::disk_state(const std::string &p) { return read_disk_state(p); }
 std::string Store::disk_text(const std::string &p) { return read_text(p); }
-std::optional<DiskState> Store::disk_baseline(BufferId id) const {
+std::optional<DiskFingerprint> Store::disk_baseline(BufferId id) const {
   auto it = disk_baselines.find(id);
   if (it == disk_baselines.end())
     return std::nullopt;
   return it->second;
 }
-void Store::set_disk_baseline(BufferId id, DiskState state) {
+void Store::set_disk_baseline(BufferId id, DiskFingerprint fp) {
   if (!buffers.contains(id))
     return;
-  disk_baselines[id] = std::move(state);
+  disk_baselines[id] = fp;
   pending_disk_states.erase(id);
   save_disk_baselines();
 }
-void Store::note_disk_state(BufferId id, DiskState state) {
+void Store::note_disk_state(BufferId id, DiskFingerprint fp) {
   if (!buffers.contains(id))
     return;
-  pending_disk_states[id] = std::move(state);
+  pending_disk_states[id] = fp;
 }
 bool Store::has_disk_proposals(BufferId id) const {
   auto it = pending.find(id);
@@ -250,14 +325,14 @@ void Store::load_session_seq() {
 }
 void Store::save_disk_baselines() {
   Bytes out;
-  out.insert(out.end(), {'S', '2', 'D', 'B'});
-  put_u32(out, 1);
+  out.insert(out.end(), {'S', '2', 'D', 'F'});
+  put_u32(out, 2);
   put_u32(out, uint32_t(disk_baselines.size()));
-  for (const auto &[bid, ds] : disk_baselines) {
+  for (const auto &[bid, fp] : disk_baselines) {
     put_u64(out, bid.value);
-    out.push_back(ds.exists ? 1 : 0);
-    put_u32(out, uint32_t(ds.text.size()));
-    out.insert(out.end(), ds.text.begin(), ds.text.end());
+    out.push_back(fp.exists ? 1 : 0);
+    put_u64(out, fp.size);
+    out.insert(out.end(), fp.sha256.begin(), fp.sha256.end());
   }
   atomic_file(dir + "/buffers.disk", [&](int fd) { write_all(fd, out); });
 }
@@ -268,28 +343,26 @@ void Store::load_disk_baselines() {
   Bytes raw((std::istreambuf_iterator<char>(in)), {});
   if (in.bad())
     throw Problem(ErrorCode::Io, "read buffers.disk");
-  if (raw.size() < 12 || std::memcmp(raw.data(), "S2DB", 4) != 0)
+  if (raw.size() < 12 || std::memcmp(raw.data(), "S2DF", 4) != 0)
     throw Problem(ErrorCode::Io, "invalid buffers.disk header");
   size_t pos = 4;
   uint32_t version = 0, count = 0;
-  if (!get_u32(raw, pos, version) || version != 1 ||
+  if (!get_u32(raw, pos, version) || version != 2 ||
       !get_u32(raw, pos, count))
     throw Problem(ErrorCode::Io, "invalid buffers.disk metadata");
-  std::map<BufferId, DiskState> loaded;
+  std::map<BufferId, DiskFingerprint> loaded;
   for (uint32_t i = 0; i < count; ++i) {
-    uint64_t bid = 0;
-    uint32_t len = 0;
+    uint64_t bid = 0, size = 0;
     if (!get_u64(raw, pos, bid) || pos >= raw.size())
       throw Problem(ErrorCode::Io, "truncated buffers.disk entry");
     bool exists = raw[pos++] != 0;
-    if (!get_u32(raw, pos, len) || len > text_limit || raw.size() - pos < len)
-      throw Problem(ErrorCode::Io, "truncated buffers.disk text");
-    std::string text(reinterpret_cast<const char *>(raw.data() + pos), len);
-    pos += len;
-    if (!valid_utf8(text))
-      throw Problem(ErrorCode::Io, "non-UTF-8 buffers.disk entry");
+    if (!get_u64(raw, pos, size) || raw.size() - pos < 32)
+      throw Problem(ErrorCode::Io, "truncated buffers.disk fingerprint");
+    DiskFingerprint fp{exists, size, {}};
+    std::memcpy(fp.sha256.data(), raw.data() + pos, 32);
+    pos += 32;
     if (buffers.contains(BufferId{bid}))
-      loaded[BufferId{bid}] = DiskState{exists, std::move(text)};
+      loaded[BufferId{bid}] = fp;
   }
   if (pos != raw.size())
     throw Problem(ErrorCode::Io, "trailing bytes in buffers.disk");
@@ -413,7 +486,7 @@ void Store::reload_disk(const DiskReload &r, bool persist) {
   h.saved = h.content;
   if (persist) {
     if (!b.path.empty()) {
-      disk_baselines[r.buffer_id] = DiskState{true, r.text};
+      disk_baselines[r.buffer_id] = fingerprint_of(true, r.text);
       pending_disk_states.erase(r.buffer_id);
       save_disk_baselines();
     }
@@ -768,7 +841,7 @@ const BufferSnapshot &Store::open_buffer(const std::string &path) {
   ++next_id;
   auto id = b.buffer_id;
   if (!canonical.empty()) {
-    disk_baselines[id] = std::move(ds);
+    disk_baselines[id] = ds.fingerprint();
     save_disk_baselines();
   }
   snapshot(std::move(b));
@@ -822,7 +895,7 @@ const BufferSnapshot &Store::save(const BufferSave &req) {
                     "unresolved external disk change");
     if (auto it = disk_baselines.find(b.buffer_id);
         it != disk_baselines.end()) {
-      auto cur = read_disk_state(path);
+      auto cur = read_disk_state(path).fingerprint();
       if (cur != it->second)
         throw Problem(ErrorCode::RevisionConflict,
                       "file changed on disk since last sync");
@@ -835,7 +908,7 @@ const BufferSnapshot &Store::save(const BufferSave &req) {
   b.dirty = false;
   ++b.buffer_rev.value;
   append(b);
-  disk_baselines[b.buffer_id] = DiskState{true, b.text};
+  disk_baselines[b.buffer_id] = fingerprint_of(true, b.text);
   pending_disk_states.erase(b.buffer_id);
   save_disk_baselines();
   snapshot(std::move(b));

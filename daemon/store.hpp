@@ -8,9 +8,17 @@
 #include <thread>
 
 namespace side2 {
+struct DiskFingerprint {
+  bool exists{false};
+  uint64_t size{0};
+  std::array<uint8_t, 32> sha256{};
+  bool operator==(const DiskFingerprint &) const = default;
+};
+
 struct DiskState {
   bool exists{false};
   std::string text;
+  DiskFingerprint fingerprint() const;
   bool operator==(const DiskState &) const = default;
 };
 
@@ -18,8 +26,8 @@ class Store {
   std::string dir;
   Fd lock;
   std::map<BufferId, BufferSnapshot> buffers;
-  std::map<BufferId, DiskState> disk_baselines;
-  std::map<BufferId, DiskState> pending_disk_states;
+  std::map<BufferId, DiskFingerprint> disk_baselines;
+  std::map<BufferId, DiskFingerprint> pending_disk_states;
   struct History {
     std::deque<HistoryDelta> undo, redo;
     BufferRev content, saved;
@@ -69,9 +77,9 @@ public:
   }
   static DiskState disk_state(const std::string &);
   static std::string disk_text(const std::string &);
-  std::optional<DiskState> disk_baseline(BufferId) const;
-  void set_disk_baseline(BufferId, DiskState);
-  void note_disk_state(BufferId, DiskState);
+  std::optional<DiskFingerprint> disk_baseline(BufferId) const;
+  void set_disk_baseline(BufferId, DiskFingerprint);
+  void note_disk_state(BufferId, DiskFingerprint);
   bool has_disk_proposals(BufferId) const;
   uint64_t allocate_session_id();
   void reserve_session_id(uint64_t);

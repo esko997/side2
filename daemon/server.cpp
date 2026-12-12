@@ -941,9 +941,10 @@ class Server {
         if (s.path == path) {
           try {
             auto cur = Store::disk_state(path);
+            auto cur_fp = cur.fingerprint();
             if (!watcher.changed(path, cur.text)) {
               auto base = store.disk_baseline(s.buffer_id);
-              if (!base || *base == cur)
+              if (!base || *base == cur_fp)
                 continue;
             }
             const auto &b = store.get(s.buffer_id);
@@ -951,18 +952,18 @@ class Server {
             store.clear_disk_proposals(b.buffer_id);
             if (b.text != cur.text) {
               if (b.dirty) {
-                store.note_disk_state(b.buffer_id, cur);
+                store.note_disk_state(b.buffer_id, cur_fp);
                 store.propose({b.buffer_id, b.buffer_rev, "disk-change",
                                line_diff(b.text, cur.text)});
               } else {
                 store.reload_disk({b.buffer_id, cur.text});
                 if (!cur.exists)
-                  store.set_disk_baseline(b.buffer_id, cur);
+                  store.set_disk_baseline(b.buffer_id, cur_fp);
                 emit(BufferUpdated{b.buffer_id, b.buffer_rev, false,
                                    b.cursor_byte_offset, 0, old_size, b.text});
               }
             } else if (cur.exists || !b.dirty) {
-              store.set_disk_baseline(b.buffer_id, cur);
+              store.set_disk_baseline(b.buffer_id, cur_fp);
             }
             publish_proposals(b.buffer_id);
           } catch (const std::exception &e) {
@@ -1174,7 +1175,7 @@ class Server {
                   auto cur = Store::disk_state(old);
                   const auto &cur_b = store.get(m.buffer_id);
                   if (cur_b.text != cur.text) {
-                    store.note_disk_state(cur_b.buffer_id, cur);
+                    store.note_disk_state(cur_b.buffer_id, cur.fingerprint());
                     auto hunks = line_diff(cur_b.text, cur.text);
                     if (!hunks.empty()) {
                       store.propose({cur_b.buffer_id, cur_b.buffer_rev,
@@ -1573,24 +1574,25 @@ public:
       if (!s.path.empty()) {
         try {
           auto cur = Store::disk_state(s.path);
+          auto cur_fp = cur.fingerprint();
           const auto &b = store.get(s.buffer_id);
           auto base = store.disk_baseline(s.buffer_id);
-          bool diverged = base ? (*base != cur) : (b.text != cur.text);
+          bool diverged = base ? (*base != cur_fp) : (b.text != cur.text);
           if (diverged) {
             if (!b.dirty) {
               if (b.text != cur.text)
                 store.reload_disk({b.buffer_id, cur.text});
               if (!cur.exists || b.text == cur.text)
-                store.set_disk_baseline(b.buffer_id, cur);
+                store.set_disk_baseline(b.buffer_id, cur_fp);
             } else {
               if (b.text != cur.text) {
-                store.note_disk_state(b.buffer_id, cur);
+                store.note_disk_state(b.buffer_id, cur_fp);
                 auto hunks = line_diff(b.text, cur.text);
                 if (!hunks.empty())
                   store.propose({b.buffer_id, b.buffer_rev, "disk-change",
                                  std::move(hunks)});
               } else if (cur.exists) {
-                store.set_disk_baseline(b.buffer_id, cur);
+                store.set_disk_baseline(b.buffer_id, cur_fp);
               }
             }
           }
