@@ -1,6 +1,8 @@
 #include "client/hosts.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <arpa/inet.h>
+#include <cctype>
 #include <csignal>
 #include <fcntl.h>
 #include <limits.h>
@@ -10,25 +12,26 @@
 
 namespace side2::ui {
 namespace {
-std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec, Fd &errors) {
+std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec, const std::string &target,
+                                  int connect_timeout_s, Fd &errors) {
   std::vector<std::string> argv;
   if (!spec.cmd.empty()) {
     argv = spec.cmd;
   } else {
-    if (spec.ssh.empty())
+    if (target.empty())
       throw std::runtime_error("missing ssh target");
     argv = {
         "ssh",
         "-o",
         "BatchMode=yes",
         "-o",
-        "ConnectTimeout=5",
+        "ConnectTimeout=" + std::to_string(connect_timeout_s),
         "-o",
         "ServerAliveInterval=10",
         "-o",
         "ServerAliveCountMax=3",
         "--",
-        spec.ssh,
+        target,
         "sh -lc 'if command -v side2d >/dev/null 2>&1; then exec side2d "
         "connect; else exec side2ctl connect; fi'"};
   }
@@ -77,7 +80,62 @@ std::string read_errors(const Fd &fd) {
   std::replace(text.begin(), text.end(), '\n', ' ');
   return text;
 }
+std::string lower(std::string s) {
+  for (auto &c : s)
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+bool ends_with(const std::string &s, const std::string &suffix) {
+  return s.size() >= suffix.size() &&
+         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
 } // namespace
+
+std::string classify_transport(const std::string &target) {
+  std::string host = lower(target);
+  if (auto at = host.rfind('@'); at != host.npos)
+    host = host.substr(at + 1);
+  if (!host.empty() && host.front() == '[') { // [v6] or [v6]:port
+    auto close = host.find(']');
+    host = host.substr(1, close == host.npos ? host.npos : close - 1);
+  }
+  if (host.empty())
+    return "custom";
+  in_addr v4{};
+  if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+    uint32_t ip = ntohl(v4.s_addr);
+    if ((ip & 0xFFC00000u) == 0x64400000u) // 100.64.0.0/10 (Tailscale CGNAT)
+      return "tailscale";
+    if ((ip >> 24) == 10 || (ip >> 16) == 0xC0A8 || // 10/8, 192.168/16
+        (ip & 0xFFF00000u) == 0xAC100000u ||          // 172.16/12
+        (ip >> 16) == 0xA9FE)                         // 169.254/16
+      return "lan";
+    return "custom";
+  }
+  in6_addr v6{};
+  if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+    const uint8_t ts[6] = {0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0}; // fd7a:115c:a1e0::/48
+    if (std::equal(ts, ts + 6, v6.s6_addr))
+      return "tailscale";
+    if ((v6.s6_addr[0] & 0xfe) == 0xfc || // ULA fc00::/7
+        (v6.s6_addr[0] == 0xfe && (v6.s6_addr[1] & 0xc0) == 0x80)) // fe80::/10
+      return "lan";
+    return "custom";
+  }
+  if (auto colon = host.find(':'); colon != host.npos)
+    host = host.substr(0, colon);
+  if (ends_with(host, ".ts.net") || ends_with(host, ".ts.net."))
+    return "tailscale";
+  if (ends_with(host, ".lan") || ends_with(host, ".local") ||
+      ends_with(host, ".home.arpa") || ends_with(host, ".localdomain"))
+    return "lan";
+  if (host == "localhost")
+    return "custom";
+  if (host.find('.') == host.npos) // short name: MagicDNS on a tailnet
+    return "tailscale";
+  return "custom";
+}
 
 HostManager::Remote::~Remote() {
   join_connector();
@@ -141,21 +199,56 @@ void HostManager::start_connect(Remote &r) {
     r.pending_error.clear();
   }
   HostSpec spec = r.spec;
+  // One attempt tries the primary and then every fallback before backing
+  // off, so a laptop off the home LAN reaches the host over Tailscale within
+  // seconds, and returns to the LAN path on the next reconnect once home.
+  std::vector<std::string> targets;
+  auto add_target = [&](const std::string &t) {
+    if (!t.empty() && std::find(targets.begin(), targets.end(), t) == targets.end())
+      targets.push_back(t);
+  };
+  if (spec.cmd.empty()) {
+    add_target(spec.ssh);
+    for (const auto &t : spec.ssh_fallbacks)
+      add_target(t);
+    if (targets.empty())
+      targets.push_back({}); // spawn_bridge reports "missing ssh target"
+  } else {
+    targets.push_back({}); // direct bridge command
+  }
   auto wake = wake_ui;
-  r.connector = std::thread([&r, spec = std::move(spec), wake = std::move(wake)] {
+  r.connector = std::thread([&r, spec = std::move(spec), targets = std::move(targets),
+                             wake = std::move(wake)] {
     std::unique_ptr<Workspace> created;
-    std::string err;
-    try {
-      auto [fd, pid] = spawn_bridge(spec, r.stderr_fd);
-      created = std::make_unique<Workspace>(std::move(fd), wake, pid);
-    } catch (const std::exception &e) {
-      err = read_errors(r.stderr_fd);
-      if (err.empty()) err = e.what();
+    std::string err, used;
+    Fd errors;
+    for (size_t i = 0; i < targets.size() && !created; ++i) {
+      const auto &target = targets[i];
+      // Shorter TCP timeout while other targets remain to be tried.
+      int timeout = i + 1 < targets.size() ? 3 : 5;
+      Fd attempt_errors;
+      try {
+        auto [fd, pid] = spawn_bridge(spec, target, timeout, attempt_errors);
+        created = std::make_unique<Workspace>(std::move(fd), wake, pid);
+        used = target;
+        errors = std::move(attempt_errors);
+      } catch (const std::exception &e) {
+        auto text = read_errors(attempt_errors);
+        if (text.empty())
+          text = e.what();
+        if (!err.empty())
+          err += "; ";
+        err += targets.size() > 1 ? target + ": " + text : text;
+      }
     }
+    if (created)
+      err.clear();
     {
       std::lock_guard lock(r.pending_mu);
       r.pending_ws = std::move(created);
       r.pending_error = std::move(err);
+      r.pending_target = std::move(used);
+      r.pending_stderr = std::move(errors);
       r.attempt_done = true;
     }
     if (wake)
@@ -272,11 +365,14 @@ int HostManager::tick() {
     if (done) {
       r.join_connector();
       std::unique_ptr<Workspace> ws;
-      std::string err;
+      std::string err, target;
+      Fd errors;
       {
         std::lock_guard lock(r.pending_mu);
         ws = std::move(r.pending_ws);
         err = std::move(r.pending_error);
+        target = std::move(r.pending_target);
+        errors = std::move(r.pending_stderr);
         r.attempt_done = false;
       }
       if (ws) {
@@ -284,6 +380,9 @@ int HostManager::tick() {
           ws->prompts =
               std::get<PromptListing>(ws->request(PromptsRead{})).prompts;
           r.ws = std::move(ws);
+          r.stderr_fd = std::move(errors);
+          r.active_target = target;
+          r.transport = r.spec.cmd.empty() ? classify_transport(target) : "custom";
           r.status = HostStatus::Connected;
           r.error.clear();
           r.backoff_ms = 1000;
@@ -365,11 +464,15 @@ std::string HostManager::active_label() const {
 std::vector<HostInfo> HostManager::list() const {
   std::vector<HostInfo> out;
   out.push_back({"local", local_label, "", "", HostStatus::Connected,
-                 current_id == "local", local_ws.space_state.spaces.size()});
+                 current_id == "local", local_ws.space_state.spaces.size(), {},
+                 "", "local"});
   for (const auto &r : remotes) {
+    bool live = r->status == HostStatus::Connected && r->ws;
     out.push_back({r->spec.id, r->spec.label, r->spec.ssh, r->error, r->status,
                    current_id == r->spec.id,
-                   r->ws ? r->ws->space_state.spaces.size() : 0});
+                   r->ws ? r->ws->space_state.spaces.size() : 0,
+                   r->spec.ssh_fallbacks, live ? r->active_target : "",
+                   live ? r->transport : ""});
   }
   return out;
 }

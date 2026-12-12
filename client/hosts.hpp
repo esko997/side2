@@ -8,10 +8,19 @@ namespace side2::ui {
 
 std::string system_hostname();
 
+// "tailscale" for 100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net and short
+// (MagicDNS-style) host names; "lan" for RFC 1918 / link-local addresses and
+// *.lan / *.local / *.home.arpa names; "custom" for anything else. A leading
+// user@ is ignored.
+std::string classify_transport(const std::string &target);
+
 struct HostSpec {
   std::string id;
   std::string label;
   std::string ssh;
+  // Tried in order after `ssh` fails within one connect attempt (e.g. the
+  // host's Tailscale name when the LAN address is unreachable off-site).
+  std::vector<std::string> ssh_fallbacks;
   std::vector<std::string> cmd; // optional direct bridge command (e.g. testing)
   bool auto_connect = true;
 };
@@ -26,6 +35,9 @@ struct HostInfo {
   HostStatus status{HostStatus::Disconnected};
   bool active{};
   size_t spaces{};
+  std::vector<std::string> ssh_fallbacks;
+  std::string active_target; // the ssh target of the live connection
+  std::string transport;     // classify_transport(active_target), or "local"
 };
 
 class HostManager {
@@ -41,6 +53,9 @@ class HostManager {
     bool attempt_done{};
     std::unique_ptr<Workspace> pending_ws;
     std::string pending_error;
+    std::string pending_target;
+    Fd pending_stderr;
+    std::string active_target, transport;
     std::thread connector;
     ~Remote();
     void join_connector();

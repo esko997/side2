@@ -1,0 +1,306 @@
+"""Phone Protocol v1 gate: `side2ctl ws-serve` against a live side2d.
+
+Stdlib-only RFC 6455 client. Covers: 401 on missing/bad tokens (header and
+?token=), WebSocket handshake + welcome, inbox.list, a real side2_ask_user
+question answered over the socket (stale epoch rejected, text answer
+accepted, MCP caller unblocked), terminal.attach + terminal.input -> updated
+terminal.diff, terminal.key, desktop-primary vs follow-active resize,
+transcript.find / transcript.tail (UTF-8 boundary held back), ping/pong and
+the binary-frame close.
+
+    python3 tests/phone_ws_test.py build/side2d
+"""
+import base64
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+TOKEN = "f00dfacecafe" * 4  # 48 chars
+
+
+class WsClient:
+    """Minimal masked-frame WebSocket client (text frames, ping, close)."""
+
+    def __init__(self, port, token=TOKEN, query=False, path="/v1", timeout=5):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        target = path + (f"?token={token}" if query else "")
+        headers = [
+            f"GET {target} HTTP/1.1",
+            f"Host: 127.0.0.1:{port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Protocol: side2.phone.v1",
+        ]
+        if not query:
+            headers.append(f"Authorization: Bearer {token}")
+        self.sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            part = self.sock.recv(4096)
+            if not part:
+                raise EOFError("closed during handshake")
+            head += part
+        head, self.buf = head.split(b"\r\n\r\n", 1)
+        lines = head.decode().split("\r\n")
+        self.status = int(lines[0].split()[1])
+        self.headers = {l.split(":", 1)[0].lower(): l.split(":", 1)[1].strip() for l in lines[1:] if ":" in l}
+        if self.status == 101:
+            want = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            assert self.headers.get("sec-websocket-accept") == want, self.headers
+        self.events = []
+
+    def send_frame(self, op, payload, fin=True):
+        mask = os.urandom(4)
+        n = len(payload)
+        hdr = bytes([(0x80 if fin else 0) | op])
+        if n < 126:
+            hdr += bytes([0x80 | n])
+        elif n < 65536:
+            hdr += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            hdr += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        self.sock.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def send(self, obj):
+        self.send_frame(0x1, json.dumps(obj).encode())
+
+    def _exact(self, n, deadline):
+        while len(self.buf) < n:
+            left = deadline - time.time()
+            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+                raise TimeoutError("websocket read timed out")
+            part = self.sock.recv(65536)
+            if not part:
+                raise EOFError("websocket closed")
+            self.buf += part
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def frame(self, timeout=5):
+        deadline = time.time() + timeout
+        b0, b1 = self._exact(2, deadline)
+        assert not (b1 & 0x80), "server frames must not be masked"
+        n = b1 & 0x7F
+        if n == 126:
+            n = struct.unpack(">H", self._exact(2, deadline))[0]
+        elif n == 127:
+            n = struct.unpack(">Q", self._exact(8, deadline))[0]
+        return b0 & 0x0F, self._exact(n, deadline)
+
+    def recv(self, timeout=5):
+        while True:
+            op, data = self.frame(timeout)
+            if op == 0x1:
+                return json.loads(data)
+            if op == 0x8:
+                raise EOFError(f"closed: {struct.unpack('>H', data[:2])[0] if len(data) >= 2 else 0} {data[2:].decode(errors='replace')}")
+
+    def wait(self, pred, timeout=8, what="message"):
+        """Next message matching pred; others are kept in self.events."""
+        deadline = time.time() + timeout
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError(f"timed out waiting for {what}; saw {[e.get('type') for e in self.events[-12:]]}")
+            msg = self.recv(left)
+            if pred(msg):
+                return msg
+            self.events.append(msg)
+
+    def request(self, rid, typ, **fields):
+        self.send({"type": typ, "id": rid, **fields})
+        return self.wait(lambda m: m.get("type") == "response" and m.get("id") == rid, what=f"response to {typ}")
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.send_frame(0x8, struct.pack(">H", 1000))
+            self.sock.close()
+
+
+def http_status(port, headers=(), path="/v1"):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        req = [f"GET {path} HTTP/1.1", "Host: x", "Upgrade: websocket", "Connection: Upgrade",
+               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13", *headers]
+        s.sendall(("\r\n".join(req) + "\r\n\r\n").encode())
+        data = b""
+        while b"\r\n" not in data:
+            part = s.recv(4096)
+            if not part:
+                break
+            data += part
+        return int(data.split()[1])
+
+
+def start_bridge(ctl, sock, token_file, extra=()):
+    proc = subprocess.Popen(
+        [str(ctl), "--socket", str(sock), "ws-serve", "--listen", "127.0.0.1:0", "--token-file", str(token_file), *extra],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if not select.select([proc.stdout], [], [], deadline - time.time())[0]:
+            break
+        line = proc.stdout.readline()
+        if not line:
+            break
+        m = re.search(r"ws://127\.0\.0\.1:(\d+)/v1", line)
+        if m:
+            return proc, int(m.group(1))
+    proc.kill()
+    raise RuntimeError("ws-serve did not start: " + proc.stderr.read())
+
+
+def frames_text(msg):
+    return "\n".join(l.get("text", "") for l in msg.get("lines", []))
+
+
+def run(daemon):
+    from mcp_test_client import instance
+
+    daemon = Path(daemon).resolve()
+    saved_home = os.environ.get("HOME")
+    home = Path(os.path.abspath(f".s2-phone-home-{os.getpid()}"))
+    (home / ".claude/projects/-work").mkdir(parents=True, exist_ok=True)
+    transcript = home / ".claude/projects/-work/s1.jsonl"
+    transcript.write_bytes("abcéxyz\n".encode())  # 61 62 63 c3 a9 78 79 7a 0a
+    os.environ["HOME"] = str(home)  # the daemon only tails under its own HOME
+    try:
+        with instance(daemon) as (root, sock, ctl, m, n, script):
+            tok = root / "phone_token"
+            fd = os.open(tok, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(fd, (TOKEN + "\n").encode())
+            os.close(fd)
+            sid = int(subprocess.check_output([ctl, "--socket", sock, "term-new", "/bin/sh"], text=True).strip())
+            proc, port = start_bridge(ctl, sock, tok)
+            try:
+                check_bridge(port, sid, m, transcript, root, ctl, sock)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+    finally:
+        if saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = saved_home
+        subprocess.run(["rm", "-rf", str(home)])
+    print("phone protocol v1: auth, welcome, inbox, questions, terminal attach/input/key/resize, transcripts verified")
+
+
+def check_bridge(port, sid, m, transcript, root, ctl, sock):
+    # 1. auth: no token, wrong bearer, wrong ?token= -> 401; right token, no upgrade -> 400
+    assert http_status(port) == 401
+    assert http_status(port, ["Authorization: Bearer " + "0" * 48]) == 401
+    assert http_status(port, path="/v1?token=nope") == 401
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(f"GET /v1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode())
+        assert s.recv(64).split()[1] == b"400"
+
+    # 2. handshake + welcome (query-param auth for browser-style clients)
+    q = WsClient(port, query=True)
+    assert q.status == 101, q.status
+    assert q.headers.get("sec-websocket-protocol") == "side2.phone.v1"
+    w = q.wait(lambda x: x.get("type") == "welcome", what="welcome")
+    assert w["protocol"] == 1 and isinstance(w["spaces"], list) and isinstance(w["tabs"], list), w
+    assert any(t["session_id"] == sid and t["alive"] for t in w["terminals"]), w["terminals"]
+    assert w["questions"] == [] and "desktop-primary" in w["sizing_policies"], w
+    q.send_frame(0x9, b"hi")  # ping -> pong with the same payload
+    op, data = q.frame()
+    assert (op, data) == (0xA, b"hi"), (op, data)
+    assert q.request(1, "ping")["result"] == {"pong": True}
+    q.close()
+
+    ws = WsClient(port)
+    assert ws.status == 101
+    ws.wait(lambda x: x.get("type") == "welcome", what="welcome")
+
+    # 3. inbox.list
+    r = ws.request(2, "inbox.list")
+    assert r["ok"] and any(t["session_id"] == sid for t in r["result"]["terminals"]), r
+    bad = ws.request(3, "no.such.thing")
+    assert not bad["ok"] and bad["error"]["code"] == "unknown_type", bad
+
+    # 4. a real side2_ask_user question, answered from the phone
+    seq = m.ask()  # blocks the MCP caller until answered
+    ev = ws.wait(lambda x: x.get("type") == "inbox.event" and x.get("event") == "question.opened", what="question.opened")
+    qn = ev["question"]
+    assert qn["options"] == ["First", "Second", "Third"], qn
+    stale = ws.request(4, "question.answer", prompt_id=qn["prompt_id"], prompt_epoch=qn["prompt_epoch"] + 99, choice=0)
+    assert not stale["ok"] and stale["error"]["code"] == "stale", stale
+    r = ws.request(5, "inbox.list")
+    assert any(x["prompt_id"] == qn["prompt_id"] for x in r["result"]["questions"]), r
+    ok = ws.request(6, "question.answer", prompt_id=qn["prompt_id"], prompt_epoch=qn["prompt_epoch"], text="Second")
+    assert ok["ok"] and ok["result"]["status"] == "answered" and ok["result"]["option_index"] == 1, ok
+    reply = m.reply(seq)
+    assert reply["structuredContent"]["answer"] == "Second", reply
+    again = ws.request(7, "question.answer", prompt_id=qn["prompt_id"], prompt_epoch=qn["prompt_epoch"], choice=0)
+    assert not again["ok"] and again["error"]["code"] == "stale", again  # a second phone's late tap
+
+    # 5. terminal.attach -> snapshot; terminal.input -> diff with the command output
+    r = ws.request(8, "terminal.attach", session_id=sid)
+    assert r["ok"] and r["result"]["sizing_policy"] == "desktop-primary", r
+    snap = ws.wait(lambda x: x.get("type") == "terminal.snapshot" and x["session_id"] == sid, what="snapshot")
+    assert snap["cols"] > 0 and snap["rows"] > 0 and "cursor" in snap, snap
+    assert ws.request(9, "terminal.input", session_id=sid, text="echo side2-phone-$((6*7))\r")["ok"]
+    ws.wait(lambda x: x.get("type") in ("terminal.diff", "terminal.snapshot") and x.get("session_id") == sid
+            and "side2-phone-42" in frames_text(x), timeout=10, what="echoed output in terminal.diff")
+    for e in ws.events:  # every styled run concatenates back to its row text
+        for line in e.get("lines", []):
+            assert "".join(run["t"] for run in line["runs"]).rstrip(" ") == line["text"], line
+    assert ws.request(10, "terminal.key", session_id=sid, key="c", mods=["ctrl"])["ok"]
+    assert ws.request(11, "terminal.key", session_id=sid, key="Enter")["ok"]
+    assert not ws.request(12, "terminal.key", session_id=sid, key="NoSuchKey")["ok"]
+
+    # 6. resize: refused under desktop-primary, honored under follow-active
+    r = ws.request(13, "terminal.resize", session_id=sid, cols=60, rows=20)
+    assert not r["ok"] and r["error"]["code"] == "sizing_policy", r
+    r = ws.request(14, "terminal.attach", session_id=sid, sizing_policy="follow-active")
+    assert r["ok"] and r["result"]["sizing_policy"] == "follow-active", r
+    assert ws.request(15, "terminal.resize", session_id=sid, cols=60, rows=20)["ok"]
+    ws.wait(lambda x: x.get("type") in ("terminal.diff", "terminal.snapshot") and x.get("session_id") == sid
+            and x["cols"] == 60 and x["rows"] == 20, timeout=10, what="resized frame")
+    assert ws.request(16, "terminal.detach", session_id=sid)["ok"]
+
+    # 7. transcripts (daemon rev-3 TranscriptFind / TranscriptTail)
+    r = ws.request(17, "transcript.find", session_id=sid)  # plain shell: no harness transcript
+    assert r["ok"] and r["result"]["found"] is False, r
+    r = ws.request(170, "transcript.find", harness="claude", cwd="/work")
+    assert r["ok"] and r["result"]["found"] and r["result"]["harness"] == "claude", r
+    assert r["result"]["external_session_id"] == "s1" and r["result"]["path"].endswith("/-work/s1.jsonl"), r
+    transcript = r["result"]["path"]  # tail exactly what find returned
+    r = ws.request(18, "transcript.tail", path=str(transcript), offset=0, max_bytes=4)
+    assert r["ok"] and r["result"]["data"] == "abc" and r["result"]["next_offset"] == 3, r  # c3 held back
+    r = ws.request(19, "transcript.tail", path=str(transcript), offset=3, max_bytes=65536)
+    assert r["ok"] and r["result"]["data"] == "éxyz\n" and r["result"]["next_offset"] == 9, r
+    assert r["result"]["file_size"] == 9 and r["result"]["truncated"] is False, r
+    r = ws.request(20, "transcript.tail", path="/etc/passwd")
+    assert not r["ok"], r  # outside the harness transcript roots
+
+    # 8. live workspace pushes reach the phone
+    subprocess.check_output([ctl, "--socket", sock, "space", "new", "phone-space", "--cwd", str(root)])
+    ws.wait(lambda x: x.get("type") == "workspace.updated" and any(s["name"] == "phone-space" for s in x["spaces"]),
+            what="workspace.updated")
+
+    # 9. binary frames are refused with 1003
+    ws.send_frame(0x2, b"\x00")
+    try:
+        ws.recv()
+        raise AssertionError("expected close")
+    except EOFError as e:
+        assert "1003" in str(e), e
+
+
+if __name__ == "__main__":
+    run(sys.argv[1])
