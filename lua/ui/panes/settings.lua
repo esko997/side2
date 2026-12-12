@@ -27,6 +27,12 @@ local BEHAVIOR = {
         title = "Sync config across hosts", desc = "Propagate keybinds, themes, preferences and fleet.lua to online hosts (fonts stay per-machine)."},
     {key = "terminal_min_contrast", kind = "float", default = 4.0, steps = {0, 3.0, 4.0, 5.5, 7.0},
         title = "Terminal minimum contrast", desc = "Boost low-contrast terminal text so light & dark themes stay readable (WCAG ratio)."},
+    {key = "terminal_overlays", kind = "bool", default = true,
+        title = "Terminal semantic overlays", desc = "Highlight clickable links, file:line paths, and OSC-133 command blocks."},
+    {key = "show_host_identity", kind = "bool", default = true,
+        title = "Show host identity", desc = "Show host badges and accent stripes on panes, tabs, and sidebar."},
+    {key = "host_tint_strength", kind = "float", default = 0, steps = {0, 1, 2},
+        title = "Remote pane tint", desc = "Subtle host-colored tint on remote panes (1 = subtle, 2 = medium)."},
 }
 local BEHAVIOR_BY_KEY = {}
 for _, b in ipairs(BEHAVIOR) do BEHAVIOR_BY_KEY[b.key] = b end

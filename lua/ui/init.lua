@@ -6,6 +6,8 @@ local nav = ui.load("navigation.lua")
 local W = ui.load("pane_windows.lua")
 local Z = ui.load("pane_zoom.lua")
 local P = ui.load("pane_popout.lua")
+local FX = ui.load("shader_fx.lua")
+local I = ui.load("identity.lua")
 local HV = ui.load("panes/harness_view.lua")
 local CS = ui.load("config_sync.lua")
 
@@ -23,7 +25,9 @@ local function persist_windows(s)
     local function escape(v) return (v:gsub("[^%w ]", function(c) return ("%%%02x"):format(c:byte()) end)) end
     for _, id in ipairs(side2.window.list()) do
         local w = side2.window.describe(id)
-        rows[#rows + 1] = ("%d %d %s|%s"):format(w.width, w.height, escape(w.role), escape(w.title))
+        if not (w.role and w.role:match("^pane:")) then
+            rows[#rows + 1] = ("%d %d %s|%s"):format(w.width, w.height, escape(w.role), escape(w.title))
+        end
     end
     api.layout_set(table.concat(rows, "\n"))
 end
@@ -484,6 +488,13 @@ local function register_shell_commands(s)
         if HV and HV.register then HV.register(s) end
     end)
     pcall(function()
+        if FX and FX.register then FX.register(s) end
+    end)
+    pcall(function()
+        local tl = ui.load("overlays/terminal_links.lua")
+        if tl and tl.register then tl.register() end
+    end)
+    pcall(function()
         local h = ui.load("herdr.lua")
         if h and h.register_commands then h.register_commands(s, C) end
     end)
@@ -537,10 +548,15 @@ local function draw_recoverable_card(s, tab, leaf_idx, node, r)
     end
 end
 
-local function draw_leaf(s, ws, sp, tab, node_idx, r, summaries, mounted_editors, opts)
+local function draw_leaf_contents(s, ws, sp, tab, node_idx, r, summaries, mounted_editors, opts, view)
     local th = T.theme
     local node = tab.nodes and tab.nodes[node_idx]
     if not node then return end
+    local outer = r
+    local id_on = I and I.enabled and I.enabled()
+    if I and I.pane_content_rect then
+        r = I.pane_content_rect(d, outer, view)
+    end
     local active_space_id = sp and sp.id
     local drew_tool = W.mount_tool(tab, node_idx, r, s)
     if not drew_tool then
@@ -549,7 +565,7 @@ local function draw_leaf(s, ws, sp, tab, node_idx, r, summaries, mounted_editors
         if node.kind == "editor" then
             local bid = (node.buffer_id and node.buffer_id > 0) and node.buffer_id or (s.buf or 1)
             d.rect(r.x, r.y, r.w, r.h, th.editor_bg)
-            if info.focus == "editor" and info.buffer == bid then
+            if not id_on and info.focus == "editor" and info.buffer == bid then
                 d.rect(r.x, r.y, r.w, 2, th.accent)
             end
             local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
@@ -568,7 +584,7 @@ local function draw_leaf(s, ws, sp, tab, node_idx, r, summaries, mounted_editors
                     HV.draw_leaf(s, d, r, sid, node, summaries[sid], info)
                 else
                     d.rect(r.x, r.y, r.w, r.h, th.terminal_bg)
-                    if info.focus == "terminal" and info.session == sid then
+                    if not id_on and info.focus == "terminal" and info.session == sid then
                         d.rect(r.x, r.y, r.w, 2, th.accent)
                     end
                     local inner = {x = r.x + pad, y = r.y + pad, w = math.max(1, r.w - pad * 2), h = math.max(1, r.h - pad * 2)}
@@ -581,11 +597,35 @@ local function draw_leaf(s, ws, sp, tab, node_idx, r, summaries, mounted_editors
             end
         end
     end
-    W.draw_portal_badge(d, r, node, active_space_id, ws)
+    if I and I.draw_pane_identity then
+        I.draw_pane_identity(d, outer, view)
+    end
+    W.draw_portal_badge(d, outer, node, active_space_id, ws)
     if opts and opts.apply_dim and nav.draw_dim_scrim then
         local auto_dim = side2._settings and side2._settings.auto_dim_unfocused == true
-        nav.draw_dim_scrim(d, r, tab, node_idx, node_idx == opts.focused_leaf, auto_dim)
+        nav.draw_dim_scrim(d, outer, tab, node_idx, node_idx == opts.focused_leaf, auto_dim)
     end
+end
+
+local function draw_leaf(s, ws, sp, tab, node_idx, r, summaries, mounted_editors, opts)
+    local node = tab.nodes and tab.nodes[node_idx]
+    if not node then return end
+    local host = (api.info().host) or "local"
+    local key = templates.entity_key(node)
+    local focused = not (opts and opts.focused_leaf) or node_idx == opts.focused_leaf
+    local view = {
+        host_id = host,
+        space = sp,
+        focused = focused,
+        is_terminal = node.kind == "terminal" and not templates.is_tool(node),
+    }
+    if focused and FX and FX.on_focus_change then FX.on_focus_change(s, key, host) end
+    d.push_clip(r.x, r.y, r.w, r.h)
+    local accent = (I and I.space_color and I.space_color(host, sp)) or T.theme.accent
+    local pushed = FX and FX.push_pane_shader and FX.push_pane_shader(s, d, host, key, focused, accent) or false
+    draw_leaf_contents(s, ws, sp, tab, node_idx, r, summaries, mounted_editors, opts, view)
+    if FX and FX.pop_pane_shader then FX.pop_pane_shader(d, pushed) end
+    d.pop_clip()
 end
 
 local function draw_split_tree(s, ws, sp, tab, node_idx, r, summaries, mounted_editors, focused_leaf)
@@ -658,6 +698,9 @@ return {
         s._persist = function() persist_windows(s) end
 
         local primary = side2.window.list()[1]
+        local has_saved_windows = not os.getenv("SIDE2_NO_USER_CONFIG")
+            and side2.system and side2.system.config_read
+            and (side2.system.config_read("windows.lua") or "") ~= ""
         if primary then
             local function unescape(v) return (v:gsub("%%(%x%x)", function(c) return string.char(tonumber(c, 16)) end)) end
             for width, height, role, title in layout:gmatch("\n(%d+) (%d+) ([^|\n]*)|([^\n]*)") do
@@ -666,7 +709,7 @@ return {
                     side2.window.configure(primary, opts.width, opts.height, opts.role)
                     side2.window.set_title(primary, opts.title)
                     primary = nil
-                else
+                elseif not (has_saved_windows and opts.role:match("^pane:")) then
                     side2.window.open(opts)
                 end
             end
@@ -682,6 +725,7 @@ return {
             side2.commands.load_user_keybinds()
         end
         ui.load("hosts.lua").reload(s)
+        if P and P.restore_saved then pcall(P.restore_saved, s) end
     end,
 
     on_new_window = function(s)
@@ -701,6 +745,8 @@ return {
         W = ui.load("pane_windows.lua")
         Z = ui.load("pane_zoom.lua")
         P = ui.load("pane_popout.lua")
+        FX = ui.load("shader_fx.lua")
+        I = ui.load("identity.lua")
         HV = ui.load("panes/harness_view.lua")
         CS = ui.load("config_sync.lua")
         register_shell_commands(s)
@@ -942,7 +988,7 @@ return {
         local sp_label = active_sp and active_sp.name or "Workspace"
         local path = info.path ~= "" and T.short_path(info.path) or "Scratch"
         local sidebar = s.sidebar_open and ui.state("sidebar")
-        local notice = (sidebar and sidebar.host_error) or side2._user_config_error or info.notice
+        local notice = s.pane_shader_notice or (sidebar and sidebar.host_error) or side2._user_config_error or info.notice
         local status = ("%s · %s   /   %s   /   %s%s   /   UI %d")
             :format(host_label, sp_label, info.focus, info.dirty and "● " or "", path, info.reloads)
         d.text(16 + (keymap.width or 70), fy + math.floor((footer_h - lh) / 2),
