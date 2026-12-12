@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Install and enable the SIDE2 systemd --user service (`side2d.service`).
+# Install and enable the SIDE2 systemd --user services (`side2d.service` and
+# companion `side2-ws.service` Phone Protocol v1 WebSocket bridge).
 #
-# Uses KillMode=process so `systemctl --user restart side2d` restarts ONLY
-# `side2d daemon` and leaves every `side2d hold` terminal/agent PTY alive.
+# Uses KillMode=process on `side2d.service` so `systemctl --user restart side2d`
+# restarts ONLY `side2d daemon` (and linked `side2-ws.service`) and leaves every
+# `side2d hold` terminal/agent PTY alive.
 #
 # Usage:
-#   ./tools/install-service.sh              # install symlinks + enable unit
-#   ./tools/install-service.sh --switch     # stop any manual daemon & start/restart service
+#   ./tools/install-service.sh              # install symlinks + enable units
+#   ./tools/install-service.sh --switch     # stop any manual daemon & start/restart services
 #   ./tools/install-service.sh --with-mcp   # also install MCP config for agy/claude/codex
+#   ./tools/install-service.sh --no-ws      # skip installing/enabling side2-ws.service
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,15 +18,18 @@ BIN_SRC="${SIDE2_BIN:-$REPO_DIR/dist/side2d}"
 PREFIX_BIN="${PREFIX_BIN:-$HOME/.local/bin}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_PATH="$UNIT_DIR/side2d.service"
+WS_UNIT_PATH="$UNIT_DIR/side2-ws.service"
 
 DO_SWITCH=0
 DO_MCP=0
+DO_WS=1
 for arg in "$@"; do
   case "$arg" in
     --switch|--restart) DO_SWITCH=1 ;;
     --with-mcp)         DO_MCP=1 ;;
+    --no-ws)            DO_WS=0 ;;
     -h|--help)
-      sed -n '2,11p' "$0"
+      sed -n '2,12p' "$0"
       exit 0
       ;;
     *)
@@ -65,8 +71,34 @@ WantedBy=default.target
 EOF
 echo "Wrote $UNIT_PATH"
 
+if [ "$DO_WS" -eq 1 ]; then
+  cat > "$WS_UNIT_PATH" <<'EOF'
+[Unit]
+Description=SIDE2 Phone WebSocket Bridge (Protocol v1)
+After=side2d.service network-online.target
+Wants=side2d.service
+PartOf=side2d.service
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SIDE2_WS_PORT=8782
+EnvironmentFile=-%h/.config/side2/ws.env
+ExecStart=/bin/sh -lc 'addr="${SIDE2_WS_LISTEN:-}"; if [ -z "$addr" ]; then ts=""; if command -v tailscale >/dev/null 2>&1; then for _ in 1 2 3 4 5 6 7 8 9 10; do ts="$(tailscale ip -4 2>/dev/null | head -n1)"; [ -n "$ts" ] && break; sleep 0.5; done; fi; addr="${ts:-127.0.0.1}:${SIDE2_WS_PORT:-8782}"; fi; exec "%h/.local/bin/side2ctl" ws-serve --listen "$addr" $SIDE2_WS_OPTS'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target side2d.service
+EOF
+  echo "Wrote $WS_UNIT_PATH"
+fi
+
 systemctl --user daemon-reload
 systemctl --user enable side2d.service
+if [ "$DO_WS" -eq 1 ]; then
+  systemctl --user enable side2-ws.service
+fi
 
 # Enable lingering so remote/headless hosts keep side2d running across logouts.
 linger="$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)"
@@ -120,4 +152,10 @@ if [ "$DO_SWITCH" -eq 1 ]; then
   done
   echo "Service state: $(systemctl --user is-active side2d.service)"
   "$PREFIX_BIN/side2ctl" status
+  if [ "$DO_WS" -eq 1 ]; then
+    systemctl --user restart side2-ws.service
+    sleep 0.3
+    echo "WS bridge state: $(systemctl --user is-active side2-ws.service)"
+    journalctl --user -u side2-ws.service -n 3 --no-pager -o cat 2>/dev/null | grep -E "listening|phone bridge" | tail -n 1 || true
+  fi
 fi
