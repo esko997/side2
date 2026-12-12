@@ -154,8 +154,8 @@ local function host_name()
     return (type(h) == "string" and h ~= "") and h or "local"
 end
 
-local function view(sid)
-    local host = host_name()
+local function view(sid, host)
+    host = host or host_name()
     local key = host == "local" and sid or (host .. ":" .. sid)
     local v = shared.views[key]
     if not v then
@@ -1085,17 +1085,44 @@ local function line_bounds(s, i) -- 0-based start (bytes before line) and end of
     return a, b
 end
 
--- Submit text to the agent PTY: body first, Enter ~60 ms later so Ink/TUI
--- harnesses do not treat the CR as part of a paste. Multi-line prompts go in a
--- bracketed paste so embedded newlines do not submit early.
-function M.submit(sid, text)
-    local send = send_fn()
-    if not send or not text or text:match("^%s*$") then return false end
-    local body = text
+-- The view is keyed by (host, sid). Keep a submission at the front until
+-- Enter has been sent so another body cannot join the same line.
+local function send_next(v, host, sid)
+    local function write(data)
+        -- The native send binding resolves the active workspace on every call.
+        if api_info().host ~= host then
+            v.submissions = nil
+            notify("Host changed. Submission stopped. Check the original terminal before retrying.")
+            return false
+        end
+        local ok, result, err = pcall(send_fn(), sid, data)
+        if not ok or result == false or err or api_info().host ~= host then
+            v.submissions = nil
+            notify("Could not send to terminal #" .. sid .. " — " .. tostring(err or result or "disconnected"))
+            return false
+        end
+        return true
+    end
+
+    local body = v.submissions[1]
     if body:find("\n", 1, true) then body = "\27[200~" .. body .. "\27[201~" end
-    send(sid, body)
-    after(60, function() send(sid, "\r") end)
-    local v = view(sid)
+    if not write(body) then return false end
+    -- Ink/TUI harnesses can treat a CR sent with the body as part of a paste.
+    after(60, function()
+        if not write("\r") then return end
+        table.remove(v.submissions, 1)
+        if #v.submissions > 0 then send_next(v, host, sid) end
+    end)
+    return true
+end
+
+function M.submit(sid, text)
+    local host = api_info().host
+    if not host or not send_fn() or not text or text:match("^%s*$") then return false end
+    local v = view(sid, host)
+    v.submissions = v.submissions or {}
+    table.insert(v.submissions, text)
+    if #v.submissions == 1 and not send_next(v, host, sid) then return false end
     local hist = v.history or {}
     v.history = hist
     if hist[#hist] ~= text then hist[#hist + 1] = text end

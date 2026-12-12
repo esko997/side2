@@ -251,10 +251,17 @@ def check_bridge(port, sid, m, transcript, root, ctl, sock):
     assert not stale["ok"] and stale["error"]["code"] == "stale", stale
     r = ws.request(5, "inbox.list")
     assert any(x["prompt_id"] == qn["prompt_id"] for x in r["result"]["questions"]), r
-    ok = ws.request(6, "question.answer", prompt_id=qn["prompt_id"], prompt_epoch=qn["prompt_epoch"], text="Second")
+    answer = dict(prompt_id=qn["prompt_id"], prompt_epoch=qn["prompt_epoch"], request_id="phone-retry")
+    ok = ws.request(6, "question.answer", **answer, text="Second")
     assert ok["ok"] and ok["result"]["status"] == "answered" and ok["result"]["option_index"] == 1, ok
     reply = m.reply(seq)
     assert reply["structuredContent"]["answer"] == "Second", reply
+    for i, value in enumerate((dict(text="Second"), dict(choice=1)), 100):
+        retry = ws.request(i, "question.answer", **answer, **value)
+        assert retry["ok"] and retry["result"] == ok["result"], retry
+    for i, value in enumerate((dict(text="First"), dict(option_index=2), dict(cancel=True)), 110):
+        conflict = ws.request(i, "question.answer", **answer, **value)
+        assert not conflict["ok"] and conflict["error"]["code"] == "bad_request", conflict
     again = ws.request(7, "question.answer", prompt_id=qn["prompt_id"], prompt_epoch=qn["prompt_epoch"], choice=0)
     assert not again["ok"] and again["error"]["code"] == "stale", again  # a second phone's late tap
 
@@ -333,6 +340,19 @@ def check_fleet(port, local_sid, alpha_sid, m_alpha):
     assert any(t["host"] == local_host and t["session_id"] == local_sid for t in r["result"]["terminals"]), r
     assert any(t["host"] == "alpha" and t["session_id"] == alpha_sid for t in r["result"]["terminals"]), r
 
+    # A missing destination must never silently select the local host.
+    targeted = ("terminal.attach", "terminal.detach", "terminal.input", "terminal.paste",
+                "terminal.key", "terminal.resize", "question.answer", "workspace.get",
+                "transcript.find", "transcript.tail")
+    for i, method in enumerate(targeted, 100):
+        result = ws.request(i, method, session_id=alpha_sid)
+        assert not result["ok"] and result["error"]["code"] == "bad_request", result
+        assert "host is required" in result["error"]["message"], result
+    for i, host in enumerate(("", None, 42, "alpha.old"), 120):
+        result = ws.request(i, "terminal.detach", host=host, session_id=alpha_sid)
+        code = "missing" if host == "alpha.old" else "bad_request"
+        assert not result["ok"] and result["error"]["code"] == code, result
+
     # Route terminal.attach + input specifically to hopped peer "alpha"
     r = ws.request(2, "terminal.attach", host="alpha", session_id=alpha_sid)
     assert r["ok"] and r["result"]["host"] == "alpha", r
@@ -359,11 +379,21 @@ def check_fleet(port, local_sid, alpha_sid, m_alpha):
     )
     q = ev["question"]
     assert q["host"] == "alpha" and q["question"] == "On alpha?", q
-    ans = ws.request(4, "question.answer", host="alpha", prompt_id=q["prompt_id"], prompt_epoch=q["prompt_epoch"], option_index=0)
+    answer = dict(host="alpha", prompt_id=q["prompt_id"], prompt_epoch=q["prompt_epoch"], request_id="retry")
+    # Pipeline both representations, then retry by text once the prompt has gone.
+    ws.send(dict(type="question.answer", id=4, **answer, option_index=0))
+    ws.send(dict(type="question.answer", id=130, **answer, text="Go"))
+    ans = ws.wait(lambda x: x.get("type") == "response" and x.get("id") == 4)
     assert ans["ok"] and ans["result"]["host"] == "alpha" and ans["result"]["status"] == "answered", ans
     reply = m_alpha.reply(seq)
     assert reply["structuredContent"]["answer"] == "Go", reply
 
+    duplicate = ws.wait(lambda x: x.get("type") == "response" and x.get("id") == 130)
+    retry = ws.request(131, "question.answer", **answer, text="Go")
+    for result in (duplicate, retry):
+        assert result["ok"] and result["result"] == ans["result"], result
+    conflict = ws.request(132, "question.answer", **answer, text="Stop")
+    assert not conflict["ok"] and conflict["error"]["code"] == "bad_request", conflict
     assert ws.request(5, "terminal.detach", host="alpha", session_id=alpha_sid)["ok"]
     ws.close()
 

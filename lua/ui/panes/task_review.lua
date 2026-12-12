@@ -1,21 +1,87 @@
 local ui = side2.ui
 local T = ui.load("toolkit.lua")
 
-local function active_space_terminal()
-    if side2.spaces and side2.spaces.state then
-        local ws = side2.spaces.state()
-        for _, tab in ipairs(ws.tabs or {}) do
-            if tab.space_id == ws.active_space_id then
-                for _, node in ipairs(tab.nodes or {}) do
-                    if not node.is_split and node.kind == "terminal" and node.session_id and node.session_id > 0 then
-                        return node.session_id
+local function target_session(info)
+    local ws = side2.spaces and side2.spaces.state and side2.spaces.state()
+    if not ws then return 0 end
+    local active_tab
+    for _, space in ipairs(ws.spaces or {}) do
+        if space.id == ws.active_space_id then active_tab = space.active_tab_id end
+    end
+    local target, rank, ambiguous = 0, 0, false
+    for _, tab in ipairs(ws.tabs or {}) do
+        if tab.space_id == ws.active_space_id then
+            for i, node in ipairs(tab.nodes or {}) do
+                local sid = node.session_id or 0
+                if not node.is_split and node.kind == "terminal" and sid > 0 then
+                    local st = (side2.spaces.status and side2.spaces.status(sid)) or {}
+                    local agent = (st.agent_harness or "") ~= "" or (node.agent_harness or "") ~= ""
+                        or (node.keep and (node.keep.harness or "") ~= "")
+                    if agent and st.alive ~= false and st.agent_state ~= "exited" then
+                        local active = active_tab and tab.id == active_tab
+                        local focused = info.focus ~= "editor" and sid == info.session
+                        local score = focused and 4 or (active and i == tab.active_leaf and 3)
+                            or (active and 2) or 1
+                        if score > rank then
+                            target, rank, ambiguous = sid, score, false
+                        elseif score == rank and target ~= sid then
+                            ambiguous = true
+                        end
                     end
                 end
             end
         end
     end
-    local info = side2.state.info()
-    return (info and info.session and info.session > 0) and info.session or 0
+    if ambiguous then return 0, "Focus the agent you want to send to." end
+    return target
+end
+
+local function notice(s, message, failed)
+    s.notice, s.failed, s.scroll = message, failed, 0
+end
+
+local function send_context(s, sid, msg)
+    -- terminal.paste() uses the system clipboard and focused pane. Only send()
+    -- takes a target. Keep the draft on one line and leave Enter to the user.
+    local draft = msg:gsub("\\", "\\\\"):gsub("\n", "\\n"):gsub("%c", function(c)
+        return ("\\x%02x"):format(c:byte())
+    end)
+    if side2.state.info().host ~= s.host then
+        notice(s, "Host changed. Draft was not sent.", true)
+        return
+    end
+    local ok, result, err = pcall(side2.terminal.send, sid, draft)
+    if side2.state.info().host ~= s.host then
+        notice(s, "Host disconnected. Check the agent before retrying.", true)
+    elseif not ok or result == false or err then
+        notice(s, "Could not send to agent #" .. sid .. " — " .. tostring(err or result), true)
+    else
+        notice(s, "Draft sent to agent #" .. sid .. ". Review it before pressing Enter.")
+    end
+end
+
+local function resolve(s, hunks, accept, index)
+    local action = accept and "Accepted" or "Rejected"
+    local count = 0
+    if side2.state.info().host ~= s.host then
+        notice(s, "Host changed. No hunks were updated.", true)
+        return
+    end
+    for i = index or #hunks, index or 1, -1 do
+        local h = hunks[i]
+        local ok, result, err = pcall(side2.editor.resolve_hunk, h.id, h.index, accept)
+        -- A disconnected remote can return no values and switch to local.
+        if side2.state.info().host ~= s.host then
+            notice(s, "Host disconnected. Check the remaining hunks before retrying.", true)
+            return
+        end
+        if not ok or result == false or err then
+            notice(s, ("Hunk #%d failed after %d changes — %s"):format(i, count, tostring(err or result)), true)
+            return
+        end
+        count = count + 1
+    end
+    notice(s, action .. (index and " hunk #" .. index or " all pending hunks"))
 end
 
 local function split_lines(str, max_lines)
@@ -58,10 +124,12 @@ return {
         local th = T.theme
         local _, lh = d.measure_text("M")
         local info = side2.state.info() or {}
+        s.host = info.host
         local hunks = (side2.editor.proposals and side2.editor.proposals()) or {}
         local diags = (side2.state.diagnostics and side2.state.diagnostics()) or {}
         local text = (side2.editor.snapshot and select(1, side2.editor.snapshot())) or ""
-        local sid = active_space_terminal()
+        local sid, reason = target_session(info)
+        local unavailable = reason or "No active agent in this space."
         local term_st = (sid > 0 and side2.spaces and side2.spaces.status) and side2.spaces.status(sid) or {}
 
         d.rect(r.x, r.y, r.w, r.h, 0x070b10cc)
@@ -88,19 +156,13 @@ return {
             if T.button("tr_reject_all", {x = bx, y = card.y + 6, w = 90, h = hdr_h - 12}, "Reject All", {
                 bg = 0x2f1b20ff, fg = 0xf27d72ff,
             }).clicked then
-                for i = #hunks, 1, -1 do
-                    pcall(side2.editor.resolve_hunk, hunks[i].id, hunks[i].index, false)
-                end
-                s.notice = "Rejected all pending hunks"
+                resolve(s, hunks, false)
             end
             bx = bx - 98
             if T.button("tr_accept_all", {x = bx, y = card.y + 6, w = 92, h = hdr_h - 12}, "Accept All", {
                 bg = 0x173129ff, fg = 0x70d4b4ff,
             }).clicked then
-                for i = #hunks, 1, -1 do
-                    pcall(side2.editor.resolve_hunk, hunks[i].id, hunks[i].index, true)
-                end
-                s.notice = "Accepted all pending hunks"
+                resolve(s, hunks, true)
             end
         end
         d.rect(card.x + 1, card.y + hdr_h, card.w - 2, 1, th.divider)
@@ -116,8 +178,8 @@ return {
         d.push_clip(diff_r.x, diff_r.y, diff_r.w, diff_r.h)
         local cy = diff_r.y - (s.scroll or 0)
         if s.notice then
-            d.rect(diff_r.x, cy, diff_r.w, lh + 10, 0x1b2f2cff, 4)
-            d.text(diff_r.x + 10, cy + 5, s.notice, 0x70d4b4ff)
+            d.rect(diff_r.x, cy, diff_r.w, lh + 10, s.failed and 0x2f191cff or 0x1b2f2cff, 4)
+            d.text(diff_r.x + 10, cy + 5, T.truncate(s.notice, diff_r.w - 20), s.failed and 0xf27d72ff or 0x70d4b4ff)
             cy = cy + lh + 16
         end
 
@@ -141,14 +203,12 @@ return {
                 if T.button("tr_acc_" .. idx, {x = hr.x + hr.w - 154, y = hr.y + 4, w = 70, h = lh + 6}, "Accept", {
                     bg = 0x173129ff, fg = 0x70d4b4ff,
                 }).clicked then
-                    pcall(side2.editor.resolve_hunk, h.id, h.index, true)
-                    s.notice = "Accepted hunk #" .. idx
+                    resolve(s, hunks, true, idx)
                 end
                 if T.button("tr_rej_" .. idx, {x = hr.x + hr.w - 78, y = hr.y + 4, w = 70, h = lh + 6}, "Reject", {
                     bg = 0x2f1b20ff, fg = 0xf27d72ff,
                 }).clicked then
-                    pcall(side2.editor.resolve_hunk, h.id, h.index, false)
-                    s.notice = "Rejected hunk #" .. idx
+                    resolve(s, hunks, false, idx)
                 end
                 local ly = hr.y + lh + 16
                 for _, ol in ipairs(old_lines) do
@@ -186,32 +246,49 @@ return {
         local ah_h = lh + 18
         local st_lbl = term_st.agent_state or "unknown"
         d.text(agent_r.x + 12, agent_r.y + 8,
-            ("Agent Terminal #%d  ·  %s"):format(sid, st_lbl), th.text)
+            sid > 0 and ("Agent Terminal #%d  ·  %s"):format(sid, st_lbl) or "No agent selected", th.text)
         local act_y = agent_r.y + ah_h + 4
         local act_h = lh + 10
         local act_btns = T.row({x = agent_r.x + 8, y = act_y, w = agent_r.w - 16, h = act_h},
             {{flex = 1}, {flex = 1}}, {gap = 6})
         if T.button("tr_send_fn", act_btns[1], "Send Function -> Agent", {
             bg = 0x1d313cff, fg = 0x70d4b4ff,
-        }).clicked and sid > 0 then
-            local s_b, e_b = side2.editor.ast_range and side2.editor.ast_range(false)
-            local snippet = (s_b and e_b and e_b > s_b)
-                and text:sub(s_b + 1, math.min(e_b, s_b + 1200))
-                or text:sub(1, math.min(#text, 600))
-            local msg = ("Please review %s:\n```\n%s\n```\n"):format(info.path or "buffer", snippet)
-            if side2.terminal.send then side2.terminal.send(sid, msg) end
-            s.notice = "Sent enclosing function to agent terminal #" .. sid
+        }).clicked then
+            if sid == 0 then
+                notice(s, unavailable, true)
+            else
+                local start_b, end_b
+                if side2.editor.ast_range then
+                    local ok
+                    ok, start_b, end_b = pcall(side2.editor.ast_range, false)
+                    if not ok then
+                        notice(s, "Cannot find enclosing function — " .. tostring(start_b), true)
+                        return
+                    end
+                end
+                if start_b and end_b and end_b > start_b then
+                    local snippet = text:sub(start_b + 1, math.min(end_b, start_b + 1200))
+                    send_context(s, sid, ("Please review %s:\n%s"):format(info.path or "buffer", snippet))
+                else
+                    notice(s, "No enclosing function found.", true)
+                end
+            end
         end
         if T.button("tr_send_diag", act_btns[2], "Send Diags -> Agent", {
             bg = 0x262231ff, fg = 0xe8b86dff,
-        }).clicked and sid > 0 then
-            local lines = {"Please fix these diagnostics in " .. (info.path or "buffer") .. ":"}
-            for i, dg in ipairs(diags) do
-                if i > 8 then break end
-                lines[#lines + 1] = ("- L%d:%d %s"):format(dg.line or 1, dg.col or 1, dg.message or "")
+        }).clicked then
+            if sid == 0 then
+                notice(s, unavailable, true)
+            elseif #diags == 0 then
+                notice(s, "No diagnostics to send.")
+            else
+                local lines = {"Please fix these diagnostics in " .. (info.path or "buffer") .. ":"}
+                for i, dg in ipairs(diags) do
+                    if i > 8 then break end
+                    lines[#lines + 1] = ("- L%d:%d %s"):format(dg.line or 1, dg.col or 1, dg.message or "")
+                end
+                send_context(s, sid, table.concat(lines, "\n"))
             end
-            if side2.terminal.send then side2.terminal.send(sid, table.concat(lines, "\n") .. "\n") end
-            s.notice = "Sent diagnostics to agent terminal #" .. sid
         end
 
         local term_y = act_y + act_h + 8
@@ -219,7 +296,7 @@ return {
         if sid > 0 then
             d.terminal(sid, agent_r.x + 4, term_y, agent_r.w - 8, term_h)
         else
-            d.text(agent_r.x + 14, term_y + 14, "No active terminal in this Space.", th.muted)
+            d.text(agent_r.x + 14, term_y + 14, unavailable, th.muted)
         end
     end,
 }
