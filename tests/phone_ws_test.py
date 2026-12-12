@@ -190,13 +190,23 @@ def run(daemon):
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+            # Fleet aggregator mode: hop from local daemon into a second peer daemon
+            with instance(daemon) as (root2, sock2, ctl2, m2, _, _):
+                sid2 = int(subprocess.check_output([ctl2, "--socket", sock2, "term-new", "/bin/sh"], text=True).strip())
+                subprocess.check_output([ctl2, "--socket", sock2, "space", "new", "alpha-space", "--cwd", str(root2)])
+                fproc, fport = start_bridge(ctl, sock, tok, extra=("--peer", f"alpha=unix:{sock2}"))
+                try:
+                    check_fleet(fport, sid, sid2, m2)
+                finally:
+                    fproc.terminate()
+                    fproc.wait(timeout=5)
     finally:
         if saved_home is None:
             os.environ.pop("HOME", None)
         else:
             os.environ["HOME"] = saved_home
         subprocess.run(["rm", "-rf", str(home)])
-    print("phone protocol v1: auth, welcome, inbox, questions, terminal attach/input/key/resize, transcripts verified")
+    print("phone protocol v1: auth, welcome, inbox, questions, terminal attach/input/key/resize, transcripts, and fleet aggregation verified")
 
 
 def check_bridge(port, sid, m, transcript, root, ctl, sock):
@@ -300,6 +310,62 @@ def check_bridge(port, sid, m, transcript, root, ctl, sock):
         raise AssertionError("expected close")
     except EOFError as e:
         assert "1003" in str(e), e
+
+
+def check_fleet(port, local_sid, alpha_sid, m_alpha):
+    ws = WsClient(port)
+    assert ws.status == 101, ws.status
+    w = ws.wait(lambda x: x.get("type") == "welcome", what="fleet welcome")
+    local_host = w["host"]
+    hosts_by_name = {h["host"]: h for h in w.get("hosts", [])}
+    assert local_host in hosts_by_name and "alpha" in hosts_by_name, w
+    assert hosts_by_name[local_host]["status"] == "connected", w
+    # Wait until alpha is connected (usually already connected in welcome).
+    if hosts_by_name["alpha"]["status"] != "connected":
+        ev = ws.wait(
+            lambda x: x.get("type") == "hosts.updated"
+            and any(h["host"] == "alpha" and h["status"] == "connected" for h in x.get("hosts", [])),
+            what="alpha connected",
+        )
+        assert ev
+    r = ws.request(1, "inbox.list")
+    assert r["ok"], r
+    assert any(t["host"] == local_host and t["session_id"] == local_sid for t in r["result"]["terminals"]), r
+    assert any(t["host"] == "alpha" and t["session_id"] == alpha_sid for t in r["result"]["terminals"]), r
+
+    # Route terminal.attach + input specifically to hopped peer "alpha"
+    r = ws.request(2, "terminal.attach", host="alpha", session_id=alpha_sid)
+    assert r["ok"] and r["result"]["host"] == "alpha", r
+    snap = ws.wait(
+        lambda x: x.get("type") == "terminal.snapshot" and x.get("host") == "alpha" and x["session_id"] == alpha_sid,
+        what="alpha snapshot",
+    )
+    assert snap["cols"] > 0, snap
+    assert ws.request(3, "terminal.input", host="alpha", session_id=alpha_sid, text="echo hopped-$((7*8))\r")["ok"]
+    ws.wait(
+        lambda x: x.get("type") in ("terminal.diff", "terminal.snapshot")
+        and x.get("host") == "alpha"
+        and x.get("session_id") == alpha_sid
+        and "hopped-56" in frames_text(x),
+        timeout=10,
+        what="alpha terminal.diff",
+    )
+
+    # Route question.answer specifically to "alpha"
+    seq = m_alpha.send("tools/call", {"name": "side2_ask_user", "arguments": {"question": "On alpha?", "options": ["Go", "Stop"]}})
+    ev = ws.wait(
+        lambda x: x.get("type") == "inbox.event" and x.get("host") == "alpha" and x.get("event") == "question.opened",
+        what="alpha question.opened",
+    )
+    q = ev["question"]
+    assert q["host"] == "alpha" and q["question"] == "On alpha?", q
+    ans = ws.request(4, "question.answer", host="alpha", prompt_id=q["prompt_id"], prompt_epoch=q["prompt_epoch"], option_index=0)
+    assert ans["ok"] and ans["result"]["host"] == "alpha" and ans["result"]["status"] == "answered", ans
+    reply = m_alpha.reply(seq)
+    assert reply["structuredContent"]["answer"] == "Go", reply
+
+    assert ws.request(5, "terminal.detach", host="alpha", session_id=alpha_sid)["ok"]
+    ws.close()
 
 
 if __name__ == "__main__":

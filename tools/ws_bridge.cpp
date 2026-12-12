@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
@@ -12,16 +13,19 @@
 #include <ghostty/vt.h>
 #include <iostream>
 #include <limits.h>
+#include <lua.hpp>
 #include <map>
 #include <memory>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <sys/epoll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -597,11 +601,329 @@ constexpr uint32_t max_tail_bytes = 1024 * 1024;
 volatile sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
+struct PeerSpec {
+  std::string name;
+  std::string socket_path;
+  std::vector<std::string> ssh_targets;
+  std::string color;
+};
+
 struct Options {
   std::string listen = "127.0.0.1:8782";
   std::string token, token_file, socket;
   bool print_token{};
+  bool fleet{};
+  std::vector<PeerSpec> cli_peers;
 };
+
+uint64_t now_ms() {
+  using namespace std::chrono;
+  return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+std::string short_host_key(std::string_view raw) {
+  std::string h = lower(trim(std::string(raw)));
+  if (auto at = h.find('@'); at != h.npos)
+    h = h.substr(at + 1);
+  if (auto colon = h.find(':'); colon != h.npos)
+    h = h.substr(0, colon);
+  bool is_ip = !h.empty() && std::all_of(h.begin(), h.end(), [](char c) {
+    return std::isdigit(uint8_t(c)) || c == '.';
+  });
+  if (!is_ip) {
+    if (auto dot = h.find('.'); dot != h.npos)
+      h = h.substr(0, dot);
+  }
+  return h;
+}
+
+std::string ssh_host_part(std::string_view target) {
+  std::string h = lower(trim(std::string(target)));
+  if (auto at = h.find('@'); at != h.npos)
+    h = h.substr(at + 1);
+  if (auto colon = h.find(':'); colon != h.npos)
+    h = h.substr(0, colon);
+  return h;
+}
+
+std::string ssh_user_part(std::string_view target) {
+  std::string s = trim(std::string(target));
+  if (auto at = s.find('@'); at != s.npos)
+    return s.substr(0, at);
+  return {};
+}
+
+bool is_rfc1918_ip(const std::string &h) {
+  if (h.rfind("192.168.", 0) == 0 || h.rfind("10.", 0) == 0)
+    return true;
+  if (h.rfind("172.", 0) == 0) {
+    auto dot2 = h.find('.', 4);
+    if (dot2 != h.npos) {
+      int second = std::atoi(h.substr(4, dot2 - 4).c_str());
+      return second >= 16 && second <= 31;
+    }
+  }
+  return false;
+}
+
+std::string classify_peer_transport(const std::string &target) {
+  std::string h = ssh_host_part(target);
+  if (h.empty())
+    return "custom";
+  if (h.rfind("100.", 0) == 0) {
+    auto dot2 = h.find('.', 4);
+    if (dot2 != h.npos) {
+      int second = std::atoi(h.substr(4, dot2 - 4).c_str());
+      if (second >= 64 && second <= 127)
+        return "tailscale";
+    }
+  }
+  if (h.size() > 7 && h.compare(h.size() - 7, 7, ".ts.net") == 0)
+    return "tailscale";
+  if (is_rfc1918_ip(h) || (h.size() > 4 && h.compare(h.size() - 4, 4, ".lan") == 0))
+    return "lan";
+  if (h.find('.') == h.npos)
+    return "tailscale";
+  return "custom";
+}
+
+void fleet_lua_budget_hook(lua_State *L, lua_Debug *) {
+  luaL_error(L, "fleet config budget exceeded");
+}
+
+struct LuaHostEntry {
+  std::string id, label, hostname, ssh, tailscale, color;
+  std::vector<std::string> ssh_fallbacks;
+  bool auto_connect{true};
+  bool disabled{};
+  bool no_tailscale_fallback{};
+};
+
+void read_lua_hosts_file(const std::filesystem::path &path,
+                         std::map<std::string, LuaHostEntry> &out,
+                         std::vector<std::string> &order) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec))
+    return;
+  lua_State *L = luaL_newstate();
+  if (!L)
+    return;
+  lua_sethook(L, fleet_lua_budget_hook, LUA_MASKCOUNT, 50000);
+  if (luaL_loadfile(L, path.c_str()) != 0 || lua_pcall(L, 0, 1, 0) != 0) {
+    lua_close(L);
+    return;
+  }
+  if (!lua_istable(L, -1)) {
+    lua_close(L);
+    return;
+  }
+  // Support either { hosts = { ... } } or a plain list { { id = ... }, ... }.
+  lua_getfield(L, -1, "hosts");
+  if (lua_istable(L, -1)) {
+    lua_remove(L, -2);
+  } else {
+    lua_pop(L, 1);
+  }
+  auto get_str = [&](int idx, const char *k) -> std::string {
+    lua_getfield(L, idx, k);
+    std::string v;
+    if (lua_isstring(L, -1))
+      v = lua_tostring(L, -1);
+    lua_pop(L, 1);
+    return v;
+  };
+  auto get_opt_bool = [&](int idx, const char *k, bool def) -> bool {
+    lua_getfield(L, idx, k);
+    bool v = lua_isboolean(L, -1) ? (lua_toboolean(L, -1) != 0) : def;
+    lua_pop(L, 1);
+    return v;
+  };
+  int n = int(lua_objlen(L, -1));
+  for (int i = 1; i <= n; ++i) {
+    lua_rawgeti(L, -1, i);
+    if (lua_istable(L, -1)) {
+      int t = lua_gettop(L);
+      LuaHostEntry e;
+      e.id = trim(get_str(t, "id"));
+      e.label = trim(get_str(t, "label"));
+      e.hostname = trim(get_str(t, "hostname"));
+      if (e.hostname.empty())
+        e.hostname = trim(get_str(t, "expected_hostname"));
+      e.ssh = trim(get_str(t, "ssh"));
+      e.tailscale = trim(get_str(t, "tailscale"));
+      e.color = trim(get_str(t, "color"));
+      e.auto_connect = get_opt_bool(t, "auto_connect", true);
+      e.disabled = get_opt_bool(t, "disabled", false);
+      e.no_tailscale_fallback = get_opt_bool(t, "no_tailscale_fallback", false);
+      std::string fb = trim(get_str(t, "ssh_fallback"));
+      if (!fb.empty())
+        e.ssh_fallbacks.push_back(fb);
+      lua_getfield(L, t, "ssh_fallbacks");
+      if (lua_istable(L, -1)) {
+        int m = int(lua_objlen(L, -1));
+        for (int j = 1; j <= m; ++j) {
+          lua_rawgeti(L, -1, j);
+          if (lua_isstring(L, -1)) {
+            std::string v = trim(lua_tostring(L, -1));
+            if (!v.empty())
+              e.ssh_fallbacks.push_back(v);
+          }
+          lua_pop(L, 1);
+        }
+      }
+      lua_pop(L, 1);
+      std::string key = short_host_key(!e.id.empty() ? e.id : (!e.label.empty() ? e.label : e.ssh));
+      if (!key.empty()) {
+        if (!out.contains(key))
+          order.push_back(key);
+        auto &dst = out[key];
+        if (!e.id.empty()) dst.id = e.id;
+        if (!e.label.empty()) dst.label = e.label;
+        if (!e.hostname.empty()) dst.hostname = e.hostname;
+        if (!e.ssh.empty()) dst.ssh = e.ssh;
+        if (!e.tailscale.empty()) dst.tailscale = e.tailscale;
+        if (!e.color.empty()) dst.color = e.color;
+        if (!e.ssh_fallbacks.empty()) dst.ssh_fallbacks = e.ssh_fallbacks;
+        dst.auto_connect = e.auto_connect;
+        dst.disabled = e.disabled;
+        dst.no_tailscale_fallback = e.no_tailscale_fallback;
+      }
+    }
+    lua_pop(L, 1);
+  }
+  lua_close(L);
+}
+
+std::filesystem::path side2_config_dir() {
+  if (const char *xdg = getenv("XDG_CONFIG_HOME"); xdg && *xdg)
+    return std::filesystem::path(xdg) / "side2";
+  if (const char *home = getenv("HOME"); home && *home)
+    return std::filesystem::path(home) / ".config/side2";
+  return "/tmp";
+}
+
+std::vector<PeerSpec> load_fleet_specs(const std::string &self_host,
+                                       const std::string &local_socket,
+                                       bool load_config_files,
+                                       const std::vector<PeerSpec> &cli_peers) {
+  std::vector<PeerSpec> specs;
+  PeerSpec local;
+  local.name = self_host.empty() ? "local" : self_host;
+  local.socket_path = local_socket;
+  specs.push_back(local);
+
+  if (load_config_files) {
+    std::map<std::string, LuaHostEntry> entries;
+    std::vector<std::string> order;
+    auto cfg = side2_config_dir();
+    if (const char *ff = getenv("SIDE2_FLEET_FILE"); ff && *ff)
+      read_lua_hosts_file(ff, entries, order);
+    else
+      read_lua_hosts_file(cfg / "fleet.lua", entries, order);
+    read_lua_hosts_file(cfg / "hosts.lua", entries, order);
+
+    std::string me = short_host_key(self_host);
+    for (const auto &k : order) {
+      const auto &e = entries[k];
+      if (e.disabled)
+        continue;
+      bool is_self = !me.empty() &&
+                     (short_host_key(e.id) == me || short_host_key(e.label) == me ||
+                      short_host_key(e.hostname) == me || short_host_key(e.ssh) == me);
+      if (is_self) {
+        if (!e.label.empty())
+          specs[0].name = e.label;
+        if (!e.color.empty())
+          specs[0].color = e.color;
+        continue;
+      }
+      if (!e.auto_connect || e.ssh.empty())
+        continue;
+      PeerSpec p;
+      p.name = !e.label.empty() ? e.label : (!e.id.empty() ? e.id : short_host_key(e.ssh));
+      p.color = e.color;
+      auto push_unique = [&](const std::string &t) {
+        if (t.empty())
+          return;
+        if (std::find(p.ssh_targets.begin(), p.ssh_targets.end(), t) == p.ssh_targets.end())
+          p.ssh_targets.push_back(t);
+      };
+      push_unique(e.ssh);
+      for (const auto &fb : e.ssh_fallbacks)
+        push_unique(fb);
+      if (!e.tailscale.empty()) {
+        if (e.tailscale.find('@') != std::string::npos)
+          push_unique(e.tailscale);
+        else {
+          auto u = ssh_user_part(e.ssh);
+          push_unique(u.empty() ? e.tailscale : (u + "@" + e.tailscale));
+        }
+      }
+      if (!e.no_tailscale_fallback && is_rfc1918_ip(ssh_host_part(e.ssh))) {
+        std::string cand = !e.hostname.empty() ? e.hostname : (!e.label.empty() ? e.label : e.id);
+        if (!cand.empty() && !is_rfc1918_ip(cand)) {
+          auto u = ssh_user_part(e.ssh);
+          push_unique(u.empty() ? cand : (u + "@" + cand));
+        }
+      }
+      if (!p.ssh_targets.empty())
+        specs.push_back(std::move(p));
+    }
+  }
+
+  for (const auto &cp : cli_peers) {
+    bool replaced = false;
+    for (size_t i = 1; i < specs.size(); ++i) {
+      if (specs[i].name == cp.name) {
+        specs[i] = cp;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced)
+      specs.push_back(cp);
+  }
+  return specs;
+}
+
+std::pair<Fd, pid_t> spawn_ssh_connect(const std::string &target) {
+  std::vector<std::string> argv = {
+      "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+      "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
+      "--", target,
+      "sh -lc 'if command -v side2d >/dev/null 2>&1; then exec side2d connect; "
+      "else exec side2ctl connect; fi'"};
+  int sv[2]{-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
+    throw std::runtime_error("socketpair failed");
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(sv[0]);
+    close(sv[1]);
+    throw std::runtime_error("fork failed");
+  }
+  if (pid == 0) {
+    close(sv[0]);
+    dup2(sv[1], STDIN_FILENO);
+    dup2(sv[1], STDOUT_FILENO);
+    close(sv[1]);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+      close(devnull);
+    }
+    std::vector<char *> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (auto &a : argv)
+      cargv.push_back(a.data());
+    cargv.push_back(nullptr);
+    execvp(cargv[0], cargv.data());
+    _exit(127);
+  }
+  close(sv[1]);
+  set_nonblock(sv[0]);
+  return {Fd(sv[0]), pid};
+}
 
 struct Job {
   std::string request; // JSON request type, "" for internal jobs
@@ -612,6 +934,35 @@ struct Job {
   std::string err_code, err_msg;
   bool soft{}; // failed parts are tolerated (older daemons)
   std::function<void(Job &)> done;
+};
+
+struct Upstream {
+  PeerSpec spec;
+  bool is_local{};
+  Fd fd;
+  pid_t pid{-1};
+  std::string status{"connecting"}; // connecting | connected | offline
+  std::string active_target, transport;
+  uint64_t next_retry_ms{};
+  int backoff_ms{1000};
+  size_t target_idx{};
+  std::vector<uint8_t> din, dout;
+  uint64_t seq{};
+  std::map<uint64_t, std::pair<std::shared_ptr<Job>, size_t>> pending;
+  bool ready{}, hello_retried{};
+  Welcome hello;
+  WorkspaceState workspace;
+  std::map<uint64_t, TerminalSummary> terminals;
+  std::map<uint64_t, AgentStatusUpdate> agents;
+  std::map<uint64_t, PromptOpened> prompts;
+  std::map<uint64_t, std::pair<bool, bool>> flags;
+  std::map<uint64_t, std::set<uint64_t>> attached_phones; // sid -> set<cid>
+  ~Upstream() {
+    if (pid > 0) {
+      kill(pid, SIGTERM);
+      waitpid(pid, nullptr, WNOHANG);
+    }
+  }
 };
 
 struct Conn {
@@ -626,11 +977,13 @@ struct Conn {
   std::string msg;
   bool in_msg{};
   uint8_t msg_op{};
-  bool welcomed{}, hello_retried{};
+  bool welcomed{}, hello_retried{}, waiting_welcome{};
+  uint64_t welcome_deadline_ms{};
   Welcome hello;
-  std::map<uint64_t, std::string> policy;           // session -> sizing policy
-  std::map<uint64_t, PromptOpened> prompts;         // open questions
-  std::map<uint64_t, std::pair<bool, bool>> flags;  // session -> attention, unread
+  std::map<uint64_t, std::string> policy;                          // single-host session -> sizing policy
+  std::map<std::pair<std::string, uint64_t>, std::string> fleet_policy; // (host, sid) -> sizing policy
+  std::map<uint64_t, PromptOpened> prompts;                        // open questions
+  std::map<uint64_t, std::pair<bool, bool>> flags;                 // session -> attention, unread
   uint64_t answers{};
 };
 
@@ -646,6 +999,13 @@ private:
   uint64_t next_cid{1};
   std::map<uint64_t, std::unique_ptr<Conn>> conns;
   std::map<int, uint64_t> by_fd;
+  std::vector<std::unique_ptr<Upstream>> upstreams;
+  std::map<int, Upstream *> upstream_by_fd;
+  uint64_t last_config_check_ms{};
+  std::filesystem::file_time_type fleet_mtime{}, hosts_mtime{};
+  bool fleet_mtime_set{}, hosts_mtime_set{};
+
+  bool is_aggregator() const { return opt.fleet || !opt.cli_peers.empty(); }
 
   void watch(int fd, uint32_t events, int op) {
     epoll_event ev{};
@@ -664,6 +1024,32 @@ private:
       watch(c.daemon.fd, ev | EPOLLRDHUP, EPOLL_CTL_MOD);
     }
   }
+  void rearm_upstream(Upstream &u) {
+    if (u.fd.fd >= 0) {
+      uint32_t ev = EPOLLIN | EPOLLRDHUP | (u.dout.empty() ? 0u : unsigned(EPOLLOUT));
+      watch(u.fd.fd, ev, EPOLL_CTL_MOD);
+    }
+  }
+
+  void init_upstreams();
+  void reconcile_fleet_configs();
+  void connect_upstream(Upstream &u);
+  void disconnect_upstream(Upstream &u, bool schedule_retry);
+  void flush_upstream(Upstream &u);
+  void on_upstream(Upstream &u, uint32_t events);
+  void handle_upstream_packet(Upstream &u, Packet p);
+  void handle_upstream_push(Upstream &u, Message &m);
+  std::shared_ptr<Job> upstream_job(Upstream &u, std::string type, json id,
+                                    std::vector<Message> parts,
+                                    std::function<void(Job &)> done, bool soft = false);
+  void send_upstream_hello(Upstream &u, uint16_t version);
+  Upstream *find_upstream(const std::string &name);
+  json hosts_json() const;
+  json upstream_terminals_json(const Upstream &u) const;
+  void broadcast_json(const json &j);
+  void send_fleet_welcome(Conn &c);
+  void handle_fleet_json(Conn &c, const std::string &type, const json &id, const json &j);
+  void detach_phone_from_all(Conn &c);
 
   void bind_listener();
   void accept_all();
@@ -865,16 +1251,18 @@ void Server::handle_http(Conn &c) {
                "Sec-WebSocket-Version: 13\r\n");
     return;
   }
-  try {
-    c.daemon = connect_local(opt.socket);
-  } catch (const std::exception &e) {
-    http_reply(c, "503 Service Unavailable",
-               std::string("side2d is not reachable: ") + e.what() + "\n");
-    return;
+  if (!is_aggregator()) {
+    try {
+      c.daemon = connect_local(opt.socket);
+    } catch (const std::exception &e) {
+      http_reply(c, "503 Service Unavailable",
+                 std::string("side2d is not reachable: ") + e.what() + "\n");
+      return;
+    }
+    set_nonblock(c.daemon.fd);
+    by_fd[c.daemon.fd] = c.cid;
+    watch(c.daemon.fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
   }
-  set_nonblock(c.daemon.fd);
-  by_fd[c.daemon.fd] = c.cid;
-  watch(c.daemon.fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
   std::string extra;
   if (auto it = headers.find("sec-websocket-protocol");
       it != headers.end() && it->second.find("side2.phone.v1") != std::string::npos)
@@ -884,7 +1272,24 @@ void Server::handle_http(Conn &c) {
            websocket_accept(headers["sec-websocket-key"]) + "\r\n" + extra +
            "\r\n";
   c.upgraded = true;
-  start_daemon(c);
+  if (is_aggregator()) {
+    bool all_ready = !upstreams.empty();
+    bool local_ready = false;
+    for (const auto &u : upstreams) {
+      if (u->is_local && u->ready)
+        local_ready = true;
+      if (!u->ready && u->status == "connecting")
+        all_ready = false;
+    }
+    if (all_ready || (local_ready && upstreams.size() == 1)) {
+      send_fleet_welcome(c);
+    } else {
+      c.waiting_welcome = true;
+      c.welcome_deadline_ms = now_ms() + 1200;
+    }
+  } else {
+    start_daemon(c);
+  }
   if (!c.in.empty())
     handle_ws(c);
 }
@@ -1162,6 +1567,10 @@ void Server::handle_json(Conn &c, std::string_view text) {
   }
   std::string type = j["type"];
   json id = j.contains("id") ? j["id"] : json(nullptr);
+  if (is_aggregator()) {
+    handle_fleet_json(c, type, id, j);
+    return;
+  }
   auto u64 = [&](const char *k, uint64_t def = 0) -> uint64_t {
     if (!j.contains(k))
       return def;
@@ -1567,6 +1976,963 @@ void Server::on_tcp(Conn &c, uint32_t events) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Aggregator / Fleet Hop Mode (`--fleet` / `--peer`)
+// ---------------------------------------------------------------------------
+
+void Server::init_upstreams() {
+  auto cfg = side2_config_dir();
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(cfg / "fleet.lua", ec)) {
+    fleet_mtime = std::filesystem::last_write_time(cfg / "fleet.lua", ec);
+    fleet_mtime_set = !ec;
+  }
+  if (std::filesystem::is_regular_file(cfg / "hosts.lua", ec)) {
+    hosts_mtime = std::filesystem::last_write_time(cfg / "hosts.lua", ec);
+    hosts_mtime_set = !ec;
+  }
+  last_config_check_ms = now_ms();
+
+  auto specs = load_fleet_specs(host_name, opt.socket, opt.fleet, opt.cli_peers);
+  for (size_t i = 0; i < specs.size(); ++i) {
+    auto u = std::make_unique<Upstream>();
+    u->spec = std::move(specs[i]);
+    u->is_local = (i == 0);
+    if (u->is_local)
+      host_name = u->spec.name;
+    auto *ptr = u.get();
+    upstreams.push_back(std::move(u));
+    connect_upstream(*ptr);
+  }
+  std::cout << "side2 phone bridge: fleet aggregator enabled (" << upstreams.size()
+            << " host(s):";
+  for (const auto &u : upstreams)
+    std::cout << ' ' << u->spec.name;
+  std::cout << ")" << std::endl;
+}
+
+void Server::reconcile_fleet_configs() {
+  auto cfg = side2_config_dir();
+  std::error_code ec;
+  bool changed = false;
+  if (std::filesystem::is_regular_file(cfg / "fleet.lua", ec)) {
+    auto mt = std::filesystem::last_write_time(cfg / "fleet.lua", ec);
+    if (!ec && (!fleet_mtime_set || mt != fleet_mtime)) {
+      fleet_mtime = mt;
+      fleet_mtime_set = true;
+      changed = true;
+    }
+  }
+  if (std::filesystem::is_regular_file(cfg / "hosts.lua", ec)) {
+    auto mt = std::filesystem::last_write_time(cfg / "hosts.lua", ec);
+    if (!ec && (!hosts_mtime_set || mt != hosts_mtime)) {
+      hosts_mtime = mt;
+      hosts_mtime_set = true;
+      changed = true;
+    }
+  }
+  if (!changed)
+    return;
+
+  auto specs = load_fleet_specs(host_name, opt.socket, opt.fleet, opt.cli_peers);
+  std::set<std::string> desired;
+  for (const auto &s : specs)
+    desired.insert(s.name);
+
+  bool topology_changed = false;
+  // Update local color/name if changed.
+  if (!specs.empty() && !upstreams.empty() && upstreams[0]->is_local) {
+    upstreams[0]->spec.color = specs[0].color;
+  }
+  // Remove vanished peers.
+  for (auto it = upstreams.begin(); it != upstreams.end();) {
+    if (!(*it)->is_local && !desired.contains((*it)->spec.name)) {
+      disconnect_upstream(**it, false);
+      it = upstreams.erase(it);
+      topology_changed = true;
+    } else {
+      ++it;
+    }
+  }
+  // Add new peers or update ssh_targets.
+  for (size_t i = 1; i < specs.size(); ++i) {
+    auto *existing = find_upstream(specs[i].name);
+    if (existing) {
+      existing->spec.color = specs[i].color;
+      if (existing->spec.ssh_targets != specs[i].ssh_targets ||
+          existing->spec.socket_path != specs[i].socket_path) {
+        existing->spec.ssh_targets = specs[i].ssh_targets;
+        existing->spec.socket_path = specs[i].socket_path;
+        existing->target_idx = 0;
+        if (existing->status != "connected")
+          existing->next_retry_ms = now_ms();
+      }
+    } else {
+      auto u = std::make_unique<Upstream>();
+      u->spec = specs[i];
+      auto *ptr = u.get();
+      upstreams.push_back(std::move(u));
+      connect_upstream(*ptr);
+      topology_changed = true;
+    }
+  }
+  if (topology_changed)
+    broadcast_json({{"type", "hosts.updated"}, {"hosts", hosts_json()}});
+}
+
+Upstream *Server::find_upstream(const std::string &name) {
+  if (name.empty())
+    return upstreams.empty() ? nullptr : upstreams[0].get();
+  for (const auto &u : upstreams)
+    if (u->spec.name == name)
+      return u.get();
+  std::string key = short_host_key(name);
+  for (const auto &u : upstreams)
+    if (short_host_key(u->spec.name) == key)
+      return u.get();
+  return nullptr;
+}
+
+std::shared_ptr<Job> Server::upstream_job(Upstream &u, std::string type, json id,
+                                          std::vector<Message> parts,
+                                          std::function<void(Job &)> done,
+                                          bool soft) {
+  auto j = std::make_shared<Job>();
+  j->request = std::move(type);
+  j->id = std::move(id);
+  j->remaining = parts.size();
+  j->parts.resize(parts.size());
+  j->failed.assign(parts.size(), false);
+  j->soft = soft;
+  j->done = std::move(done);
+  for (size_t i = 0; i < parts.size(); ++i) {
+    uint64_t rid = ++u.seq;
+    auto bytes = encode({{rid}, std::move(parts[i])});
+    u.dout.insert(u.dout.end(), bytes.begin(), bytes.end());
+    u.pending[rid] = {j, i};
+  }
+  rearm_upstream(u);
+  return j;
+}
+
+void Server::send_upstream_hello(Upstream &u, uint16_t version) {
+  std::string uname = u.spec.name;
+  upstream_job(u, "", nullptr, {Hello{version, "side2-phone"}},
+               [this, uname](Job &j) {
+                 auto *up = find_upstream(uname);
+                 if (!up || up->fd.fd < 0)
+                   return;
+                 if (auto *w = std::get_if<Welcome>(&j.parts[0])) {
+                   up->hello = std::move(*w);
+                   return;
+                 }
+                 if (j.err_code == "version" && !up->hello_retried) {
+                   up->hello_retried = true;
+                   send_upstream_hello(*up, protocol_version);
+                   return;
+                 }
+                 disconnect_upstream(*up, true);
+               });
+}
+
+void Server::connect_upstream(Upstream &u) {
+  if (u.fd.fd >= 0)
+    return;
+  u.next_retry_ms = 0;
+  u.ready = false;
+  u.hello_retried = false;
+  u.din.clear();
+  u.dout.clear();
+  u.status = "connecting";
+  try {
+    if (!u.spec.socket_path.empty()) {
+      u.fd = connect_local(u.spec.socket_path);
+      set_nonblock(u.fd.fd);
+      u.active_target = u.spec.socket_path;
+      u.transport = u.is_local ? "local" : "unix";
+    } else if (!u.spec.ssh_targets.empty()) {
+      std::string target = u.spec.ssh_targets[u.target_idx % u.spec.ssh_targets.size()];
+      auto [sfd, pid] = spawn_ssh_connect(target);
+      u.fd = std::move(sfd);
+      u.pid = pid;
+      u.active_target = target;
+      u.transport = classify_peer_transport(target);
+    } else {
+      u.status = "offline";
+      return;
+    }
+  } catch (const std::exception &) {
+    u.status = "offline";
+    if (!u.spec.ssh_targets.empty())
+      u.target_idx++;
+    u.next_retry_ms = now_ms() + uint64_t(u.backoff_ms);
+    u.backoff_ms = std::min(15000, u.backoff_ms < 2000 ? 2000 : u.backoff_ms * 2);
+    return;
+  }
+
+  upstream_by_fd[u.fd.fd] = &u;
+  watch(u.fd.fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, EPOLL_CTL_ADD);
+  send_upstream_hello(u, transcript_server_revision);
+
+  std::string uname = u.spec.name;
+  upstream_job(
+      u, "", nullptr,
+      {TerminalList{}, AgentStatusList{}, PromptsRead{}, WorkspaceGet{}},
+      [this, uname](Job &j) {
+        auto *up = find_upstream(uname);
+        if (!up || up->fd.fd < 0)
+          return;
+        up->terminals.clear();
+        if (auto *tl = std::get_if<TerminalListing>(&j.parts[0]))
+          for (const auto &t : tl->terminals)
+            up->terminals[t.session_id.value] = t;
+        up->agents.clear();
+        if (auto *al = std::get_if<AgentStatusListing>(&j.parts[1]))
+          for (const auto &a : al->items)
+            up->agents[a.session_id.value] = a;
+        up->prompts.clear();
+        if (auto *pl = std::get_if<PromptListing>(&j.parts[2]))
+          for (const auto &p : pl->prompts)
+            up->prompts[p.prompt_id] = p;
+        if (auto *ws = std::get_if<WorkspaceState>(&j.parts[3]))
+          up->workspace = *ws;
+        up->ready = true;
+        up->status = "connected";
+        up->backoff_ms = 1000;
+
+        // Notify any already-welcomed phones that this host is now live.
+        broadcast_json({{"type", "hosts.updated"}, {"hosts", hosts_json()}});
+        auto wj = workspace_json(up->workspace);
+        wj["type"] = "workspace.updated";
+        wj["host"] = up->spec.name;
+        broadcast_json(wj);
+        for (const auto &t : upstream_terminals_json(*up)) {
+          json ev = t;
+          ev["type"] = "terminal.summary";
+          ev["host"] = up->spec.name;
+          broadcast_json(ev);
+        }
+        for (const auto &[pid, p] : up->prompts) {
+          json q = prompt_json(p);
+          q["host"] = up->spec.name;
+          broadcast_json({{"type", "inbox.event"},
+                          {"host", up->spec.name},
+                          {"event", "question.opened"},
+                          {"question", q}});
+        }
+      },
+      true);
+}
+
+void Server::disconnect_upstream(Upstream &u, bool schedule_retry) {
+  if (u.fd.fd >= 0) {
+    epoll_ctl(ep.fd, EPOLL_CTL_DEL, u.fd.fd, nullptr);
+    upstream_by_fd.erase(u.fd.fd);
+    u.fd = Fd{};
+  }
+  if (u.pid > 0) {
+    kill(u.pid, SIGTERM);
+    waitpid(u.pid, nullptr, WNOHANG);
+    u.pid = -1;
+  }
+  bool was_ready = u.ready;
+  u.ready = false;
+  u.status = "offline";
+  u.din.clear();
+  u.dout.clear();
+  u.attached_phones.clear();
+
+  // Fail any pending jobs cleanly so phone clients never hang.
+  auto old_pending = std::move(u.pending);
+  u.pending.clear();
+  std::set<Job *> notified;
+  for (auto &[rid, pair] : old_pending) {
+    auto &[jb, idx] = pair;
+    jb->failed[idx] = true;
+    if (jb->err_code.empty()) {
+      jb->err_code = "io";
+      jb->err_msg = "host " + u.spec.name + " disconnected";
+    }
+    if (jb->remaining > 0 && --jb->remaining == 0 && !notified.contains(jb.get())) {
+      notified.insert(jb.get());
+      if (jb->done)
+        jb->done(*jb);
+    }
+  }
+
+  if (schedule_retry) {
+    bool has_fallback = u.spec.ssh_targets.size() > 1;
+    if (has_fallback) {
+      u.target_idx++;
+      // Try fallback target quickly (500ms) if we haven't cycled all targets yet.
+      bool quick = !was_ready && (u.target_idx % u.spec.ssh_targets.size()) != 0;
+      u.next_retry_ms = now_ms() + uint64_t(quick ? 500 : u.backoff_ms);
+    } else {
+      u.next_retry_ms = now_ms() + uint64_t(u.backoff_ms);
+    }
+    if (was_ready)
+      u.backoff_ms = 2000;
+    else
+      u.backoff_ms = std::min(15000, u.backoff_ms < 2000 ? 2000 : u.backoff_ms * 2);
+  }
+  if (was_ready)
+    broadcast_json({{"type", "hosts.updated"}, {"hosts", hosts_json()}});
+}
+
+void Server::flush_upstream(Upstream &u) {
+  while (!u.dout.empty() && u.fd.fd >= 0) {
+    auto n = send(u.fd.fd, u.dout.data(), u.dout.size(), MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && errno == EAGAIN)
+      return;
+    if (n <= 0) {
+      disconnect_upstream(u, true);
+      return;
+    }
+    u.dout.erase(u.dout.begin(), u.dout.begin() + n);
+  }
+}
+
+void Server::on_upstream(Upstream &u, uint32_t events) {
+  if (events & EPOLLOUT)
+    flush_upstream(u);
+  if (u.fd.fd < 0)
+    return;
+  if (events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLERR)) {
+    uint8_t block[65536];
+    for (;;) {
+      auto n = recv(u.fd.fd, block, sizeof block, 0);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n < 0 && errno == EAGAIN)
+        break;
+      if (n <= 0) {
+        disconnect_upstream(u, true);
+        return;
+      }
+      u.din.insert(u.din.end(), block, block + n);
+    }
+    size_t off = 0;
+    try {
+      while (u.din.size() - off >= 4) {
+        auto data = std::span<const uint8_t>(u.din).subspan(off);
+        size_t size = payload_size(data);
+        if (data.size() < size + 4)
+          break;
+        auto p = decode(data.subspan(4, size));
+        off += 4 + size;
+        handle_upstream_packet(u, std::move(p));
+        if (u.fd.fd < 0)
+          return;
+      }
+    } catch (const std::exception &) {
+      disconnect_upstream(u, true);
+      return;
+    }
+    u.din.erase(u.din.begin(), u.din.begin() + std::ptrdiff_t(off));
+  }
+}
+
+void Server::handle_upstream_packet(Upstream &u, Packet p) {
+  if (!p.request_id.value) {
+    handle_upstream_push(u, p.message);
+    return;
+  }
+  auto it = u.pending.find(p.request_id.value);
+  if (it == u.pending.end())
+    return;
+  auto [jb, idx] = it->second;
+  u.pending.erase(it);
+  if (auto *e = std::get_if<ErrorResponse>(&p.message)) {
+    jb->failed[idx] = true;
+    if (jb->err_code.empty()) {
+      jb->err_code = error_name(e->code);
+      jb->err_msg = e->message;
+    }
+  } else {
+    jb->parts[idx] = std::move(p.message);
+  }
+  if (--jb->remaining == 0 && jb->done)
+    jb->done(*jb);
+}
+
+void Server::handle_upstream_push(Upstream &u, Message &m) {
+  const std::string &h = u.spec.name;
+  std::visit(
+      [&]<class T>(T &x) {
+        if constexpr (std::is_same_v<T, TerminalFrame>) {
+          auto it = u.attached_phones.find(x.session_id.value);
+          if (it == u.attached_phones.end() || it->second.empty())
+            return;
+          json fj = frame_json(x);
+          fj["host"] = h;
+          for (uint64_t cid : it->second) {
+            if (auto cit = conns.find(cid);
+                cit != conns.end() && cit->second->welcomed && !cit->second->dead)
+              send_json(*cit->second, fj);
+          }
+        } else if constexpr (std::is_same_v<T, WorkspaceStateUpdated>) {
+          u.workspace = x.state;
+          if (!u.ready)
+            return;
+          auto w = workspace_json(x.state);
+          w["type"] = "workspace.updated";
+          w["host"] = h;
+          broadcast_json(w);
+        } else if constexpr (std::is_same_v<T, TerminalStatusUpdate>) {
+          u.flags[x.session_id.value] = {x.attention, x.unread};
+          auto &ts = u.terminals[x.session_id.value];
+          ts.session_id = x.session_id;
+          ts.alive = x.alive;
+          ts.exit_status = x.exit_status;
+          if (!u.ready)
+            return;
+          broadcast_json({{"type", "terminal.summary"},
+                          {"host", h},
+                          {"session_id", x.session_id.value},
+                          {"attention", x.attention},
+                          {"unread", x.unread},
+                          {"alive", x.alive},
+                          {"exit_status", x.exit_status}});
+        } else if constexpr (std::is_same_v<T, AgentStatusUpdate>) {
+          u.agents[x.session_id.value] = x;
+          if (!u.ready)
+            return;
+          json s{{"type", "terminal.summary"},
+                 {"host", h},
+                 {"session_id", x.session_id.value},
+                 {"agent", agent_json(x)}};
+          if (!x.harness.empty())
+            s["harness"] = x.harness;
+          if (x.state == AgentState::Blocked)
+            s["attention"] = true;
+          broadcast_json(s);
+        } else if constexpr (std::is_same_v<T, TerminalExited>) {
+          if (auto tit = u.terminals.find(x.session_id.value); tit != u.terminals.end()) {
+            tit->second.alive = false;
+            tit->second.exit_status = x.exit_code;
+          }
+          if (!u.ready)
+            return;
+          broadcast_json({{"type", "terminal.summary"},
+                          {"host", h},
+                          {"session_id", x.session_id.value},
+                          {"alive", false},
+                          {"exit_status", x.exit_code},
+                          {"term_signal", x.term_signal}});
+        } else if constexpr (std::is_same_v<T, PromptOpened>) {
+          u.prompts[x.prompt_id] = x;
+          if (!u.ready)
+            return;
+          json q = prompt_json(x);
+          q["host"] = h;
+          broadcast_json({{"type", "inbox.event"},
+                          {"host", h},
+                          {"event", "question.opened"},
+                          {"question", q}});
+        } else if constexpr (std::is_same_v<T, PromptResult>) {
+          u.prompts.erase(x.prompt_id);
+          if (!u.ready)
+            return;
+          broadcast_json({{"type", "inbox.event"},
+                          {"host", h},
+                          {"event", "question.resolved"},
+                          {"prompt_id", x.prompt_id},
+                          {"prompt_epoch", x.prompt_epoch},
+                          {"status", x.status},
+                          {"option_index", x.option_index}});
+        } else if constexpr (std::is_same_v<T, TerminalSignal>) {
+          if (!u.ready)
+            return;
+          if (x.kind == SignalKind::Notification || x.kind == SignalKind::Bell)
+            broadcast_json({{"type", "inbox.event"},
+                            {"host", h},
+                            {"event", x.kind == SignalKind::Bell ? "bell" : "notification"},
+                            {"session_id", x.session_id.value},
+                            {"title", x.title},
+                            {"body", x.body}});
+        }
+      },
+      m);
+}
+
+json Server::hosts_json() const {
+  json arr = json::array();
+  for (const auto &u : upstreams) {
+    json h{{"host", u->spec.name},
+           {"daemon_id", u->hello.daemon_id.value},
+           {"status", u->status},
+           {"transport", u->transport.empty() ? (u->is_local ? "local" : "ssh") : u->transport}};
+    if (!u->spec.color.empty())
+      h["color"] = u->spec.color;
+    arr.push_back(std::move(h));
+  }
+  return arr;
+}
+
+json Server::upstream_terminals_json(const Upstream &u) const {
+  std::map<uint64_t, json> where;
+  for (const auto &t : u.workspace.tabs)
+    for (const auto &n : t.nodes)
+      if (!n.is_split && n.session_id.value && !where.contains(n.session_id.value))
+        where[n.session_id.value] = {{"tab_id", t.tab_id.value},
+                                     {"space_id", t.space_id.value},
+                                     {"title", t.title},
+                                     {"keep_harness", n.keep.harness}};
+  json out = json::array();
+  for (const auto &[sid, t] : u.terminals) {
+    json item{{"host", u.spec.name},
+              {"session_id", sid},
+              {"cols", t.cols},
+              {"rows", t.rows},
+              {"alive", t.alive},
+              {"exit_status", t.exit_status},
+              {"generation", t.generation.value}};
+    auto f = u.flags.find(sid);
+    auto a = u.agents.find(sid);
+    bool blocked = a != u.agents.end() && a->second.state == AgentState::Blocked;
+    item["attention"] = blocked || (f != u.flags.end() && f->second.first);
+    item["unread"] = f != u.flags.end() && f->second.second;
+    if (a != u.agents.end())
+      item["agent"] = agent_json(a->second);
+    if (auto w = where.find(sid); w != where.end()) {
+      item["tab_id"] = w->second["tab_id"];
+      item["space_id"] = w->second["space_id"];
+      item["title"] = w->second["title"];
+      if (!item.contains("agent") || item["agent"]["harness"] == "")
+        item["harness"] = w->second["keep_harness"];
+    }
+    if (item.contains("agent") && item["agent"]["harness"] != "")
+      item["harness"] = item["agent"]["harness"];
+    out.push_back(std::move(item));
+  }
+  return out;
+}
+
+void Server::broadcast_json(const json &j) {
+  for (auto &[cid, cp] : conns) {
+    if (cp->welcomed && !cp->dead && !cp->close_after_flush)
+      send_json(*cp, j);
+  }
+}
+
+void Server::send_fleet_welcome(Conn &c) {
+  json spaces = json::array();
+  json tabs = json::array();
+  json terminals = json::array();
+  json questions = json::array();
+  uint64_t local_daemon_id = 0;
+  uint16_t local_rev = protocol_version;
+  uint64_t active_space = 0;
+  for (const auto &u : upstreams) {
+    if (u->is_local) {
+      local_daemon_id = u->hello.daemon_id.value;
+      local_rev = u->hello.version ? u->hello.version : protocol_version;
+      active_space = u->workspace.active_space_id.value;
+    }
+    if (!u->ready)
+      continue;
+    auto wj = workspace_json(u->workspace);
+    for (auto &sp : wj["spaces"]) {
+      sp["host"] = u->spec.name;
+      spaces.push_back(std::move(sp));
+    }
+    for (auto &tb : wj["tabs"]) {
+      tb["host"] = u->spec.name;
+      tabs.push_back(std::move(tb));
+    }
+    for (auto &tm : upstream_terminals_json(*u))
+      terminals.push_back(std::move(tm));
+    for (const auto &[pid, p] : u->prompts) {
+      json q = prompt_json(p);
+      q["host"] = u->spec.name;
+      questions.push_back(std::move(q));
+    }
+  }
+  json w{{"type", "welcome"},
+         {"protocol", 1},
+         {"server", "side2ctl ws-serve (fleet)"},
+         {"host", host_name},
+         {"daemon_id", local_daemon_id},
+         {"daemon_revision", local_rev},
+         {"sizing_policies", json::array({"desktop-primary", "follow-active"})},
+         {"hosts", hosts_json()},
+         {"active_space_id", active_space},
+         {"spaces", std::move(spaces)},
+         {"tabs", std::move(tabs)},
+         {"terminals", std::move(terminals)},
+         {"questions", std::move(questions)}};
+  c.welcomed = true;
+  send_json(c, w);
+}
+
+void Server::detach_phone_from_all(Conn &c) {
+  for (auto &u : upstreams) {
+    for (auto it = u->attached_phones.begin(); it != u->attached_phones.end();) {
+      it->second.erase(c.cid);
+      if (it->second.empty()) {
+        uint64_t sid = it->first;
+        it = u->attached_phones.erase(it);
+        if (u->fd.fd >= 0 && u->ready)
+          upstream_job(*u, "", nullptr, {TerminalDetach{{sid}}}, [](Job &) {}, true);
+      } else {
+        ++it;
+      }
+    }
+  }
+  c.fleet_policy.clear();
+}
+
+void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
+                               const json &j) {
+  uint64_t cid = c.cid;
+  auto u64 = [&](const char *k, uint64_t def = 0) -> uint64_t {
+    if (!j.contains(k))
+      return def;
+    const auto &v = j[k];
+    if (v.is_number_unsigned())
+      return v.get<uint64_t>();
+    if (v.is_number_integer() && v.get<int64_t>() >= 0)
+      return uint64_t(v.get<int64_t>());
+    if (v.is_string())
+      return std::stoull(v.get<std::string>());
+    throw std::invalid_argument(std::string("field ") + k + " must be a number");
+  };
+  auto str = [&](const char *k) -> std::string {
+    return j.contains(k) && j[k].is_string() ? j[k].get<std::string>() : std::string{};
+  };
+  auto target_upstream = [&]() -> Upstream * {
+    std::string h = str("host");
+    auto *u = find_upstream(h);
+    if (!u) {
+      fail(c, type, id, "missing", "unknown host: " + h);
+      return nullptr;
+    }
+    if (!u->ready || u->fd.fd < 0) {
+      fail(c, type, id, "io", "host " + u->spec.name + " is " + u->status);
+      return nullptr;
+    }
+    return u;
+  };
+  auto simple_on = [&](Upstream &u, Message m, std::function<json(Message &)> ok) {
+    upstream_job(u, type, id, {std::move(m)}, [this, cid, ok](Job &jb) {
+      auto cit = conns.find(cid);
+      if (cit == conns.end() || cit->second->dead)
+        return;
+      auto &conn = *cit->second;
+      if (jb.failed[0]) {
+        fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+        return;
+      }
+      respond(conn, jb.request, jb.id, ok(jb.parts[0]));
+    });
+  };
+  auto ack = [](Message &) { return json::object(); };
+
+  try {
+    if (type == "ping") {
+      respond(c, type, id, {{"pong", true}});
+    } else if (type == "inbox.list") {
+      std::string filter_host = str("host");
+      std::vector<Upstream *> targets;
+      if (!filter_host.empty()) {
+        auto *u = target_upstream();
+        if (!u)
+          return;
+        targets.push_back(u);
+      } else {
+        for (const auto &u : upstreams)
+          if (u->ready && u->fd.fd >= 0)
+            targets.push_back(u.get());
+      }
+      if (targets.empty()) {
+        respond(c, type, id,
+                {{"hosts", hosts_json()},
+                 {"terminals", json::array()},
+                 {"questions", json::array()}});
+        return;
+      }
+      struct Fanout {
+        size_t remaining{};
+        json terminals = json::array();
+        json questions = json::array();
+      };
+      auto fan = std::make_shared<Fanout>();
+      fan->remaining = targets.size();
+      for (Upstream *u : targets) {
+        std::string uname = u->spec.name;
+        upstream_job(
+            *u, type, id,
+            {TerminalList{}, AgentStatusList{}, PromptsRead{}, WorkspaceGet{}},
+            [this, cid, uname, type, id, fan](Job &jb) {
+              if (auto *up = find_upstream(uname)) {
+                if (!jb.failed[0]) {
+                  up->terminals.clear();
+                  for (const auto &t : std::get<TerminalListing>(jb.parts[0]).terminals)
+                    up->terminals[t.session_id.value] = t;
+                }
+                if (!jb.failed[1]) {
+                  up->agents.clear();
+                  for (const auto &a : std::get<AgentStatusListing>(jb.parts[1]).items)
+                    up->agents[a.session_id.value] = a;
+                }
+                if (!jb.failed[2]) {
+                  up->prompts.clear();
+                  for (const auto &p : std::get<PromptListing>(jb.parts[2]).prompts)
+                    up->prompts[p.prompt_id] = p;
+                }
+                if (!jb.failed[3])
+                  up->workspace = std::get<WorkspaceState>(jb.parts[3]);
+                for (auto &tm : upstream_terminals_json(*up))
+                  fan->terminals.push_back(std::move(tm));
+                for (const auto &[pid, p] : up->prompts) {
+                  json q = prompt_json(p);
+                  q["host"] = up->spec.name;
+                  fan->questions.push_back(std::move(q));
+                }
+              }
+              if (--fan->remaining == 0) {
+                auto cit = conns.find(cid);
+                if (cit == conns.end() || cit->second->dead)
+                  return;
+                respond(*cit->second, type, id,
+                        {{"hosts", hosts_json()},
+                         {"terminals", std::move(fan->terminals)},
+                         {"questions", std::move(fan->questions)}});
+              }
+            },
+            true);
+      }
+    } else if (type == "workspace.get") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      std::string uname = u->spec.name;
+      simple_on(*u, WorkspaceGet{}, [uname](Message &m) {
+        auto wj = workspace_json(std::get<WorkspaceState>(m));
+        wj["host"] = uname;
+        for (auto &sp : wj["spaces"]) sp["host"] = uname;
+        for (auto &tb : wj["tabs"]) tb["host"] = uname;
+        return wj;
+      });
+    } else if (type == "question.answer") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      uint64_t pid = u64("prompt_id"), epoch = u64("prompt_epoch");
+      if (!pid || !j.contains("prompt_epoch")) {
+        fail(c, type, id, "bad_request", "prompt_id and prompt_epoch are required");
+        return;
+      }
+      int32_t index;
+      if (j.value("cancel", false)) {
+        index = -1;
+      } else if (j.contains("choice") && j["choice"].is_number_integer()) {
+        index = j["choice"].get<int32_t>();
+      } else if (j.contains("option_index") && j["option_index"].is_number_integer()) {
+        index = j["option_index"].get<int32_t>();
+      } else if (j.contains("text") && j["text"].is_string()) {
+        auto it = u->prompts.find(pid);
+        if (it == u->prompts.end() || it->second.prompt_epoch != epoch) {
+          fail(c, type, id, "stale", "question is no longer open");
+          return;
+        }
+        auto &opts = it->second.options;
+        auto pos = std::find(opts.begin(), opts.end(), j["text"].get<std::string>());
+        if (pos == opts.end()) {
+          fail(c, type, id, "unknown_option", "text does not match an option");
+          return;
+        }
+        index = int32_t(pos - opts.begin());
+      } else {
+        fail(c, type, id, "bad_request", "send choice (index), text or cancel");
+        return;
+      }
+      std::string rid = str("request_id");
+      if (rid.empty())
+        rid = "phone-" + std::to_string(c.cid) + "-" + std::to_string(++c.answers);
+      if (rid.size() > 128)
+        rid.resize(128);
+      std::string uname = u->spec.name;
+      upstream_job(*u, type, id, {PromptAnswer{pid, epoch, rid, index}},
+                   [this, cid, uname](Job &jb) {
+                     auto cit = conns.find(cid);
+                     if (cit == conns.end() || cit->second->dead)
+                       return;
+                     auto &conn = *cit->second;
+                     if (jb.failed[0]) {
+                       fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+                       return;
+                     }
+                     auto &r = std::get<PromptResult>(jb.parts[0]);
+                     json res{{"host", uname},
+                              {"prompt_id", r.prompt_id},
+                              {"prompt_epoch", r.prompt_epoch},
+                              {"status", r.status},
+                              {"option_index", r.option_index}};
+                     if (r.status == "answered" || r.status == "cancelled")
+                       respond(conn, jb.request, jb.id, res);
+                     else
+                       fail(conn, jb.request, jb.id, "stale",
+                            "question already resolved (" + r.status + ")", res);
+                   });
+    } else if (type == "terminal.attach") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      uint64_t sid = u64("session_id");
+      std::string policy = str("sizing_policy");
+      if (policy.empty())
+        policy = "desktop-primary";
+      if (policy != "desktop-primary" && policy != "follow-active") {
+        fail(c, type, id, "bad_request", "sizing_policy must be desktop-primary or follow-active");
+        return;
+      }
+      std::vector<Message> parts{TerminalAttach{{sid}, {0}}};
+      uint16_t cols = uint16_t(u64("cols")), rows = uint16_t(u64("rows"));
+      if (policy == "follow-active" && cols >= 2 && rows >= 2 && cols <= 1000 && rows <= 1000)
+        parts.push_back(TerminalResize{{sid}, cols, rows, uint16_t(u64("cell_w_px", 8)),
+                                       uint16_t(u64("cell_h_px", 16))});
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, std::move(parts),
+          [this, cid, uname, sid, policy](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0]) {
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            conn.fleet_policy[{uname, sid}] = policy;
+            if (auto *up = find_upstream(uname))
+              up->attached_phones[sid].insert(cid);
+            auto &f = std::get<TerminalFrame>(jb.parts[0]);
+            respond(conn, jb.request, jb.id,
+                    {{"host", uname},
+                     {"session_id", sid},
+                     {"sizing_policy", policy},
+                     {"generation", f.generation.value},
+                     {"cols", f.cols},
+                     {"rows", f.rows}});
+            auto snap = frame_json(f);
+            snap["type"] = "terminal.snapshot";
+            snap["host"] = uname;
+            send_json(conn, snap);
+          },
+          true);
+    } else if (type == "terminal.detach") {
+      auto *u = find_upstream(str("host"));
+      uint64_t sid = u64("session_id");
+      if (u) {
+        c.fleet_policy.erase({u->spec.name, sid});
+        if (auto it = u->attached_phones.find(sid); it != u->attached_phones.end()) {
+          it->second.erase(cid);
+          if (it->second.empty()) {
+            u->attached_phones.erase(it);
+            if (u->fd.fd >= 0 && u->ready)
+              upstream_job(*u, "", nullptr, {TerminalDetach{{sid}}}, [](Job &) {}, true);
+          }
+        }
+      }
+      respond(c, type, id, json::object());
+    } else if (type == "terminal.input" || type == "terminal.paste") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      uint64_t sid = u64("session_id");
+      std::string text = str("text");
+      if (text.empty() || text.size() > 65536) {
+        fail(c, type, id, "bad_request", "text must be 1..65536 bytes");
+        return;
+      }
+      if (type == "terminal.paste")
+        simple_on(*u, TerminalPaste{{sid}, std::move(text)}, ack);
+      else
+        simple_on(*u, TerminalInputBytes{{sid}, std::move(text)}, ack);
+    } else if (type == "terminal.key") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      uint64_t sid = u64("session_id");
+      uint16_t mods = parse_mods(j.contains("mods") ? j["mods"] : json(nullptr));
+      auto k = key_spec(str("key"), mods & GHOSTTY_MODS_SHIFT);
+      if (!k.ok) {
+        fail(c, type, id, "bad_request", "unknown key: " + str("key"));
+        return;
+      }
+      simple_on(*u, TerminalKeyEvent{{sid}, k.key, 1, mods, k.utf8}, ack);
+    } else if (type == "terminal.resize") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      uint64_t sid = u64("session_id");
+      auto it = c.fleet_policy.find({u->spec.name, sid});
+      if (it == c.fleet_policy.end() || it->second != "follow-active") {
+        fail(c, type, id, "sizing_policy",
+             "resize is only honored after terminal.attach with sizing_policy "
+             "\"follow-active\"; the desktop owns the size");
+        return;
+      }
+      auto cols = u64("cols"), rows = u64("rows");
+      if (cols < 2 || rows < 2 || cols > 1000 || rows > 1000) {
+        fail(c, type, id, "bad_request", "cols/rows must be 2..1000");
+        return;
+      }
+      simple_on(*u,
+                TerminalResize{{sid}, uint16_t(cols), uint16_t(rows),
+                               uint16_t(u64("cell_w_px", 8)), uint16_t(u64("cell_h_px", 16))},
+                ack);
+    } else if (type == "transcript.find") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      std::string uname = u->spec.name;
+      simple_on(*u,
+                TranscriptFind{{u64("session_id")}, str("harness"), str("cwd"),
+                               str("external_session_id")},
+                [uname](Message &m) {
+                  auto &p = std::get<TranscriptPath>(m);
+                  return json{{"host", uname},
+                              {"found", !p.path.empty()},
+                              {"path", p.path},
+                              {"harness", p.harness},
+                              {"external_session_id", p.external_session_id}};
+                });
+    } else if (type == "transcript.tail") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      std::string path = str("path");
+      if (path.empty()) {
+        fail(c, type, id, "bad_request", "path is required");
+        return;
+      }
+      uint64_t offset = u64("offset");
+      uint32_t max_bytes = uint32_t(std::min<uint64_t>(u64("max_bytes", 262144), max_tail_bytes));
+      std::string uname = u->spec.name;
+      simple_on(*u, TranscriptTail{path, offset, std::max<uint32_t>(4, max_bytes)},
+                [uname](Message &m) {
+                  auto &ch = std::get<TranscriptChunk>(m);
+                  size_t keep = utf8_complete_prefix(ch.data);
+                  uint64_t next = ch.next_offset - (ch.data.size() - keep);
+                  ch.data.resize(keep);
+                  return json{{"host", uname},
+                              {"data", ch.data},
+                              {"next_offset", next},
+                              {"file_size", ch.file_size},
+                              {"truncated", ch.truncated}};
+                });
+    } else {
+      fail(c, type, id, "unknown_type", "unsupported request type: " + type);
+    }
+  } catch (const std::exception &e) {
+    fail(c, type, id, "bad_request", e.what());
+  }
+}
+
 int Server::run() {
   signal(SIGPIPE, SIG_IGN);
   struct sigaction sa{};
@@ -1581,9 +2947,11 @@ int Server::run() {
   sys_check(ep.fd >= 0, "epoll_create1");
   bind_listener();
   watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
+  if (is_aggregator())
+    init_upstreams();
   epoll_event events[64];
   while (!g_stop) {
-    int n = epoll_wait(ep.fd, events, 64, 1000);
+    int n = epoll_wait(ep.fd, events, 64, is_aggregator() ? 250 : 1000);
     if (n < 0) {
       if (errno == EINTR)
         continue;
@@ -1593,6 +2961,10 @@ int Server::run() {
       int fd = events[i].data.fd;
       if (fd == listener.fd) {
         accept_all();
+        continue;
+      }
+      if (auto uit = upstream_by_fd.find(fd); uit != upstream_by_fd.end()) {
+        on_upstream(*uit->second, events[i].events);
         continue;
       }
       auto bf = by_fd.find(fd);
@@ -1614,14 +2986,50 @@ int Server::run() {
         drop(c);
       }
     }
+    if (is_aggregator()) {
+      while (waitpid(-1, nullptr, WNOHANG) > 0) {}
+      uint64_t now = now_ms();
+      if (opt.fleet && now - last_config_check_ms >= 5000) {
+        last_config_check_ms = now;
+        reconcile_fleet_configs();
+      }
+      for (auto &u : upstreams) {
+        if (u->fd.fd < 0 && u->next_retry_ms > 0 && now >= u->next_retry_ms)
+          connect_upstream(*u);
+        if (u->fd.fd >= 0) {
+          flush_upstream(*u);
+          rearm_upstream(*u);
+        }
+      }
+      for (auto &[cid, cp] : conns) {
+        auto &c = *cp;
+        if (c.waiting_welcome && !c.dead && !c.welcomed) {
+          bool any_connecting = false;
+          bool local_ready = false;
+          for (const auto &u : upstreams) {
+            if (u->is_local && u->ready)
+              local_ready = true;
+            if (u->status == "connecting")
+              any_connecting = true;
+          }
+          if ((!any_connecting && local_ready) || now >= c.welcome_deadline_ms) {
+            c.waiting_welcome = false;
+            send_fleet_welcome(c);
+          }
+        }
+      }
+    }
     // Flush what the handlers queued, then reap closed connections.
     for (auto it = conns.begin(); it != conns.end();) {
       auto &c = *it->second;
       if (!c.dead) {
-        flush_daemon(c);
+        if (!is_aggregator())
+          flush_daemon(c);
         flush_tcp(c);
       }
       if (c.dead) {
+        if (is_aggregator())
+          detach_phone_from_all(c);
         for (int fd : {c.tcp.fd, c.daemon.fd})
           if (fd >= 0) {
             epoll_ctl(ep.fd, EPOLL_CTL_DEL, fd, nullptr);
@@ -1633,6 +3041,14 @@ int Server::run() {
       rearm(c);
       ++it;
     }
+    if (is_aggregator()) {
+      for (auto &u : upstreams) {
+        if (u->fd.fd >= 0) {
+          flush_upstream(*u);
+          rearm_upstream(*u);
+        }
+      }
+    }
   }
   std::cout << "side2 phone bridge: stopped" << std::endl;
   return 0;
@@ -1641,9 +3057,11 @@ int Server::run() {
 void usage() {
   std::cerr << "usage: side2ctl ws-serve [--listen ADDR:PORT] [--token TOKEN | "
                "--token-file PATH]\n"
-               "                        [--socket SIDE2D_SOCKET] [--print-token]\n"
+               "                        [--socket SIDE2D_SOCKET] [--fleet] "
+               "[--peer NAME=unix:SOCK|ssh:TARGET] [--print-token]\n"
                "  default listen 127.0.0.1:8782 (pass your Tailscale IP or "
                "0.0.0.0 explicitly)\n"
+               "  --fleet aggregates local side2d + peers from fleet.lua/hosts.lua\n"
                "  default token file "
             << default_token_path() << " (created 0600 if missing)\n";
 }
@@ -1671,7 +3089,28 @@ int ws_serve_main(int argc, char **argv, const std::string &socket_path) {
         o.socket = value();
       else if (a == "--print-token")
         o.print_token = true;
-      else if (a == "--help" || a == "-h") {
+      else if (a == "--fleet")
+        o.fleet = true;
+      else if (a == "--no-fleet")
+        o.fleet = false;
+      else if (a == "--peer") {
+        std::string spec = value();
+        auto eq = spec.find('=');
+        if (eq == spec.npos || eq == 0 || eq + 1 >= spec.size())
+          throw std::runtime_error("--peer expects NAME=unix:SOCK or NAME=ssh:TARGET");
+        PeerSpec p;
+        p.name = spec.substr(0, eq);
+        std::string rhs = spec.substr(eq + 1);
+        if (rhs.rfind("unix:", 0) == 0)
+          p.socket_path = rhs.substr(5);
+        else if (rhs.rfind("ssh:", 0) == 0)
+          p.ssh_targets.push_back(rhs.substr(4));
+        else if (!rhs.empty() && rhs[0] == '/')
+          p.socket_path = rhs;
+        else
+          p.ssh_targets.push_back(rhs);
+        o.cli_peers.push_back(std::move(p));
+      } else if (a == "--help" || a == "-h") {
         usage();
         return 0;
       } else
