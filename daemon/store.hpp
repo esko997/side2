@@ -8,10 +8,18 @@
 #include <thread>
 
 namespace side2 {
+struct DiskState {
+  bool exists{false};
+  std::string text;
+  bool operator==(const DiskState &) const = default;
+};
+
 class Store {
   std::string dir;
   Fd lock;
   std::map<BufferId, BufferSnapshot> buffers;
+  std::map<BufferId, DiskState> disk_baselines;
+  std::map<BufferId, DiskState> pending_disk_states;
   struct History {
     std::deque<HistoryDelta> undo, redo;
     BufferRev content, saved;
@@ -25,25 +33,31 @@ class Store {
   void snapshot(BufferSnapshot);
   void apply_edit(const BufferEdit &, BufferSnapshot);
   uint64_t next_id{1};
-  uint64_t next_space{1}, next_tab{1};
+  uint64_t next_space{1}, next_tab{1}, next_session_{1};
   LayoutSnapshot layout_;
   WorkspaceState workspace_;
   std::map<BufferId, std::vector<ProposalCreated>> pending;
   uint64_t next_proposal{1};
   void shift(const BufferEdit &);
-  void save_workspace();
+  void commit_workspace(WorkspaceState);
+  void save_disk_baselines();
+  void load_disk_baselines();
+  void save_session_seq();
+  void load_session_seq();
 
   Fd journal_fd;
   std::mutex journal_mu;
   std::condition_variable journal_cv;
   bool journal_dirty{};
   bool journal_stop{};
+  int journal_sync_errno{};
   size_t journal_bytes_since_compact{};
   std::thread journal_worker;
   void open_journal_fd();
   void start_journal_worker();
   void flush_journal();
   void append(const Message &);
+  void maybe_compact();
   void recover(int journal_fd);
   void compact();
 
@@ -53,7 +67,14 @@ public:
     get(id);
     return trees.at(id);
   }
+  static DiskState disk_state(const std::string &);
   static std::string disk_text(const std::string &);
+  std::optional<DiskState> disk_baseline(BufferId) const;
+  void set_disk_baseline(BufferId, DiskState);
+  void note_disk_state(BufferId, DiskState);
+  bool has_disk_proposals(BufferId) const;
+  uint64_t allocate_session_id();
+  void reserve_session_id(uint64_t);
   ProposalCreated propose(BufferProposeDiff);
   bool has_proposals(BufferId id) const {
     auto i = pending.find(id);

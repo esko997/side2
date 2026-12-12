@@ -6,7 +6,7 @@ namespace side2 {
 class Mcp {
   using Call = std::function<Message(Message)>;
   using Emit = std::function<void(Message)>;
-  using Delay = std::function<void(SessionId, std::string, uint64_t)>;
+  using Send = std::function<void(SessionId, std::string, bool, uint64_t)>;
   using Reply = std::function<void(Message)>;
   struct Pending {
     PromptOpened prompt;
@@ -21,7 +21,7 @@ class Mcp {
   DaemonId daemon;
   Call call;
   Emit emit;
-  Delay delay;
+  Send send_input;
   bool allow_terminal;
   EditorContext context;
   DaemonLua lua;
@@ -30,14 +30,17 @@ class Mcp {
   std::map<uint64_t, Answered> answered;
   std::map<BufferId, std::vector<Annotation>> notes;
   Json access(std::string_view, const Json &);
-  Json tool(const std::string &, const Json &);
+  Json tool(const std::string &, const Json &, SessionId caller_sid);
   Json tools() const;
   void finish(uint64_t, std::string, int, const std::string &);
 
 public:
-  Mcp(DaemonId, Call, Emit, bool, std::string, Delay = {});
+  Mcp(DaemonId, Call, Emit, bool, std::string, Send = {});
   void reload();
-  void rpc(uint64_t owner, const std::string &, Reply);
+  void rpc(uint64_t owner, const std::string &wire, Reply reply) {
+    rpc(owner, {}, wire, std::move(reply));
+  }
+  void rpc(uint64_t owner, SessionId caller_sid, const std::string &, Reply);
   PromptResult answer(const PromptAnswer &);
   PromptListing prompts() const;
   AnnotationsUpdated annotations(BufferId) const;

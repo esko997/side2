@@ -446,8 +446,21 @@ int main(int argc, char **argv) {
         return p.message;
       }
     };
-    auto w = std::get<Welcome>(
-        call(Hello{protocol_version, cmd == "mcp" ? "side2-mcp" : "side2ctl"}));
+    std::string client_name = "side2ctl";
+    if (cmd == "mcp") {
+      client_name = "side2-mcp";
+      if (const char *env_sid = getenv("SIDE2_SESSION_ID");
+          env_sid && *env_sid) {
+        try {
+          size_t pos = 0;
+          uint64_t sid = std::stoull(env_sid, &pos);
+          if (sid > 0 && pos == std::strlen(env_sid))
+            client_name += ":sid=" + std::to_string(sid);
+        } catch (...) {
+        }
+      }
+    }
+    auto w = std::get<Welcome>(call(Hello{protocol_version, client_name}));
     if (cmd == "mcp")
       return mcp_bridge(sock.fd);
 

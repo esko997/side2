@@ -140,9 +140,9 @@ Json builtin_specs() {
 }
 } // namespace
 Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, std::string file,
-         Delay delay)
+         Send send_input)
     : daemon(id), call(std::move(call)), emit(std::move(emit)),
-      delay(std::move(delay)), allow_terminal(allow),
+      send_input(std::move(send_input)), allow_terminal(allow),
       lua(std::move(file),
           [this](auto op, auto &args) { return access(op, args); }) {
   uint32_t nonce;
@@ -221,7 +221,7 @@ Json Mcp::access(std::string_view op, const Json &arg) {
   }
   return values;
 }
-Json Mcp::tool(const std::string &name, const Json &a) {
+Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
   BufferId id{a.value("buffer_id", context.buffer_id.value)};
   if (name == "side2_read_buffer") {
     auto b = std::get<BufferSnapshot>(call(BufferGet{id}));
@@ -454,14 +454,13 @@ Json Mcp::tool(const std::string &name, const Json &a) {
       }
     }
     bool append_cr = submit && (text.empty() || text.back() != '\r');
-    if (append_cr && !text.empty() && delay) {
-      // Send body first, then flush Enter in a separate write ~60ms later so
-      // TUI frameworks (Claude Code / Ink / Agy) don't treat text+CR as a paste.
-      call(TerminalInputBytes{sid, text});
-      delay(sid, "\r", 60);
+    if (send_input) {
+      // Queue per-session so rapid submit=true sends never interleave their
+      // body and delayed Enter writes.
+      send_input(sid, text, append_cr, 60);
       return {{"session_id", sid.value},
-              {"bytes_sent", text.size() + 1},
-              {"submitted", true}};
+              {"bytes_sent", text.size() + (append_cr ? 1 : 0)},
+              {"submitted", submit}};
     }
     std::string payload = text;
     if (append_cr)
@@ -472,7 +471,9 @@ Json Mcp::tool(const std::string &name, const Json &a) {
             {"submitted", submit}};
   }
   if (name == "side2_register_session") {
-    SessionId sid{a.value("session_id", context.session_id.value)};
+    uint64_t default_sid =
+        caller_sid.value ? caller_sid.value : context.session_id.value;
+    SessionId sid{a.value("session_id", default_sid)};
     if (!sid.value)
       throw Problem(ErrorCode::Invalid, "missing session_id");
     call(TerminalSessionRegister{sid, a.at("harness"),
@@ -536,7 +537,8 @@ void Mcp::event(const Message &m) {
   else if (auto p = std::get_if<PromptOpened>(&m))
     lua.event("prompt_created", prompt_json(*p));
 }
-void Mcp::rpc(uint64_t owner, const std::string &wire, Reply reply) {
+void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
+              Reply reply) {
   Json id = nullptr;
   bool tool_call = false;
   try {
@@ -597,7 +599,9 @@ void Mcp::rpc(uint64_t owner, const std::string &wire, Reply reply) {
         for (auto &o : options)
           if (o.empty() || o.size() > 512)
             throw Problem(ErrorCode::Invalid, "invalid option");
-        SessionId sid{args.value("session_id", context.session_id.value)};
+        uint64_t default_sid =
+            caller_sid.value ? caller_sid.value : context.session_id.value;
+        SessionId sid{args.value("session_id", default_sid)};
         if (sid.value) {
           auto terms = std::get<TerminalListing>(call(TerminalList{}));
           if (std::none_of(terms.terminals.begin(), terms.terminals.end(),
@@ -609,7 +613,7 @@ void Mcp::rpc(uint64_t owner, const std::string &wire, Reply reply) {
         emit(p);
         return;
       }
-      data = result(tool(name, args));
+      data = result(tool(name, args, caller_sid));
     } else {
       reply(response(id, {{"code", -32601}, {"message", "Method not found"}},
                      true));

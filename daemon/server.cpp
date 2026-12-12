@@ -629,6 +629,7 @@ struct Client {
   Fd socket;
   uint64_t cookie{};
   bool bridge{}, config_capable{};
+  SessionId bound_session_id{};
   bool ready{}, drop{}, closing{};
   Bytes incoming;
   std::deque<std::shared_ptr<const Bytes>> outgoing;
@@ -647,7 +648,6 @@ class Server {
   Fd socket_lock, listener, loop, signals;
   bool bound{}, running{true};
   DaemonId id;
-  uint64_t next_session{1};
   std::map<int, Client> clients;
   std::unique_ptr<Lsp> lsp;
   std::unique_ptr<Mcp> mcp;
@@ -664,12 +664,106 @@ class Server {
   uint64_t identity_tick_ms{};
   std::map<int, SessionId> masters;
   std::map<SessionId, TerminalExited> pending_exit;
-  struct DelayedInput {
+  struct QueuedSubmit {
+    std::string text;
+    bool append_cr{};
+    bool body_sent{};
     uint64_t due_ms{};
-    SessionId sid;
-    std::string bytes;
+    uint64_t delay_ms{60};
   };
-  std::vector<DelayedInput> delayed_inputs;
+  std::map<SessionId, std::deque<QueuedSubmit>> submit_queues;
+  void enqueue_terminal_send(SessionId sid, std::string text, bool append_cr,
+                             uint64_t delay_ms) {
+    auto &t = term(sid);
+    auto &q = submit_queues[sid];
+    if (q.empty()) {
+      if (!append_cr) {
+        if (!text.empty()) {
+          t.queue(text);
+          arm(t);
+        }
+        submit_queues.erase(sid);
+      } else if (text.empty()) {
+        t.queue("\r");
+        arm(t);
+        submit_queues.erase(sid);
+      } else {
+        t.queue(text);
+        arm(t);
+        q.push_back(QueuedSubmit{"", true, true, now_ms() + delay_ms, delay_ms});
+      }
+      return;
+    }
+    q.push_back(
+        QueuedSubmit{std::move(text), append_cr, false, 0, delay_ms});
+  }
+  void drain_submit_queues() {
+    if (submit_queues.empty())
+      return;
+    uint64_t now = now_ms();
+    for (auto it = submit_queues.begin(); it != submit_queues.end();) {
+      auto tit = terminals.find(it->first);
+      if (tit == terminals.end() || !tit->second->summary.alive) {
+        it = submit_queues.erase(it);
+        continue;
+      }
+      auto &t = *tit->second;
+      auto &q = it->second;
+      while (!q.empty()) {
+        auto &front = q.front();
+        if (front.body_sent) {
+          if (front.due_ms > now)
+            break;
+          try {
+            t.queue("\r");
+            arm(t);
+          } catch (...) {
+            q.clear();
+            break;
+          }
+          q.pop_front();
+        } else {
+          if (!front.append_cr) {
+            if (!front.text.empty()) {
+              try {
+                t.queue(front.text);
+                arm(t);
+              } catch (...) {
+                q.clear();
+                break;
+              }
+            }
+            q.pop_front();
+          } else if (front.text.empty()) {
+            try {
+              t.queue("\r");
+              arm(t);
+            } catch (...) {
+              q.clear();
+              break;
+            }
+            q.pop_front();
+          } else {
+            try {
+              t.queue(front.text);
+              arm(t);
+            } catch (...) {
+              q.clear();
+              break;
+            }
+            front.text.clear();
+            front.body_sent = true;
+            front.due_ms = now + front.delay_ms;
+            break;
+          }
+        }
+      }
+      if (q.empty())
+        it = submit_queues.erase(it);
+      else
+        ++it;
+    }
+  }
   void watch(int fd, uint32_t events, int op = EPOLL_CTL_MOD) {
     epoll_event e{};
     e.events = events;
@@ -846,21 +940,29 @@ class Server {
       for (auto &s : store.list())
         if (s.path == path) {
           try {
-            auto disk = Store::disk_text(path);
-            if (!watcher.changed(path, disk))
-              continue;
+            auto cur = Store::disk_state(path);
+            if (!watcher.changed(path, cur.text)) {
+              auto base = store.disk_baseline(s.buffer_id);
+              if (!base || *base == cur)
+                continue;
+            }
             const auto &b = store.get(s.buffer_id);
             auto old_size = b.text.size();
             store.clear_disk_proposals(b.buffer_id);
-            if (b.text != disk) {
-              if (b.dirty)
+            if (b.text != cur.text) {
+              if (b.dirty) {
+                store.note_disk_state(b.buffer_id, cur);
                 store.propose({b.buffer_id, b.buffer_rev, "disk-change",
-                               line_diff(b.text, disk)});
-              else {
-                store.reload_disk({b.buffer_id, disk});
+                               line_diff(b.text, cur.text)});
+              } else {
+                store.reload_disk({b.buffer_id, cur.text});
+                if (!cur.exists)
+                  store.set_disk_baseline(b.buffer_id, cur);
                 emit(BufferUpdated{b.buffer_id, b.buffer_rev, false,
                                    b.cursor_byte_offset, 0, old_size, b.text});
               }
+            } else if (cur.exists || !b.dirty) {
+              store.set_disk_baseline(b.buffer_id, cur);
             }
             publish_proposals(b.buffer_id);
           } catch (const std::exception &e) {
@@ -874,7 +976,19 @@ class Server {
         throw Problem(ErrorCode::Version, "unsupported protocol version");
       if (c.ready)
         throw Problem(ErrorCode::Invalid, "duplicate Hello");
-      c.bridge = h->client_name == "side2-mcp";
+      c.bridge = h->client_name == "side2-mcp" ||
+                 h->client_name.starts_with("side2-mcp:");
+      c.bound_session_id = {};
+      if (h->client_name.starts_with("side2-mcp:sid=")) {
+        auto sid_str = h->client_name.substr(std::strlen("side2-mcp:sid="));
+        try {
+          size_t pos = 0;
+          uint64_t sid = std::stoull(sid_str, &pos);
+          if (sid > 0 && pos == sid_str.size())
+            c.bound_session_id = SessionId{sid};
+        } catch (...) {
+        }
+      }
       c.config_capable = h->version >= config_server_revision;
       c.ready = true;
       return Welcome{id, config_server_revision, list(), store.list(),
@@ -903,7 +1017,7 @@ class Server {
           else if constexpr (std::is_same_v<T, TerminalCreate>) {
             if (terminals.size() >= 128)
               throw Problem(ErrorCode::Limit, "terminal limit reached");
-            SessionId sid{next_session++};
+            SessionId sid{store.allocate_session_id()};
             std::unique_ptr<HeldTerminal> obj;
             if (use_holders)
               obj = HeldTerminal::spawn_held(sid, m, id, path,
@@ -981,6 +1095,7 @@ class Server {
                 p.attached.erase(m.session_id);
               terminals.erase(m.session_id);
               probes.erase(m.session_id);
+              submit_queues.erase(m.session_id);
             }
             return Ack{};
           } else if constexpr (std::is_same_v<T, BufferOpen>) {
@@ -1048,7 +1163,31 @@ class Server {
             return b;
           } else if constexpr (std::is_same_v<T, BufferSave>) {
             auto old = store.get(m.buffer_id).path;
-            auto &b = store.save(m);
+            const BufferSnapshot *saved = nullptr;
+            try {
+              saved = &store.save(m);
+            } catch (const Problem &e) {
+              if (e.code == ErrorCode::RevisionConflict && !old.empty() &&
+                  (m.path.empty() || old == m.path) &&
+                  !store.has_disk_proposals(m.buffer_id)) {
+                try {
+                  auto cur = Store::disk_state(old);
+                  const auto &cur_b = store.get(m.buffer_id);
+                  if (cur_b.text != cur.text) {
+                    store.note_disk_state(cur_b.buffer_id, cur);
+                    auto hunks = line_diff(cur_b.text, cur.text);
+                    if (!hunks.empty()) {
+                      store.propose({cur_b.buffer_id, cur_b.buffer_rev,
+                                     "disk-change", std::move(hunks)});
+                      publish_proposals(cur_b.buffer_id);
+                    }
+                  }
+                } catch (...) {
+                }
+              }
+              throw;
+            }
+            auto &b = *saved;
             lsp->sync(b.buffer_id, true);
             if (old != b.path)
               watcher.forget(old);
@@ -1225,7 +1364,7 @@ class Server {
             auto req = std::get_if<McpRequest>(&packet.message);
             if (!req)
               throw Problem(ErrorCode::Invalid, "expected MCP request");
-            mcp->rpc(c.cookie, req->json, respond);
+            mcp->rpc(c.cookie, c.bound_session_id, req->json, respond);
             continue;
           }
           if (c.ready && lsp->request(packet.message, respond))
@@ -1366,7 +1505,7 @@ class Server {
         continue;
       SessionId sid{raw_id};
       if (auto ht = HeldTerminal::reconnect_held(sid, entry.path().string())) {
-        next_session = std::max(next_session, raw_id + 1);
+        store.reserve_session_id(raw_id);
         int hfd = ht->fd.fd;
         watch(hfd, EPOLLIN, EPOLL_CTL_ADD);
         masters.emplace(hfd, sid);
@@ -1422,18 +1561,41 @@ public:
           return handle(local, message);
         },
         [this](Message message) { emit(message); }, allow, std::move(script),
-        [this](SessionId sid, std::string bytes, uint64_t delay_ms) {
-          delayed_inputs.push_back({now_ms() + delay_ms, sid, std::move(bytes)});
+        [this](SessionId sid, std::string bytes, bool append_cr,
+               uint64_t delay_ms) {
+          enqueue_terminal_send(sid, std::move(bytes), append_cr, delay_ms);
         });
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
     recover_holders();
-    for (auto &b : store.list())
-      if (!b.path.empty()) {
+    for (auto &s : store.list())
+      if (!s.path.empty()) {
         try {
-          watcher.track(b.path, Store::disk_text(b.path));
-          lsp->sync(b.buffer_id);
+          auto cur = Store::disk_state(s.path);
+          const auto &b = store.get(s.buffer_id);
+          auto base = store.disk_baseline(s.buffer_id);
+          bool diverged = base ? (*base != cur) : (b.text != cur.text);
+          if (diverged) {
+            if (!b.dirty) {
+              if (b.text != cur.text)
+                store.reload_disk({b.buffer_id, cur.text});
+              if (!cur.exists || b.text == cur.text)
+                store.set_disk_baseline(b.buffer_id, cur);
+            } else {
+              if (b.text != cur.text) {
+                store.note_disk_state(b.buffer_id, cur);
+                auto hunks = line_diff(b.text, cur.text);
+                if (!hunks.empty())
+                  store.propose({b.buffer_id, b.buffer_rev, "disk-change",
+                                 std::move(hunks)});
+              } else if (cur.exists) {
+                store.set_disk_baseline(b.buffer_id, cur);
+              }
+            }
+          }
+          watcher.track(s.path, cur.text);
+          lsp->sync(s.buffer_id);
         } catch (const std::exception &e) {
           std::cerr << e.what() << '\n';
         }
@@ -1446,29 +1608,7 @@ public:
   void run() {
     std::array<epoll_event, 64> events;
     while (running) {
-      if (!delayed_inputs.empty()) {
-        uint64_t now = now_ms();
-        std::vector<DelayedInput> due;
-        auto it = delayed_inputs.begin();
-        while (it != delayed_inputs.end()) {
-          if (it->due_ms <= now) {
-            due.push_back(std::move(*it));
-            it = delayed_inputs.erase(it);
-          } else {
-            ++it;
-          }
-        }
-        for (auto &d : due) {
-          if (auto tit = terminals.find(d.sid);
-              tit != terminals.end() && tit->second->summary.alive) {
-            try {
-              tit->second->queue(d.bytes);
-              arm(*tit->second);
-            } catch (...) {
-            }
-          }
-        }
-      }
+      drain_submit_queues();
       bool any_pending = false;
       for (auto &[fd, c] : clients) {
         if (!c.pending_frames.empty() && !c.drop && !c.closing) {
@@ -1495,13 +1635,18 @@ public:
       }
       if (any_pending)
         timeout = timeout < 0 ? 16 : std::min(timeout, 16);
-      if (!delayed_inputs.empty()) {
+      if (!submit_queues.empty()) {
         uint64_t now = now_ms();
-        uint64_t soonest = delayed_inputs.front().due_ms;
-        for (const auto &d : delayed_inputs)
-          soonest = std::min(soonest, d.due_ms);
-        int wait_ms = soonest <= now ? 1 : int(std::min<uint64_t>(soonest - now, 1000));
-        timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
+        uint64_t soonest = UINT64_MAX;
+        for (const auto &[_, q] : submit_queues)
+          if (!q.empty() && q.front().body_sent)
+            soonest = std::min(soonest, q.front().due_ms);
+        if (soonest != UINT64_MAX) {
+          int wait_ms = soonest <= now
+                            ? 1
+                            : int(std::min<uint64_t>(soonest - now, 1000));
+          timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
+        }
       }
       int n = epoll_wait(loop.fd, events.data(), events.size(), timeout);
       if (n < 0 && errno == EINTR)

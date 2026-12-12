@@ -1,12 +1,14 @@
 #include "daemon/store.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <sys/stat.h>
+#include <utility>
 
 namespace side2 {
 namespace fs = std::filesystem;
@@ -52,10 +54,10 @@ void atomic_file(const fs::path &target,
     throw;
   }
 }
-std::string read_text(const std::string &path) {
+DiskState read_disk_state(const std::string &path) {
   Fd f(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
   if (f.fd < 0 && errno == ENOENT)
-    return {};
+    return {false, {}};
   sys_check(f.fd >= 0, "open text");
   struct stat s{};
   sys_check(fstat(f.fd, &s) == 0, "stat text");
@@ -76,7 +78,34 @@ std::string read_text(const std::string &path) {
   }
   if (!valid_utf8(result))
     throw Problem(ErrorCode::Invalid, "file is not UTF-8");
-  return result;
+  return {true, std::move(result)};
+}
+std::string read_text(const std::string &path) {
+  return read_disk_state(path).text;
+}
+void put_u32(Bytes &out, uint32_t v) {
+  for (int i = 0; i < 4; ++i)
+    out.push_back(uint8_t((v >> (8 * i)) & 0xff));
+}
+void put_u64(Bytes &out, uint64_t v) {
+  for (int i = 0; i < 8; ++i)
+    out.push_back(uint8_t((v >> (8 * i)) & 0xff));
+}
+bool get_u32(std::span<const uint8_t> in, size_t &pos, uint32_t &v) {
+  if (in.size() - pos < 4)
+    return false;
+  v = 0;
+  for (int i = 0; i < 4; ++i)
+    v |= uint32_t(in[pos++]) << (8 * i);
+  return true;
+}
+bool get_u64(std::span<const uint8_t> in, size_t &pos, uint64_t &v) {
+  if (in.size() - pos < 8)
+    return false;
+  v = 0;
+  for (int i = 0; i < 8; ++i)
+    v |= uint64_t(in[pos++]) << (8 * i);
+  return true;
 }
 bool boundary(std::string_view s, uint64_t i) {
   return i <= s.size() && (i == s.size() || (uint8_t(s[i]) & 0xc0) != 0x80);
@@ -154,7 +183,118 @@ HistoryDelta inverse(const BufferSnapshot &old, const BufferEdit &e,
           old.text.substr(e.start_byte, e.end_byte - e.start_byte)};
 }
 } // namespace
+DiskState Store::disk_state(const std::string &p) { return read_disk_state(p); }
 std::string Store::disk_text(const std::string &p) { return read_text(p); }
+std::optional<DiskState> Store::disk_baseline(BufferId id) const {
+  auto it = disk_baselines.find(id);
+  if (it == disk_baselines.end())
+    return std::nullopt;
+  return it->second;
+}
+void Store::set_disk_baseline(BufferId id, DiskState state) {
+  if (!buffers.contains(id))
+    return;
+  disk_baselines[id] = std::move(state);
+  pending_disk_states.erase(id);
+  save_disk_baselines();
+}
+void Store::note_disk_state(BufferId id, DiskState state) {
+  if (!buffers.contains(id))
+    return;
+  pending_disk_states[id] = std::move(state);
+}
+bool Store::has_disk_proposals(BufferId id) const {
+  auto it = pending.find(id);
+  if (it == pending.end())
+    return false;
+  return std::any_of(it->second.begin(), it->second.end(),
+                     [](const auto &p) { return p.label == "disk-change"; });
+}
+uint64_t Store::allocate_session_id() {
+  uint64_t next = next_session_ + 1;
+  std::string body = std::to_string(next) + "\n";
+  atomic_file(dir + "/session_seq", [&](int fd) {
+    write_all(fd, {(const uint8_t *)body.data(), body.size()});
+  });
+  uint64_t allocated = next_session_;
+  next_session_ = next;
+  return allocated;
+}
+void Store::reserve_session_id(uint64_t used_id) {
+  if (used_id >= next_session_) {
+    next_session_ = used_id + 1;
+    save_session_seq();
+  }
+}
+void Store::save_session_seq() {
+  std::string body = std::to_string(next_session_) + "\n";
+  atomic_file(dir + "/session_seq", [&](int fd) {
+    write_all(fd, {(const uint8_t *)body.data(), body.size()});
+  });
+}
+void Store::load_session_seq() {
+  std::ifstream in(dir + "/session_seq", std::ios::binary);
+  if (!in)
+    return;
+  std::string raw((std::istreambuf_iterator<char>(in)), {});
+  while (!raw.empty() &&
+         (raw.back() == '\n' || raw.back() == '\r' || raw.back() == ' '))
+    raw.pop_back();
+  if (raw.empty())
+    return;
+  size_t pos = 0;
+  uint64_t val = std::stoull(raw, &pos);
+  if (pos != raw.size() || val == 0)
+    throw Problem(ErrorCode::Io, "invalid stored session_seq");
+  next_session_ = std::max(next_session_, val);
+}
+void Store::save_disk_baselines() {
+  Bytes out;
+  out.insert(out.end(), {'S', '2', 'D', 'B'});
+  put_u32(out, 1);
+  put_u32(out, uint32_t(disk_baselines.size()));
+  for (const auto &[bid, ds] : disk_baselines) {
+    put_u64(out, bid.value);
+    out.push_back(ds.exists ? 1 : 0);
+    put_u32(out, uint32_t(ds.text.size()));
+    out.insert(out.end(), ds.text.begin(), ds.text.end());
+  }
+  atomic_file(dir + "/buffers.disk", [&](int fd) { write_all(fd, out); });
+}
+void Store::load_disk_baselines() {
+  std::ifstream in(dir + "/buffers.disk", std::ios::binary);
+  if (!in)
+    return;
+  Bytes raw((std::istreambuf_iterator<char>(in)), {});
+  if (in.bad())
+    throw Problem(ErrorCode::Io, "read buffers.disk");
+  if (raw.size() < 12 || std::memcmp(raw.data(), "S2DB", 4) != 0)
+    throw Problem(ErrorCode::Io, "invalid buffers.disk header");
+  size_t pos = 4;
+  uint32_t version = 0, count = 0;
+  if (!get_u32(raw, pos, version) || version != 1 ||
+      !get_u32(raw, pos, count))
+    throw Problem(ErrorCode::Io, "invalid buffers.disk metadata");
+  std::map<BufferId, DiskState> loaded;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint64_t bid = 0;
+    uint32_t len = 0;
+    if (!get_u64(raw, pos, bid) || pos >= raw.size())
+      throw Problem(ErrorCode::Io, "truncated buffers.disk entry");
+    bool exists = raw[pos++] != 0;
+    if (!get_u32(raw, pos, len) || len > text_limit || raw.size() - pos < len)
+      throw Problem(ErrorCode::Io, "truncated buffers.disk text");
+    std::string text(reinterpret_cast<const char *>(raw.data() + pos), len);
+    pos += len;
+    if (!valid_utf8(text))
+      throw Problem(ErrorCode::Io, "non-UTF-8 buffers.disk entry");
+    if (buffers.contains(BufferId{bid}))
+      loaded[BufferId{bid}] = DiskState{exists, std::move(text)};
+  }
+  if (pos != raw.size())
+    throw Problem(ErrorCode::Io, "trailing bytes in buffers.disk");
+  disk_baselines = std::move(loaded);
+}
 void Store::shift(const BufferEdit &e) {
   auto it = pending.find(e.buffer_id);
   if (it == pending.end())
@@ -218,6 +358,7 @@ void Store::clear_disk_proposals(BufferId id) {
 }
 std::optional<BufferUpdated> Store::resolve(const BufferResolveHunk &r) {
   auto &b = get(r.buffer_id);
+  bool had_disk = has_disk_proposals(r.buffer_id);
   auto &list = pending[r.buffer_id];
   for (auto &p : list)
     if (p.proposal_id == r.proposal_id)
@@ -245,6 +386,14 @@ std::optional<BufferUpdated> Store::resolve(const BufferResolveHunk &r) {
               std::erase_if(other.hunks,
                             [&](auto &v) { return v.index == r.hunk_index; });
           std::erase_if(list, [](auto &p) { return p.hunks.empty(); });
+          if (had_disk && !has_disk_proposals(r.buffer_id)) {
+            if (auto pit = pending_disk_states.find(r.buffer_id);
+                pit != pending_disk_states.end()) {
+              disk_baselines[r.buffer_id] = std::move(pit->second);
+              pending_disk_states.erase(pit);
+              save_disk_baselines();
+            }
+          }
           return update;
         }
   throw Problem(ErrorCode::Missing, "hunk already resolved or invalidated");
@@ -262,6 +411,14 @@ void Store::reload_disk(const DiskReload &r, bool persist) {
   apply_edit(e, std::move(next));
   auto &h = histories.at(r.buffer_id);
   h.saved = h.content;
+  if (persist) {
+    if (!b.path.empty()) {
+      disk_baselines[r.buffer_id] = DiskState{true, r.text};
+      pending_disk_states.erase(r.buffer_id);
+      save_disk_baselines();
+    }
+    maybe_compact();
+  }
 }
 void Store::apply_edit(const BufferEdit &e, BufferSnapshot next) {
   auto &old = buffers.at(e.buffer_id);
@@ -299,7 +456,10 @@ const BufferSnapshot &Store::step(BufferId id, BufferRev rev, bool redo,
   shift(edit);
   h.splice(edit);
   trees.at(id).edit(old, edit, next);
-  return buffers.at(id) = std::move(next);
+  const auto &res = (buffers.at(id) = std::move(next));
+  if (persist)
+    maybe_compact();
+  return res;
 }
 BufferOffset Store::position(const BufferPosition &req) const {
   const auto &b = get(req.buffer_id);
@@ -335,12 +495,19 @@ Store::Store(std::string directory) : dir(std::move(directory)) {
   } catch (const std::exception &e) {
     journal_fd = Fd{};
     buffers.clear();
+    disk_baselines.clear();
     histories.clear();
     trees.clear();
     next_id = 1;
     quarantine(dir + "/buffers.journal", "journal", e.what());
     open_journal_fd();
     sync_directory(dir);
+  }
+  try {
+    load_disk_baselines();
+  } catch (const std::exception &e) {
+    disk_baselines.clear();
+    quarantine(dir + "/buffers.disk", "disk baselines", e.what());
   }
   try {
     std::ifstream file(dir + "/layout", std::ios::binary);
@@ -370,12 +537,21 @@ Store::Store(std::string directory) : dir(std::move(directory)) {
       workspace_ = std::get<WorkspaceState>(decode(data).message);
       for (const auto &s : workspace_.spaces)
         next_space = std::max(next_space, s.space_id.value + 1);
-      for (const auto &t : workspace_.tabs)
+      for (const auto &t : workspace_.tabs) {
         next_tab = std::max(next_tab, t.tab_id.value + 1);
+        for (const auto &n : t.nodes)
+          if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
+            next_session_ = std::max(next_session_, n.session_id.value + 1);
+      }
     }
   } catch (const std::exception &e) {
     workspace_ = {};
     quarantine(dir + "/workspace", "workspace", e.what());
+  }
+  try {
+    load_session_seq();
+  } catch (const std::exception &e) {
+    quarantine(dir + "/session_seq", "session sequence", e.what());
   }
   start_journal_worker();
 }
@@ -387,8 +563,11 @@ Store::~Store() {
   journal_cv.notify_all();
   if (journal_worker.joinable())
     journal_worker.join();
-  if (journal_fd.fd >= 0)
-    (void)fdatasync(journal_fd.fd);
+  if (journal_fd.fd >= 0) {
+    if (fdatasync(journal_fd.fd) != 0)
+      std::cerr << "side2d: final journal fdatasync failed: "
+                << strerror(errno) << "\n";
+  }
 }
 void Store::open_journal_fd() {
   journal_fd =
@@ -407,21 +586,59 @@ void Store::start_journal_worker() {
       std::this_thread::sleep_for(std::chrono::milliseconds(40));
       g.lock();
       if (journal_dirty && journal_fd.fd >= 0) {
-        int fd = journal_fd.fd;
+        int dup_fd = fcntl(journal_fd.fd, F_DUPFD_CLOEXEC, 0);
+        int dup_err = dup_fd < 0 ? errno : 0;
         journal_dirty = false;
         g.unlock();
-        (void)fdatasync(fd);
+        if (dup_fd >= 0) {
+          if (fdatasync(dup_fd) != 0) {
+            int err = errno;
+            std::cerr << "side2d: journal fdatasync failed: " << strerror(err)
+                      << "\n";
+            g.lock();
+            if (!journal_sync_errno)
+              journal_sync_errno = err;
+            g.unlock();
+          }
+          close(dup_fd);
+        } else {
+          std::cerr << "side2d: journal dup failed: " << strerror(dup_err)
+                    << "\n";
+          g.lock();
+          if (!journal_sync_errno)
+            journal_sync_errno = dup_err;
+          g.unlock();
+        }
         g.lock();
       }
     }
   });
 }
 void Store::flush_journal() {
-  std::lock_guard g(journal_mu);
-  if (journal_fd.fd >= 0) {
-    (void)fdatasync(journal_fd.fd);
-    journal_dirty = false;
+  int dup_fd = -1;
+  int prev_err = 0;
+  {
+    std::lock_guard g(journal_mu);
+    prev_err = std::exchange(journal_sync_errno, 0);
+    if (journal_fd.fd >= 0) {
+      dup_fd = fcntl(journal_fd.fd, F_DUPFD_CLOEXEC, 0);
+      if (dup_fd < 0)
+        throw Problem(ErrorCode::Io,
+                      std::string("journal dup: ") + strerror(errno));
+      journal_dirty = false;
+    }
   }
+  if (dup_fd >= 0) {
+    int rc = fdatasync(dup_fd);
+    int err = rc != 0 ? errno : 0;
+    close(dup_fd);
+    if (rc != 0)
+      throw Problem(ErrorCode::Io,
+                    std::string("journal fdatasync: ") + strerror(err));
+  }
+  if (prev_err)
+    throw Problem(ErrorCode::Io,
+                  std::string("journal fdatasync: ") + strerror(prev_err));
 }
 void Store::recover(int journal_fd) {
   std::ifstream in(dir + "/buffers.journal", std::ios::binary);
@@ -492,6 +709,11 @@ void Store::append(const Message &msg) {
   auto bytes = encode({{}, msg});
   {
     std::lock_guard g(journal_mu);
+    if (journal_sync_errno) {
+      int err = std::exchange(journal_sync_errno, 0);
+      throw Problem(ErrorCode::Io,
+                    std::string("journal fdatasync: ") + strerror(err));
+    }
     off_t start = lseek(journal_fd.fd, 0, SEEK_END);
     sys_check(start >= 0, "seek journal");
     try {
@@ -505,7 +727,14 @@ void Store::append(const Message &msg) {
     journal_bytes_since_compact += bytes.size();
   }
   journal_cv.notify_one();
-  if (journal_bytes_since_compact >= 2 * 1024 * 1024)
+}
+void Store::maybe_compact() {
+  bool need = false;
+  {
+    std::lock_guard g(journal_mu);
+    need = journal_bytes_since_compact >= 2 * 1024 * 1024;
+  }
+  if (need)
     compact();
 }
 void Store::compact() {
@@ -522,6 +751,7 @@ void Store::compact() {
   });
   open_journal_fd();
   journal_dirty = false;
+  journal_sync_errno = 0;
   journal_bytes_since_compact = 0;
 }
 const BufferSnapshot &Store::open_buffer(const std::string &path) {
@@ -532,12 +762,17 @@ const BufferSnapshot &Store::open_buffer(const std::string &path) {
         return b;
   if (buffers.size() >= 256)
     throw Problem(ErrorCode::Limit, "too many buffers");
-  BufferSnapshot b{
-      {next_id++}, canonical, canonical.empty() ? "" : read_text(canonical),
-      {1},         false,     0};
+  DiskState ds = canonical.empty() ? DiskState{} : read_disk_state(canonical);
+  BufferSnapshot b{{next_id}, canonical, ds.text, {1}, false, 0};
   append(b);
+  ++next_id;
   auto id = b.buffer_id;
+  if (!canonical.empty()) {
+    disk_baselines[id] = std::move(ds);
+    save_disk_baselines();
+  }
   snapshot(std::move(b));
+  maybe_compact();
   return get(id);
 }
 const BufferSnapshot &Store::get(BufferId id) const {
@@ -560,6 +795,7 @@ BufferEditResult Store::edit(const BufferEdit &e) {
   append(e);
   auto rev = b.buffer_rev;
   apply_edit(e, std::move(b));
+  maybe_compact();
   return {true, rev};
 }
 BufferOffset Store::set_cursor(const BufferSetCursor &req) {
@@ -579,6 +815,19 @@ const BufferSnapshot &Store::save(const BufferSave &req) {
   for (auto &[id, other] : buffers)
     if (id != b.buffer_id && other.path == path)
       throw Problem(ErrorCode::Invalid, "path open in another buffer");
+  bool same_path = !b.path.empty() && path == b.path;
+  if (same_path) {
+    if (has_disk_proposals(b.buffer_id))
+      throw Problem(ErrorCode::RevisionConflict,
+                    "unresolved external disk change");
+    if (auto it = disk_baselines.find(b.buffer_id);
+        it != disk_baselines.end()) {
+      auto cur = read_disk_state(path);
+      if (cur != it->second)
+        throw Problem(ErrorCode::RevisionConflict,
+                      "file changed on disk since last sync");
+    }
+  }
   atomic_file(path, [&](int fd) {
     write_all(fd, {(const uint8_t *)b.text.data(), b.text.size()});
   });
@@ -586,6 +835,9 @@ const BufferSnapshot &Store::save(const BufferSave &req) {
   b.dirty = false;
   ++b.buffer_rev.value;
   append(b);
+  disk_baselines[b.buffer_id] = DiskState{true, b.text};
+  pending_disk_states.erase(b.buffer_id);
+  save_disk_baselines();
   snapshot(std::move(b));
   compact();
   return get(req.buffer_id);
@@ -595,8 +847,12 @@ void Store::close_buffer(BufferId id) {
   append(BufferClose{id});
   buffers.erase(id);
   pending.erase(id);
+  pending_disk_states.erase(id);
+  if (disk_baselines.erase(id))
+    save_disk_baselines();
   histories.erase(id);
   trees.erase(id);
+  maybe_compact();
 }
 void Store::layout_set(const std::string &blob) {
   if (blob.size() > 1024 * 1024 || !valid_utf8(blob))
@@ -639,10 +895,11 @@ void check_meta(const std::string &meta) {
     throw Problem(ErrorCode::Invalid, "invalid UTF-8 metadata");
 }
 } // namespace
-void Store::save_workspace() {
-  ++workspace_.workspace_rev;
-  auto bytes = encode({{}, workspace_});
+void Store::commit_workspace(WorkspaceState next) {
+  ++next.workspace_rev;
+  auto bytes = encode({{}, next});
   atomic_file(dir + "/workspace", [&](int fd) { write_all(fd, bytes); });
+  workspace_ = std::move(next);
 }
 SpaceState Store::space_create(const SpaceCreate &req) {
   if (req.name.empty() || req.name.size() > 256 || !valid_utf8(req.name) ||
@@ -652,12 +909,14 @@ SpaceState Store::space_create(const SpaceCreate &req) {
     throw Problem(ErrorCode::Limit, "too many spaces");
   check_labels(req.labels);
   check_meta(req.meta_json);
-  SpaceState s{{next_space++}, req.name, req.cwd, {}, {}, req.labels,
+  auto next = workspace_;
+  SpaceState s{{next_space}, req.name, req.cwd, {}, {}, req.labels,
                req.meta_json};
-  workspace_.spaces.push_back(s);
-  if (!workspace_.active_space_id.value)
-    workspace_.active_space_id = s.space_id;
-  save_workspace();
+  next.spaces.push_back(s);
+  if (!next.active_space_id.value)
+    next.active_space_id = s.space_id;
+  commit_workspace(std::move(next));
+  ++next_space;
   return s;
 }
 SpaceState Store::space_update(const SpaceUpdate &req) {
@@ -666,7 +925,8 @@ SpaceState Store::space_update(const SpaceUpdate &req) {
     throw Problem(ErrorCode::Invalid, "invalid space update");
   check_labels(req.labels);
   check_meta(req.meta_json);
-  for (auto &s : workspace_.spaces) {
+  auto next = workspace_;
+  for (auto &s : next.spaces) {
     if (s.space_id == req.space_id) {
       s.name = req.name;
       s.cwd = req.cwd;
@@ -675,32 +935,33 @@ SpaceState Store::space_update(const SpaceUpdate &req) {
       s.labels = req.labels;
       s.meta_json = req.meta_json;
       auto copy = s;
-      save_workspace();
+      commit_workspace(std::move(next));
       return copy;
     }
   }
   throw Problem(ErrorCode::Missing, "unknown space");
 }
 void Store::space_delete(SpaceId id) {
-  auto it = std::find_if(workspace_.spaces.begin(), workspace_.spaces.end(),
+  auto next = workspace_;
+  auto it = std::find_if(next.spaces.begin(), next.spaces.end(),
                          [&](const auto &s) { return s.space_id == id; });
-  if (it == workspace_.spaces.end())
+  if (it == next.spaces.end())
     throw Problem(ErrorCode::Missing, "unknown space");
-  workspace_.spaces.erase(it);
-  std::erase_if(workspace_.tabs,
-                [&](const auto &t) { return t.space_id == id; });
-  if (workspace_.active_space_id == id)
-    workspace_.active_space_id =
-        workspace_.spaces.empty() ? SpaceId{} : workspace_.spaces.front().space_id;
-  save_workspace();
+  next.spaces.erase(it);
+  std::erase_if(next.tabs, [&](const auto &t) { return t.space_id == id; });
+  if (next.active_space_id == id)
+    next.active_space_id =
+        next.spaces.empty() ? SpaceId{} : next.spaces.front().space_id;
+  commit_workspace(std::move(next));
 }
 const WorkspaceState &Store::space_select(SpaceId id) {
-  auto it = std::find_if(workspace_.spaces.begin(), workspace_.spaces.end(),
+  auto next = workspace_;
+  auto it = std::find_if(next.spaces.begin(), next.spaces.end(),
                          [&](const auto &s) { return s.space_id == id; });
-  if (it == workspace_.spaces.end())
+  if (it == next.spaces.end())
     throw Problem(ErrorCode::Missing, "unknown space");
-  workspace_.active_space_id = id;
-  save_workspace();
+  next.active_space_id = id;
+  commit_workspace(std::move(next));
   return workspace_;
 }
 TabState Store::tab_create(const TabCreate &req) {
@@ -711,8 +972,9 @@ TabState Store::tab_create(const TabCreate &req) {
   check_nodes(req.nodes);
   check_labels(req.labels);
   check_meta(req.meta_json);
+  auto next = workspace_;
   SpaceState *space = nullptr;
-  for (auto &s : workspace_.spaces)
+  for (auto &s : next.spaces)
     if (s.space_id == req.space_id)
       space = &s;
   if (!space)
@@ -723,13 +985,17 @@ TabState Store::tab_create(const TabCreate &req) {
       leaf = i;
       break;
     }
-  TabState t{{next_tab++}, req.space_id, req.title, req.pinned, leaf,
-             req.nodes,    req.labels,   req.meta_json};
-  workspace_.tabs.push_back(t);
+  TabState t{{next_tab}, req.space_id, req.title, req.pinned, leaf,
+             req.nodes,  req.labels,   req.meta_json};
+  next.tabs.push_back(t);
   space->tab_order.push_back(t.tab_id);
   space->active_tab_id = t.tab_id;
-  workspace_.active_space_id = space->space_id;
-  save_workspace();
+  next.active_space_id = space->space_id;
+  commit_workspace(std::move(next));
+  ++next_tab;
+  for (const auto &n : t.nodes)
+    if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
+      reserve_session_id(n.session_id.value);
   return t;
 }
 TabState Store::tab_update(const TabUpdate &req) {
@@ -738,24 +1004,55 @@ TabState Store::tab_update(const TabUpdate &req) {
   check_nodes(req.nodes);
   check_labels(req.labels);
   check_meta(req.meta_json);
-  for (auto &t : workspace_.tabs) {
+  auto next = workspace_;
+  for (auto &t : next.tabs) {
     if (t.tab_id == req.tab_id) {
+      std::map<SessionId, KeepSpec> existing_keep;
+      for (const auto &old : t.nodes) {
+        if (!old.is_split && old.kind == PaneKind::Terminal &&
+            old.session_id.value)
+          existing_keep[old.session_id] = old.keep;
+      }
+      auto merged_nodes = req.nodes;
+      for (auto &n : merged_nodes) {
+        if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value) {
+          if (auto kit = existing_keep.find(n.session_id);
+              kit != existing_keep.end()) {
+            const auto &prev = kit->second;
+            if (n.keep.external_session_id.empty() &&
+                !prev.external_session_id.empty()) {
+              n.keep.external_session_id = prev.external_session_id;
+              if (n.keep.harness.empty())
+                n.keep.harness = prev.harness;
+              if (n.keep.cwd.empty())
+                n.keep.cwd = prev.cwd;
+              n.keep.enabled = n.keep.enabled || prev.enabled;
+            } else if (n.keep.harness.empty() && !prev.harness.empty()) {
+              n.keep.harness = prev.harness;
+            }
+          }
+        }
+      }
       t.title = req.title;
       t.pinned = req.pinned;
       t.active_leaf =
-          req.active_leaf < req.nodes.size() ? req.active_leaf : 0;
-      t.nodes = req.nodes;
+          req.active_leaf < merged_nodes.size() ? req.active_leaf : 0;
+      t.nodes = std::move(merged_nodes);
       t.labels = req.labels;
       t.meta_json = req.meta_json;
       auto copy = t;
-      save_workspace();
+      commit_workspace(std::move(next));
+      for (const auto &n : copy.nodes)
+        if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
+          reserve_session_id(n.session_id.value);
       return copy;
     }
   }
   throw Problem(ErrorCode::Missing, "unknown tab");
 }
 SpaceState Store::tab_reorder(const TabReorder &req) {
-  for (auto &s : workspace_.spaces) {
+  auto next = workspace_;
+  for (auto &s : next.spaces) {
     if (s.space_id == req.space_id) {
       if (req.tab_order.size() != s.tab_order.size())
         throw Problem(ErrorCode::Invalid, "tab order size mismatch");
@@ -766,23 +1063,25 @@ SpaceState Store::tab_reorder(const TabReorder &req) {
         throw Problem(ErrorCode::Invalid, "tab order must be a permutation");
       s.tab_order = req.tab_order;
       auto copy = s;
-      save_workspace();
+      commit_workspace(std::move(next));
       return copy;
     }
   }
   throw Problem(ErrorCode::Missing, "unknown space");
 }
 void Store::tab_close(TabId id) {
-  auto it = std::find_if(workspace_.tabs.begin(), workspace_.tabs.end(),
+  auto next = workspace_;
+  auto it = std::find_if(next.tabs.begin(), next.tabs.end(),
                          [&](const auto &t) { return t.tab_id == id; });
-  if (it == workspace_.tabs.end())
+  if (it == next.tabs.end())
     throw Problem(ErrorCode::Missing, "unknown tab");
   auto sid = it->space_id;
-  workspace_.tabs.erase(it);
-  for (auto &s : workspace_.spaces) {
+  next.tabs.erase(it);
+  for (auto &s : next.spaces) {
     if (s.space_id == sid) {
       auto pos = std::find(s.tab_order.begin(), s.tab_order.end(), id);
-      size_t idx = pos == s.tab_order.end() ? 0 : size_t(pos - s.tab_order.begin());
+      size_t idx =
+          pos == s.tab_order.end() ? 0 : size_t(pos - s.tab_order.begin());
       if (pos != s.tab_order.end())
         s.tab_order.erase(pos);
       if (s.active_tab_id == id) {
@@ -794,11 +1093,12 @@ void Store::tab_close(TabId id) {
       break;
     }
   }
-  save_workspace();
+  commit_workspace(std::move(next));
 }
 SpaceState Store::tab_select(const TabSelect &req) {
+  auto next = workspace_;
   SpaceState *space = nullptr;
-  for (auto &s : workspace_.spaces)
+  for (auto &s : next.spaces)
     if (s.space_id == req.space_id)
       space = &s;
   if (!space)
@@ -807,9 +1107,9 @@ SpaceState Store::tab_select(const TabSelect &req) {
       space->tab_order.end())
     throw Problem(ErrorCode::Missing, "tab not in space");
   space->active_tab_id = req.tab_id;
-  workspace_.active_space_id = space->space_id;
+  next.active_space_id = space->space_id;
   auto copy = *space;
-  save_workspace();
+  commit_workspace(std::move(next));
   return copy;
 }
 bool Store::register_terminal_session(const TerminalSessionRegister &req) {
@@ -817,8 +1117,9 @@ bool Store::register_terminal_session(const TerminalSessionRegister &req) {
       !valid_utf8(req.cwd) || req.harness.size() > 64 ||
       req.external_session_id.size() > 256 || req.cwd.size() > 4096)
     throw Problem(ErrorCode::Invalid, "invalid session registration");
+  auto next = workspace_;
   bool updated = false;
-  for (auto &t : workspace_.tabs) {
+  for (auto &t : next.tabs) {
     for (auto &n : t.nodes) {
       if (!n.is_split && n.kind == PaneKind::Terminal &&
           n.session_id == req.session_id) {
@@ -831,7 +1132,7 @@ bool Store::register_terminal_session(const TerminalSessionRegister &req) {
     }
   }
   if (updated)
-    save_workspace();
+    commit_workspace(std::move(next));
   return updated;
 }
 } // namespace side2
