@@ -26,7 +26,7 @@ M.MAX_ENTRIES = 600              -- oldest entries are dropped beyond this
 M.BACKFILL_BYTES = 6 * 1024 * 1024 -- first open of a huge transcript reads only its tail
 M.POLL_BYTES = 4 * 1024 * 1024   -- per-poll read cap keeps frames smooth while catching up
 M.REMOTE_POLL_BYTES = 1024 * 1024 -- smaller per-RPC cap for the daemon transport
-M.PREVIEW_CHARS = 6000           -- stored tool input/output is capped (UI shows less)
+M.PREVIEW_CHARS = 6000           -- default limit for abbreviated text
 
 ---------------------------------------------------------------------------
 -- RFC 8259 JSON decoder (strings, numbers, true/false/null, arrays, objects,
@@ -513,11 +513,43 @@ function Reader:_touch(e)
     self.changed = true
 end
 
+-- Preserve the structured edit before pretty-printing tool arguments. Each
+-- replacement is a separate hunk, including Antigravity multi-edits.
+local function tool_edit(name, args)
+    if type(args) == "string" then
+        return args:match("%*%*%* Update File: ([^\n]+)") or args:match("%*%*%* Add File: ([^\n]+)")
+            or args:match("%*%*%* Delete File: ([^\n]+)")
+    end
+    if type(args) ~= "table" then return end
+    local target = args.file_path or args.path or args.TargetFile or args.AbsolutePath or args.Path
+    local diff = {}
+    local function lines(prefix, text)
+        if type(text) ~= "string" or text == "" then return end
+        if text:sub(-1) ~= "\n" then text = text .. "\n" end
+        for line in text:gmatch("(.-)\n") do diff[#diff + 1] = prefix .. line end
+    end
+    local edits = args.edits or args.ReplacementChunks
+    for _, edit in ipairs(type(edits) == "table" and edits or {args}) do
+        if type(edit) ~= "table" then edit = {} end
+        local old, new = edit.old_string or edit.TargetContent, edit.new_string or edit.ReplacementContent
+        if name == "Write" or name == "write" or name == "write_to_file" then
+            new = args.content or args.CodeContent
+        end
+        if type(old) == "string" or type(new) == "string" then
+            diff[#diff + 1] = tonumber(edit.StartLine) and ("@@ line " .. edit.StartLine .. " @@") or "@@"
+            lines("-", old)
+            lines("+", new)
+        end
+    end
+    return type(target) == "string" and target or nil, #diff > 0 and concat(diff, "\n") or nil
+end
+
 function Reader:_tool(name, input, call_id)
     local input_s = type(input) == "table" and M.pretty(input) or tostring(input or "")
+    local target, diff = tool_edit(name or "tool", input)
     return self:_push({
-        role = "tool", name = name or "tool", summary = M.tool_summary(name, input),
-        input = cap(input_s), call_id = call_id, done = false,
+        target = target, diff = diff, role = "tool", name = name or "tool", summary = M.tool_summary(name, input),
+        input = input_s, call_id = call_id, done = false,
     })
 end
 
@@ -526,7 +558,7 @@ function Reader:_tool_result(call_id, output, is_error)
     if not e then
         e = self:_push({role = "tool", name = "result", summary = "", input = "", call_id = call_id})
     end
-    e.output = cap(output or "")
+    e.output = output or ""
     e.is_error = is_error and true or false
     e.done = true
     self:_touch(e)
@@ -616,7 +648,7 @@ function claude.line(self, obj)
                 if c.type == "text" then
                     self:_text("assistant", c.text)
                 elseif c.type == "thinking" or c.type == "redacted_thinking" then
-                    self:_push({role = "thinking", text = trim(c.thinking or ""), duration_ms = obj.thinkingDurationMs})
+                    self:_push({role = "thinking", text = c.type == "thinking" and trim(c.thinking or "") or "", duration_ms = obj.thinkingDurationMs})
                 elseif c.type == "tool_use" or c.type == "server_tool_use" then
                     self:_tool(c.name, c.input, c.id)
                 end
@@ -778,6 +810,8 @@ function agy.line(self, obj)
         c = c:match("<USER_REQUEST>%s*(.-)%s*</USER_REQUEST>") or c
         self:_text("user", c)
         self.meta.status_hint = "working"
+    elseif t == "THINKING" or t == "REASONING" then
+        self:_text("thinking", obj.summary or obj.content or "")
     elseif t == "PLANNER_RESPONSE" then
         if type(obj.model) == "string" then self.meta.model = obj.model end
         if type(obj.thinking) == "string" and trim(obj.thinking) ~= "" then
@@ -823,7 +857,7 @@ function agy.line(self, obj)
         if obj.media and type(obj.media) == "table" and obj.media[1] then
             out = out .. "\n[" .. tostring(obj.media[1].mime_type or "media") .. "] " .. tostring(obj.media[1].uri or "")
         end
-        e.output = cap(out)
+        e.output = out
         e.is_error = obj.status == "ERROR" or obj.error ~= nil or (obj.exit_code ~= nil and obj.exit_code ~= 0)
         -- Background tasks stay RUNNING forever in the log; treat them as launched.
         e.done = obj.status ~= "RUNNING" or out:find("running as a background", 1, true) ~= nil

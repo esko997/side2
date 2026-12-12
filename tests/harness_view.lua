@@ -372,6 +372,34 @@ local function check_wrap()
         and b[4].kind == "code" and b[4].lang == "lua" and b[4].lines[1] == "local x = 1" and b[5].kind == "table", "markdown blocks")
 end
 
+local function check_chat_v2()
+    -- 1. Clickable file link extraction (markdown file://, path:line:col, backticks, ignores https)
+    local disp, links = HV.file_links("See [panes.cpp](file:///work/client/panes.cpp#L42-L50), `lua/ui/init.lua:12:3` and https://example.com/a.lua")
+    assert(disp == "See panes.cpp, lua/ui/init.lua:12:3 and https://example.com/a.lua", "displayed text: " .. disp)
+    assert(#links == 2, "two file links (https ignored): " .. tostring(#links))
+    assert(links[1].path == "/work/client/panes.cpp" and links[1].line == 42, "file:// #L42 parsed")
+    assert(links[2].path == "lua/ui/init.lua" and links[2].line == 12 and links[2].col == 3, "backtick path:line:col parsed")
+
+    -- 2. Structured edit diffs & agy THINKING parsing in transcript reader
+    local r = HT.new_reader("claude", "/tmp/unused.jsonl")
+    r:_tool("Edit", {file_path = "/work/foo.lua", old_string = "local a = 1", new_string = "local a = 2\nlocal b = 3"}, "t1")
+    local e = r.entries[#r.entries]
+    assert(e.target == "/work/foo.lua", "edit target extracted")
+    assert(e.diff and e.diff:find("-local a = 1", 1, true) and e.diff:find("+local a = 2", 1, true), "structured diff extracted: " .. tostring(e.diff))
+    local ra = HT.new_reader("agy", "/tmp/unused_agy.jsonl")
+    ra:feed('{"type":"THINKING","summary":"Inspecting layout"}\n')
+    assert(#ra.entries == 1 and ra.entries[1].role == "thinking" and ra.entries[1].text == "Inspecting layout", "agy THINKING parsed")
+
+    -- 3. open_ref resolves relative paths against cwd and calls side2.editor.jump
+    local real_is_file, real_jump = side2.editor.is_file, side2.editor.jump
+    local jumped
+    side2.editor.is_file = function(p) return p == "/proj/src/app.lua" end
+    side2.editor.jump = function(p, l, c) jumped = {p = p, l = l, c = c}; return nil end
+    HV.open_ref({path = "src/app.lua", line = 19, col = 4}, {cwd = "/proj", sid = 9999})
+    side2.editor.is_file, side2.editor.jump = real_is_file, real_jump
+    assert(jumped and jumped.p == "/proj/src/app.lua" and jumped.l == 19 and jumped.c == 4, "open_ref jumped")
+end
+
 ---------------------------------------------------------------------------
 -- fake daemon: side2.state.transcript_find / transcript_tail over in-memory
 -- "remote" files (paths that do not exist on this machine)
@@ -652,6 +680,98 @@ local function text(s) return {kind = "text", window = app._win, key = s} end
 
 local function view_state() return ui.state("harness_view_" .. tostring(SID)) end
 
+-- A second, small transcript exercises the real layout and click handlers.
+-- Keep filesystem lookup and tab updates observable without opening a real file.
+local function check_chat_cards()
+    local sid, st = 9898, {}
+    local entries, _, reader = HT.parse_text("claude", [=[
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Fixture progress\nSecond line"},{"type":"text","text":"See [notes](file:///work/My%20Notes.md#L10-L20) and `client/panes.cpp:120:3`."},{"type":"tool_use","name":"Edit","id":"edit1","input":{"file_path":"src/main.c","old_string":"before","new_string":"after"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit1","content":"updated"}]}}
+]=])
+    local think, tool = entries[1], entries[3]
+    assert(tool.target == "src/main.c" and tool.diff == "@@\n-before\n+after")
+    local agy = HT.parse_text("agy", '{"type":"REASONING","summary":"Fixture status"}')
+    assert(agy[1].role == "thinking" and agy[1].text == "Fixture status")
+    local displayed, refs = HV.file_links("See [notes](file:///work/My%20Notes.md#L10-L20) and `client/panes.cpp:120:3`.")
+    assert(displayed == "See notes and client/panes.cpp:120:3.")
+    assert(#refs == 2 and refs[1].path == "/work/My Notes.md" and refs[1].line == 10)
+    assert(refs[2].path == "client/panes.cpp" and refs[2].line == 120 and refs[2].col == 3)
+    assert(displayed:sub(refs[1].first, refs[1].last) == "notes")
+
+    local old_hit, old_reader, old_info = ui.hit, HV.reader_for, side2.state.info
+    local old_file, old_jump, old_search = side2.editor.is_file, side2.editor.jump, side2.state.search
+    local old_spaces, old_update = side2.spaces.state, side2.spaces.tab_update
+    local host, action, jumped, layout = "local"
+    local tab = {id=913, space_id=914, active_leaf=1, nodes={{kind="terminal", session_id=sid}}}
+    side2.spaces.state = function()
+        return {active_space_id=914, spaces={{id=914, active_tab_id=913}}, tabs={tab}}
+    end
+    side2.spaces.tab_update = function(_, v) layout = v end
+    side2.state.info = function() return {host=host, focus="terminal", session=sid} end
+    side2.editor.is_file = function(path) assert(host == "local"); return path == "/work/src/main.c" end
+    side2.editor.jump = function(path, line, col) jumped = {path, line, col}; return 31 end
+    side2.state.search = function(kind, name, dir)
+        assert(host == "peer" and kind == "files" and name == "My Notes.md" and dir == "/work")
+        return {{label="other/My Notes.md", path="/wrong"}, {label=name, path="/work/My Notes.md"}}
+    end
+    HV.reader_for = function() return {reader=reader, harness="claude", cwd="/work"} end
+    ui.hit = function(id, ...)
+        local hit = old_hit(id, ...)
+        if id == action then hit.clicked = true; action = nil end
+        return hit
+    end
+    local function draw(click_id)
+        action = click_id
+        HV.draw(st, side2.draw, LEAF, sid, node_for(sid), {alive=true}, side2.state.info())
+        assert(not action, "click target must be visible: " .. tostring(action))
+    end
+    HV.set_mode(sid, "chat")
+    draw()
+    assert(not st.expanded[think.uid] and not st.expanded[tool.uid], "thinking and edit start collapsed")
+    draw("think_" .. think.uid); draw()
+    assert(st.expanded[think.uid], "thinking header opens")
+    draw("think_" .. think.uid)
+    draw("target_" .. tool.uid)
+    assert(jumped[1] == "/work/src/main.c" and jumped[2] == 1 and not st.expanded[tool.uid])
+    assert(layout.nodes[layout.active_leaf].buffer_id == 31 and layout.nodes[2].session_id == sid,
+        "file target opens beside chat")
+    draw("tool_" .. tool.uid); draw()
+    local tints = {}
+    for _, op in ipairs(st.cache.items[tool.uid].ops) do
+        if op.k == "tint" then tints[#tints+1] = op.c end
+    end
+    assert(table.concat(tints,",") == "accent,exited,running", "hunk, removal and addition colors")
+    draw("tool_" .. tool.uid); draw()
+    assert(not st.expanded[tool.uid])
+    HV.on_event(st, text("draft"))
+    HV.on_event(st, key("J", "ctrl"))
+    HV.on_event(st, text("two\nthree\nfour\nfive\nsix\nseven"))
+    draw()
+    local _, lh = side2.draw.measure_text("M")
+    assert(st.comp.text == "draft\ntwo\nthree\nfour\nfive\nsix\nseven" and st.comp_r.h == 6*lh+18,
+        "Ctrl+J and six visible composer rows")
+    HV.set_mode(sid, "raw"); HV.set_mode(sid, "chat")
+    local draft = st.comp.text
+    st = {}; draw()
+    assert(st.comp.text == draft and st.comp.cursor == #draft, "remounted session keeps draft and caret")
+    host = "peer"; draw()
+    assert(st.comp.text == "", "same numeric PTY on another host has its own draft")
+    local link
+    for _, op in ipairs(st.cache.items[entries[2].uid].ops) do
+        if op.ref and op.ref.line == 10 then link = op.id end
+    end
+    tab.nodes = {{kind="terminal", session_id=sid}, {kind="editor", buffer_id=30}}
+    draw(assert(link))
+    assert(jumped[1] == "/work/My Notes.md" and jumped[2] == 10 and layout.active_leaf == 2
+        and #layout.nodes == 2, "remote lookup and reuse of existing editor")
+    host = "local"; draw()
+    assert(st.comp.text == draft, "switch back restores the local draft")
+    HV.shared.seen[sid] = nil
+    ui.hit, HV.reader_for, side2.state.info = old_hit, old_reader, old_info
+    side2.editor.is_file, side2.editor.jump, side2.state.search = old_file, old_jump, old_search
+    side2.spaces.state, side2.spaces.tab_update = old_spaces, old_update
+end
+
 local stages
 local stage, wait = 1, 0
 local done = false
@@ -701,8 +821,9 @@ app.on_event = function(s, ev) return false end
 
 local tool_uid
 stages = {
+    function() check_chat_cards(); return true end,
     function() -- pure checks
-        check_json(); check_claude(); check_codex(); check_agy(); check_tailing(); check_resolution(); check_wrap()
+        check_json(); check_claude(); check_codex(); check_agy(); check_tailing(); check_resolution(); check_wrap(); check_chat_v2()
         check_settings(); check_remote_tail(); check_shell_detection(); check_remote_view()
         assert(not HV.is_active(SID, node_for(SID), {alive = true}), "starts in raw mode")
         assert(HV.should_offer(node_for(SID), {alive = true}), "harness leaf offers chat")
@@ -754,6 +875,7 @@ stages = {
     end,
     function() -- new transcript lines while scrolled up -> "New messages"
         local st = view_state()
+        st._parked = st.scroll
         write_file(VIEW_PATH, claude_line("user", 13) .. "\n" .. claude_line("text", 13) .. "\n" .. claude_line("user", 14):sub(1, 30), "ab")
         HV.poll_all()
         HV.shared.seen[SID] = {node_for(SID), {alive = true}}
@@ -765,10 +887,12 @@ stages = {
         local rs = HV.shared.readers[SID]
         assert(#rs.reader.entries == 38, "appended entries parsed, partial line held: " .. #rs.reader.entries)
         if not st.unseen then return false end
+        assert(st.jump_r.x > st.stream_r.x + st.stream_r.w/2 and st.scroll == st._parked,
+            "new messages pill is on the right and preserves reading position")
         inject(click(st.jump_r))
         return true
     end,
-    function() return view_state().follow end, -- jump pill resumes following
+    function() local st = view_state(); return st.follow and not st.unseen end, -- pill resumes following
     function() -- focus the leaf by clicking the stream, then type in the composer
         local st = view_state()
         inject(click({x = st.stream_r.x + 5, y = st.stream_r.y + 5, w = 4, h = 4}))

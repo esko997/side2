@@ -49,7 +49,6 @@ side2._harness_ui = shared
 shared.views = shared.views or {}       -- sid -> {mode = "chat" | "raw"}
 shared.readers = shared.readers or {}   -- sid -> {key, harness, path, how, reader, tried}
 shared.overrides = shared.overrides or {} -- sid -> transcript path (tests / manual)
-shared.history = shared.history or {}   -- sid -> sent prompts
 shared.seen = shared.seen or {}         -- sids drawn since the last poll tick
 shared.pill_rects = shared.pill_rects or {} -- sid -> raw-mode Chat/Terminal pill rect
 shared.nodes = shared.nodes or {}       -- sid -> last drawn leaf node (toggle fallback)
@@ -150,18 +149,20 @@ end
 ---------------------------------------------------------------------------
 -- view state / offer rules
 ---------------------------------------------------------------------------
-local function view(sid)
-    local v = shared.views[sid]
-    if not v then
-        v = {mode = settings().harness_ui_default and "chat" or "raw"}
-        shared.views[sid] = v
-    end
-    return v
-end
-
 local function host_name()
     local h = api_info().host
     return (type(h) == "string" and h ~= "") and h or "local"
+end
+
+local function view(sid)
+    local host = host_name()
+    local key = host == "local" and sid or (host .. ":" .. sid)
+    local v = shared.views[key]
+    if not v then
+        v = {mode = settings().harness_ui_default and "chat" or "raw"}
+        shared.views[key] = v
+    end
+    return v
 end
 
 local function is_remote() return host_name() ~= "local" end
@@ -538,39 +539,108 @@ local function wrap(text, maxw)
 end
 M._wrap = wrap
 
-local function wrap_mono(text, cols, max_rows)
-    cols = math.max(8, cols)
-    local out, more = {}, 0
-    for line in ((text or "") .. "\n"):gmatch("(.-)\r?\n") do
-        line = line:gsub("\t", "    "):gsub("\27%[[%d;]*%a", "")
-        if #out >= max_rows then
-            more = more + 1
-        elseif utf8_len(line) <= cols then
-            out[#out + 1] = line
-        else
-            local i = 1
-            while i <= #line and #out < max_rows do
-                local j, count = i, 0
-                while j <= #line and count < cols do j = utf8_next(line, j); count = count + 1 end
-                out[#out + 1] = line:sub(i, j - 1)
-                i = j
-            end
-            if i <= #line then more = more + 1 end
-        end
-    end
-    while #out > 0 and out[#out] == "" do out[#out] = nil end
-    return out, more
-end
-
----------------------------------------------------------------------------
 -- markdown-lite → blocks
 ---------------------------------------------------------------------------
-local function inline(s)
-    s = s:gsub("%*%*(.-)%*%*", "%1"):gsub("__(.-)__", "%1")
-    s = s:gsub("`([^`]+)`", "%1")
-    s = s:gsub("%[([^%]]+)%]%(([^%)]+)%)", "%1")
-    return s
+local function file_ref(token, explicit)
+    local uri = token:match("^file://(/.*)")
+    if token:match("^%a[%w+.-]*://") and not uri then return end
+    token = uri or token
+    local path, line, col = token:match("^(.-):(%d+):(%d+)$")
+    if not path then path, line = token:match("^(.-)#L(%d+)%-L%d+$") end
+    if not path then path, line = token:match("^(.-)#L(%d+)$") end
+    if not path then path, line = token:match("^(.-):(%d+)$") end
+    path = path or token
+    if path == "" or path:match("[:%c]") or path:sub(-1) == "/" then return end
+    if not (explicit or line or path:find("/", 1, true) or path:match("%.[%a][%w_-]*$")
+            or path == "Makefile") then return end
+    if uri then path = path:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end) end
+    if not path:find("%c") then return {path = path, line = tonumber(line) or 1, col = tonumber(col) or 1} end
 end
+
+-- Byte spans refer to displayed text, so a Markdown label keeps its destination
+-- even when it wraps across visual rows.
+local function inline(s, markdown)
+    if markdown ~= false then
+        s = s:gsub("%*%*(.-)%*%*", "%1"):gsub("__(.-)__", "%1")
+    end
+    local parts, links, size = {}, {}, 0
+    local function append(text, ref)
+        if ref then
+            ref.first, ref.last = size + 1, size + #text
+            links[#links + 1] = ref
+        end
+        parts[#parts + 1], size = text, size + #text
+    end
+    local function plain(text)
+        local pos = 1
+        while true do
+            local a, b = text:find("[^%s%[%]()<>{}\"'`=,;]+", pos)
+            if not a then append(text:sub(pos)); break end
+            append(text:sub(pos, a - 1))
+            local token = text:sub(a, b):gsub("[.!?:]+$", "")
+            append(token, file_ref(token))
+            append(text:sub(a + #token, b))
+            pos = b + 1
+        end
+    end
+    local pos = 1
+    while markdown ~= false do
+        local a = s:find("[`%[]", pos)
+        if not a then break end
+        plain(s:sub(pos, a - 1))
+        local _, b, label, dest = s:find("^%[([^%]]+)%]%(([^%)]+)%)", a)
+        if b then
+            append(label, file_ref(dest, true))
+        else
+            _, b, label = s:find("^`([^`]+)`", a)
+            if b then
+                if not label:find("%s") then append(label, file_ref(label)) else plain(label) end
+            else
+                b = a
+                append(s:sub(a, a))
+            end
+        end
+        pos = b + 1
+    end
+    plain(s:sub(pos))
+    return table.concat(parts), links
+end
+M.file_links = inline
+
+local function open_ref(ref, st)
+    local path = ref.path
+    if path:sub(1, 1) ~= "/" and st.cwd and st.cwd ~= "" then
+        path = st.cwd:gsub("/$", "") .. "/" .. path
+    end
+    if is_remote() then
+        local dir, name = path:match("^(.*)/([^/]+)$")
+        local found
+        for _, item in ipairs(side2.state.search("files", name or path, dir == "" and "/" or dir or ".") or {}) do
+            if item.label == (name or path) then found = item.path; break end
+        end
+        if not found then return end
+        path = found
+    elseif not side2.editor.is_file(path) then return end
+    local bid = side2.editor.jump(path, ref.line, ref.col)
+    if not bid then return end
+    local _, _, tab = ui.load("navigation.lua").active()
+    if not tab then return end
+    local templates = ui.load("templates.lua")
+    local source = tab.active_leaf
+    local editor
+    for i, n in ipairs(tab.nodes) do
+        if not n.is_split and n.kind == "editor" and (not editor or n.buffer_id == bid) then editor = i end
+        if not n.is_split and n.session_id == st.sid then source = i end
+    end
+    if editor then
+        local nodes = templates.copy_nodes(tab.nodes)
+        nodes[editor].buffer_id = bid
+        side2.spaces.tab_update(tab.id, templates.layout(tab, nodes, editor))
+    else
+        templates.split_leaf(tab, source, true, {kind = "editor", buffer_id = bid})
+    end
+end
+M.open_ref = open_ref
 
 local function md_blocks(text)
     local blocks = {}
@@ -594,21 +664,21 @@ local function md_blocks(text)
             else
                 local hashes, head = line:match("^(#+)%s+(.*)$")
                 if hashes then
-                    blocks[#blocks + 1] = {kind = "heading", text = inline(head), level = #hashes}
+                    blocks[#blocks + 1] = {kind = "heading", text = head, level = #hashes}
                 else
                     local bullet, rest = line:match("^(%s*[-*+]%s+)(.*)$")
                     if not bullet then bullet, rest = line:match("^(%s*%d+[.)]%s+)(.*)$") end
                     if bullet then
                         local mark = bullet:match("^%s*[-*+]") and (bullet:match("^(%s*)") .. "•  ") or bullet
-                        blocks[#blocks + 1] = {kind = "bullet", mark = mark, text = inline(rest)}
+                        blocks[#blocks + 1] = {kind = "bullet", mark = mark, text = rest}
                     else
                         local last = blocks[#blocks]
                         if line:match("^%s*$") then
                             blocks[#blocks + 1] = {kind = "gap"}
                         elseif last and last.kind == "para" then
-                            last.text = last.text .. "\n" .. inline(line)
+                            last.text = last.text .. "\n" .. line
                         else
-                            blocks[#blocks + 1] = {kind = "para", text = inline(line)}
+                            blocks[#blocks + 1] = {kind = "para", text = line}
                         end
                     end
                 end
@@ -616,6 +686,9 @@ local function md_blocks(text)
         end
     end
     if code then blocks[#blocks + 1] = code end
+    for _, block in ipairs(blocks) do
+        if block.text then block.source, block.text = block.text, inline(block.text) end
+    end
     return blocks
 end
 M._md_blocks = md_blocks
@@ -626,20 +699,76 @@ M._md_blocks = md_blocks
 -- ops: {k="rect"|"border"|"text"|"mono"|"hit"|"circle", ...}; colors are theme
 -- keys (strings) or numbers, resolved at draw time so themes repaint live.
 
+local function diff_color(line)
+    if line:match("^@@") or line:match("^%*%*%* ") then return "accent" end
+    if line:sub(1, 1) == "+" then return "running" end
+    if line:sub(1, 1) == "-" then return "exited" end
+end
+
+local function linked_lines(ops, text, x, y, width, ctx, uid, style)
+    local height = style.mono and ctx.mlh or ctx.lh
+    local function measure(str)
+        return style.mono and utf8_len(str) * ctx.cw or tw(str)
+    end
+    local rows = 0
+    for source in (text .. "\n"):gmatch("(.-)\r?\n") do
+        source = source:gsub("\t", "    "):gsub("\27%[[%d;]*%a", "")
+        local line, refs = inline(source, not style.mono)
+        local ranges
+        if style.mono and #line <= math.max(1, math.floor(width / ctx.cw)) then
+            ranges = {{1, #line}}
+        elseif style.mono then
+            ranges = {}
+            local cols, i = math.max(1, math.floor(width / ctx.cw)), 1
+            repeat
+                local first = i
+                for _ = 1, cols do
+                    if i > #line then break end
+                    i = utf8_next(line, i)
+                end
+                ranges[#ranges + 1] = {first, i - 1}
+            until i > #line
+        else
+            ranges = wrap_ranges(line, width)
+        end
+        local tint = style.diff and diff_color(line)
+        for _, span in ipairs(ranges) do
+            if style.max_rows and rows >= style.max_rows then return y, true end
+            rows = rows + 1
+            local a, b = span[1], span[2]
+            if tint then
+                ops[#ops + 1] = {k="tint", x=x-4, y=y, w=width+8, h=height, c=tint}
+            end
+            ops[#ops + 1] = {k=style.mono and "mono" or "text", x=x, y=y, s=line:sub(a,b),
+                c=tint or style.color, bold=style.bold}
+            for _, ref in ipairs(refs) do
+                local l, r = math.max(a, ref.first), math.min(b, ref.last)
+                if l <= r then
+                    ops[#ops + 1] = {k="link", ref=ref, id="ref_"..uid.."_"..#ops.."_"..y,
+                        x=x+measure(line:sub(a,l-1)), y=y, w=measure(line:sub(l,r)), h=height}
+                end
+            end
+            y = y + height
+        end
+    end
+    return y
+end
+
 local function layout_code(ops, lines, y, w, ctx, uid, n)
     local pad = 10
-    local cols = math.floor((w - pad * 2) / ctx.cw)
-    local rows, more = wrap_mono(table.concat(lines, "\n"), cols, 60)
-    local h = #rows * ctx.mlh + pad * 2 - 4 + (more > 0 and ctx.mlh or 0)
-    ops[#ops + 1] = {k = "border", x = 0, y = y, w = w, h = h, bg = "input_bg", r = 6, bc = "divider"}
-    for i, row in ipairs(rows) do
-        ops[#ops + 1] = {k = "mono", x = pad, y = y + pad - 2 + (i - 1) * ctx.mlh, s = row, c = "ink"}
+    local box = {k = "border", x = 0, y = y, w = w, bg = "input_bg", r = 6, bc = "divider"}
+    ops[#ops + 1] = box
+    local text = table.concat(lines, "\n")
+    local bottom, truncated = linked_lines(ops, text, pad, y + pad - 2, w - pad * 2, ctx, uid,
+        {mono = true, color = "ink", max_rows = 60})
+    if truncated then
+        ops[#ops + 1] = {k = "text", x = pad, y = bottom, s = "…", c = "dim"}
+        bottom = bottom + ctx.mlh
     end
-    if more > 0 then
-        ops[#ops + 1] = {k = "text", x = pad, y = y + pad - 2 + #rows * ctx.mlh, s = ("… %d more lines"):format(more), c = "dim"}
-    end
+    local h = bottom - y + pad - 2
+    box.h = h
     ops[#ops + 1] = {k = "copy", id = ("copy_%d_%d"):format(uid, n), x = w - 58, y = y + 4, w = 52, h = ctx.lh + 4,
-        text = table.concat(lines, "\n")}
+        text = text}
     return h
 end
 
@@ -649,27 +778,12 @@ local function layout_markdown(ops, text, y, w, ctx, uid, fg)
     for _, b in ipairs(md_blocks(text)) do
         if b.kind == "gap" then
             y = y + math.floor(ctx.lh * 0.5)
-        elseif b.kind == "para" then
-            for _, row in ipairs(wrap(b.text, w)) do
-                ops[#ops + 1] = {k = "text", x = 0, y = y, s = row, c = fg}
-                y = y + ctx.lh
-            end
-            y = y + 2
-        elseif b.kind == "heading" then
-            y = y + 4
-            for _, row in ipairs(wrap(b.text, w)) do
-                ops[#ops + 1] = {k = "text", x = 0, y = y, s = row, c = "ink", bold = true}
-                y = y + ctx.lh
-            end
-            y = y + 4
-        elseif b.kind == "bullet" then
-            local mw = tw(b.mark)
-            local rows = wrap(b.text, w - mw)
-            ops[#ops + 1] = {k = "text", x = 0, y = y, s = b.mark, c = "accent"}
-            for _, row in ipairs(rows) do
-                ops[#ops + 1] = {k = "text", x = mw, y = y, s = row, c = fg}
-                y = y + ctx.lh
-            end
+        elseif b.text then
+            local x = b.mark and tw(b.mark) or 0
+            if b.mark then ops[#ops + 1] = {k="text", x=0, y=y, s=b.mark, c="accent"} end
+            if b.kind == "heading" then y = y + 4 end
+            y = linked_lines(ops, b.source, x, y, w-x, ctx, uid, {color=fg, bold=b.kind=="heading"})
+            y = y + (b.kind == "heading" and 4 or b.kind == "para" and 2 or 0)
         elseif b.kind == "code" or b.kind == "table" then
             n = n + 1
             y = y + 4
@@ -685,27 +799,28 @@ local function layout_entry(e, w, ctx, st, prev)
     local lh = ctx.lh
     if e.role == "user" then
         local maxw = math.max(120, math.floor(w * 0.82))
-        local rows = wrap(e.text, maxw - 28)
+        local rows = wrap(inline(e.text), maxw - 28)
         local bw = 0
         for _, row in ipairs(rows) do bw = math.max(bw, tw(row)) end
         bw = math.min(maxw, bw + 28)
-        local bh = #rows * lh + 16
         local bx = w - bw
-        ops[#ops + 1] = {k = "border", x = bx, y = 0, w = bw, h = bh, bg = "active_bg", r = 10, bc = "accent_dim"}
-        for i, row in ipairs(rows) do
-            ops[#ops + 1] = {k = "text", x = bx + 14, y = 8 + (i - 1) * lh, s = row, c = "ink"}
-        end
-        h = bh
+        local bubble = {k = "border", x = bx, y = 0, w = bw, bg = "active_bg", r = 10, bc = "accent_dim"}
+        ops[#ops + 1] = bubble
+        h = linked_lines(ops, e.text, bx+14, 8, bw-28, ctx, e.uid, {color="ink"}) + 8
+        bubble.h = h
     elseif e.role == "assistant" then
         h = layout_markdown(ops, e.text, 0, w, ctx, e.uid, "ink")
     elseif e.role == "thinking" then
         local open = st.expanded[e.uid]
         local has = e.text ~= ""
-        local label = "✻ Thinking"
+        local label = "Thinking"
         if e.duration_ms and e.duration_ms > 0 then label = label .. ("  %.1fs"):format(e.duration_ms / 1000) end
-        if has then label = (open and "▾ " or "▸ ") .. label end
+        if has then
+            local _, breaks = e.text:gsub("\n", "")
+            label = (open and "▾ " or "▸ ") .. label .. " · " .. (breaks + 1) .. (breaks == 0 and " line" or " lines")
+        end
         ops[#ops + 1] = {k = "text", x = 0, y = 0, s = label, c = "dim"}
-        if has then ops[#ops + 1] = {k = "hit", id = "think_" .. e.uid, x = 0, y = 0, w = tw(label) + 12, h = lh, act = "expand", uid = e.uid} end
+        if has then ops[#ops + 1] = {k = "hit", id = "think_" .. e.uid, x = 0, y = 0, w = math.min(w, tw(label) + 12), h = lh, act = "expand", uid = e.uid} end
         h = lh
         if open and has then
             local rows = wrap(e.text, w - 14)
@@ -718,32 +833,29 @@ local function layout_entry(e, w, ctx, st, prev)
     elseif e.role == "tool" then
         local open = st.expanded[e.uid]
         local hh = lh + 12
-        local glyph, gcol = "◌", "attention"
+        local glyph, gcol = "⋯", "attention"
         if e.done then
             if e.is_error then glyph, gcol = "✗", "exited" else glyph, gcol = "✓", "running" end
         end
         local body = {}
         local bh = 0
         if open then
-            local cols = math.floor((w - 32) / ctx.cw)
-            local function section(title, text, max_rows)
+            local function section(title, text, diff)
                 if not text or text == "" then return end
-                body[#body + 1] = {k = "text", x = 12, y = hh + bh + 4, s = title, c = "dim"}
+                body[#body + 1] = {k="text", x=12, y=hh+bh+4, s=title, c="dim"}
                 bh = bh + lh + 6
-                local rows, more = wrap_mono(text, cols, max_rows)
-                local boxh = #rows * ctx.mlh + 12 + (more > 0 and ctx.mlh or 0)
-                body[#body + 1] = {k = "rect", x = 10, y = hh + bh, w = w - 20, h = boxh, c = "input_bg", r = 5}
-                for i, row in ipairs(rows) do
-                    body[#body + 1] = {k = "mono", x = 18, y = hh + bh + 6 + (i - 1) * ctx.mlh, s = row,
-                        c = (title == "Output" and e.is_error) and "exited" or "ink"}
-                end
-                if more > 0 then
-                    body[#body + 1] = {k = "text", x = 18, y = hh + bh + 6 + #rows * ctx.mlh, s = ("… %d more lines"):format(more), c = "dim"}
-                end
-                bh = bh + boxh + 4
+                local box = {k="rect", x=10, y=hh+bh, w=w-20, c="input_bg", r=5}
+                body[#body + 1] = box
+                local bottom = linked_lines(body, text, 18, box.y+6, w-36, ctx, e.uid, {
+                    mono=true, diff=diff or text:match("^@@") or text:find("\n@@",1,true),
+                    color=title=="Output" and e.is_error and "exited" or "ink"})
+                box.h = bottom - box.y + 6
+                bh = bh + box.h + 4
             end
-            section("Input", e.input, 14)
-            section("Output", e.output or (e.done and "" or "(running…)"), 18)
+            section("Changes", e.diff, true)
+            local patch = (e.name or ""):match("apply_patch$") ~= nil
+            section("Input", e.input, patch)
+            section("Output", e.output or (e.done and "" or "(running…)"), patch or e.diff ~= nil)
             bh = bh + 6
         end
         h = hh + bh
@@ -755,9 +867,22 @@ local function layout_entry(e, w, ctx, st, prev)
         ops[#ops + 1] = {k = "text", x = nx, y = 6, s = name, c = "accent", bold = true}
         local sx = nx + tw(name) + 10
         local chev = open and "▾" or "▸"
-        local room = w - sx - tw(chev) - 20
-        if e.summary and e.summary ~= "" and room > 30 then
-            ops[#ops + 1] = {k = "text", x = sx, y = 6, s = T.truncate(e.summary, room), c = "muted"}
+        local count = 0
+        for _, v in ipairs({e.input or "", e.output or ""}) do
+            if v ~= "" then local _, n = v:gsub("\n", ""); count = count + n + 1 end
+        end
+        local count_label = count .. (count == 1 and " line" or " lines")
+        local end_x = w - tw(chev) - 18
+        if end_x - sx > tw(count_label) + 30 then
+            end_x = end_x - tw(count_label) - 6
+            ops[#ops+1] = {k="text", x=end_x, y=6, s=count_label, c="dim"}
+        end
+        local summary, room = e.target or e.summary, end_x - sx - 6
+        if summary and summary ~= "" and room > 12 then
+            local label = T.truncate(summary, room)
+            ops[#ops+1] = {k="text", x=sx, y=6, s=label, c="muted"}
+            local ref = e.target and file_ref(e.target, true)
+            if ref then ops[#ops+1] = {k="link", id="target_"..e.uid, ref=ref, x=sx, y=6, w=tw(label), h=lh} end
         end
         ops[#ops + 1] = {k = "text", x = w - tw(chev) - 10, y = 6, s = chev, c = "dim"}
         for _, op in ipairs(body) do ops[#ops + 1] = op end
@@ -808,6 +933,23 @@ local function run_ops(st, ops, ox, oy, clip)
         elseif k == "mono" then
             if y + 40 >= clip.y and y <= clip.y + clip.h then
                 if d.mono_text then d.mono_text(ox + op.x, y, op.s, color(op.c)) else d.text(ox + op.x, y, op.s, color(op.c)) end
+            end
+        elseif k == "tint" then
+            if y + op.h > clip.y and y < clip.y + clip.h then
+                d.rect(ox+op.x, y, op.w, op.h, with_alpha(color(op.c), 0x20))
+            end
+        elseif k == "link" then
+            local x, hy = ox + op.x, math.max(y, clip.y)
+            local h = math.min(y + op.h, clip.y + clip.h) - hy
+            if h > 0 then
+                st.hit_rects[op.id] = {x=x, y=hy, w=op.w, h=h}
+                local hit = ui.hit(op.id, x, hy, op.w, h)
+                if hit.hovered then
+                    ui.set_cursor("pointer")
+                    d.rect(x, hy, op.w, h, with_alpha(T.theme.accent, 0x25))
+                end
+                d.rect(x, y+op.h-1, op.w, 1, with_alpha(T.theme.accent, hit.hovered and 0xff or 0x88))
+                if hit.clicked then open_ref(op.ref, st) end
             end
         elseif k == "rect" then
             d.rect(ox + op.x, y, op.w, op.h, color(op.c), op.r or 0)
@@ -946,15 +1088,16 @@ function M.submit(sid, text)
     if body:find("\n", 1, true) then body = "\27[200~" .. body .. "\27[201~" end
     send(sid, body)
     after(60, function() send(sid, "\r") end)
-    local hist = shared.history[sid] or {}
-    shared.history[sid] = hist
+    local v = view(sid)
+    local hist = v.history or {}
+    v.history = hist
     if hist[#hist] ~= text then hist[#hist + 1] = text end
     while #hist > 100 do table.remove(hist, 1) end
     return true
 end
 
 local function history_step(st, sid, dir)
-    local hist = shared.history[sid] or {}
+    local hist = view(sid).history or {}
     if #hist == 0 then return false end
     local c = st.comp
     if not st.hist_idx then
@@ -980,8 +1123,8 @@ local function composer_key(st, sid, ev)
     local k = ev.key
     local ctrl = ev.ctrl and not ev.alt and not ev.super
     if ev.alt or ev.super then return false end
-    if k == "Return" or k == "Keypad Enter" then
-        if ev.shift then
+    if k == "Return" or k == "Keypad Enter" or (ctrl and k == "J") then
+        if ev.shift or k == "J" then
             comp_insert(c, "\n")
         elseif not c.text:match("^%s*$") then
             local text = c.text
@@ -1079,12 +1222,10 @@ local function composer_rows(text, maxw)
     return rows
 end
 
-local function draw_composer(st, sid, r, focused, ctx)
+local function draw_composer(st, sid, r, focused, ctx, rows)
     local th = T.theme
     local c = st.comp
     local lh = ctx.lh
-    local inner_w = r.w - 24 - 70
-    local rows = composer_rows(c.text, inner_w)
     local hit = ui.hit("composer", r.x, r.y, r.w, r.h)
     if hit.hovered and ui.set_cursor then ui.set_cursor("text") end
     d.border(r.x, r.y, r.w, r.h, th.input_bg, 10, 1, focused and th.accent or th.panel_border)
@@ -1289,11 +1430,20 @@ function M.draw(st, dd, r, sid, node, summary, info)
     if not st._hv then M.init(st) end
     local th = T.theme
     local lh, cw, mlh = check_font()
+    local v = view(sid)
+    if st.session_view ~= v then
+        M.init(st)
+        v.comp = v.comp or {text = "", cursor = 0}
+        v.expanded = v.expanded or {}
+        st.comp, st.expanded, st.session_view = v.comp, v.expanded, v
+        st.hist_idx, st.pending, st.last_reader, st.unseen, st.to_bottom = nil, nil, nil, false, false
+    end
     st.sid, st.rect = sid, r
     shared.seen[sid] = {node, summary}
     local rs = M.reader_for(sid, node, summary)
     ensure_loop()
     local reader = rs and rs.reader
+    st.cwd = reader and reader.meta.cwd or rs and rs.cwd
     local harness = rs and rs.harness or M.harness_of(node, summary, status_of(sid), sid)
     local ctx = {lh = lh, cw = cw, mlh = mlh, label = harness and (HT.LABELS[harness] or harness) or "Agent",
         hcolor = harness_color(harness), harness = harness}
@@ -1311,9 +1461,9 @@ function M.draw(st, dd, r, sid, node, summary, info)
     if focused then d.rect(r.x, r.y, r.w, 2, th.accent) end
 
     local hh = lh + 18
-    local comp_rows = st.comp_rows or 1
-    local comp_h = math.min(8, math.max(2, comp_rows)) * lh + 18
     local pad = 14
+    local rows = composer_rows(st.comp.text, r.w - pad * 2 - 94)
+    local comp_h = math.min(6, math.max(1, #rows)) * lh + 18
     local header_r = {x = r.x, y = r.y, w = r.w, h = hh}
     local comp_r = {x = r.x + pad, y = r.y + r.h - comp_h - pad, w = r.w - pad * 2, h = comp_h}
     local banner_h = skey == "blocked" and (lh + 16) or 0
@@ -1331,6 +1481,13 @@ function M.draw(st, dd, r, sid, node, summary, info)
         cache = st.cache
     end
     local items = cache.items
+    if reader and reader.dropped ~= cache.dropped then
+        local first_uid = entries[1] and entries[1].uid or 0
+        for uid in pairs(items) do
+            if uid < first_uid then items[uid], st.expanded[uid] = nil, nil end
+        end
+        cache.dropped = reader.dropped
+    end
     local y = 12
     local laid = {}
     if reader and (reader.dropped > 0 or reader.truncated_head) then
@@ -1362,7 +1519,7 @@ function M.draw(st, dd, r, sid, node, summary, info)
                 items[e.uid] = c
             end
             y = y + gap_before(e, prev)
-            laid[#laid + 1] = {y = y, l = c}
+            laid[#laid + 1] = {y = y, l = c, uid = e.uid}
             y = y + c.h
             prev = e
         end
@@ -1395,23 +1552,43 @@ function M.draw(st, dd, r, sid, node, summary, info)
 
     -- scrolling
     local max_scroll = math.max(0, content_h - stream_r.h)
-    if st.follow then st.scroll = max_scroll end
+    if not st.follow and st.last_reader == reader and reader and st.last_rev ~= reader.rev then
+        for _, item in ipairs(laid) do
+            if item.uid and item.uid == st.anchor_uid then
+                st.scroll = st.scroll + item.y - st.anchor_y
+                break
+            end
+        end
+    end
+    if st.follow then
+        if st.to_bottom and max_scroll - st.scroll > 2 then
+            st.scroll = st.scroll + math.ceil((max_scroll - st.scroll) * 0.45)
+            d.request_animation_frame()
+        else
+            st.scroll, st.to_bottom = max_scroll, false
+        end
+    else
+        st.to_bottom = false
+    end
     st.scroll = math.max(0, math.min(max_scroll, st.scroll or 0))
     if st.check_follow then
         st.check_follow = false
         st.follow = st.scroll >= max_scroll - 2
     end
     st.max_scroll, st.content_h = max_scroll, content_h
-    if not st.follow and st.seen_h and content_h > st.seen_h then st.unseen = true end
-    if st.follow then st.unseen = false; st.seen_h = content_h end
+    if st.follow or st.last_reader ~= reader then st.unseen = false
+    elseif reader and reader.rev ~= st.last_rev then st.unseen = true end
+    st.last_reader, st.last_rev = reader, reader and reader.rev
 
     st.hit_rects = {}
     d.push_clip(stream_r.x, stream_r.y, stream_r.w, stream_r.h)
     local ox = stream_r.x + pad
     local oy = stream_r.y - st.scroll
+    st.anchor_uid = nil
     for _, it in ipairs(laid) do
         local top = oy + it.y
         if top + it.l.h >= stream_r.y and top <= stream_r.y + stream_r.h then
+            if not st.anchor_uid and it.uid then st.anchor_uid, st.anchor_y = it.uid, it.y end
             run_ops(st, it.l.ops, ox, top, stream_r)
             if it.faded then d.rect(ox, top, content_w, it.l.h, with_alpha(th.editor_bg, 0x77)) end
         end
@@ -1430,12 +1607,12 @@ function M.draw(st, dd, r, sid, node, summary, info)
     if not st.follow and max_scroll - st.scroll > 4 then
         local lbl = st.unseen and "↓ New messages" or "↓ Jump to latest"
         local w = tw(lbl) + 24
-        local jx = stream_r.x + math.floor((stream_r.w - w) / 2)
+        local jx = stream_r.x + math.max(0, stream_r.w - w - pad)
         local jy = stream_r.y + stream_r.h - lh - 18
         d.shadow(jx, jy, w, lh + 10, 8, 8, th.shadow)
         local hit = pill("hv_jump", jx, jy, lbl, st.unseen and th.accent or th.ink, th.panel_bg, th.border_hi)
         st.jump_r = {x = jx, y = jy, w = w, h = lh + 10}
-        if hit.clicked then st.follow = true end
+        if hit.clicked then st.follow, st.to_bottom, st.unseen = true, true, false; d.request_animation_frame() end
     end
 
     -- blocked banner
@@ -1451,7 +1628,7 @@ function M.draw(st, dd, r, sid, node, summary, info)
         if b.clicked then M.set_mode(sid, "raw"); focus_leaf(sid) end
     end
 
-    st.comp_rows = draw_composer(st, sid, comp_r, focused, ctx)
+    st.comp_rows = draw_composer(st, sid, comp_r, focused, ctx, rows)
     st.comp_r = comp_r
 end
 
