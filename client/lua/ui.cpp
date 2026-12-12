@@ -87,6 +87,8 @@ enum Op {
   VisibleLines,
   Scrollback,
   Blocks,
+  TermScroll,
+  TermScrollTo,
   Jump,
   RegularFile,
   SearchOp,
@@ -493,6 +495,24 @@ int binding(lua_State *l) {
       }
       push(l, result.cwd);
       return 2;
+    }
+    case TermScroll: {
+      auto id = SessionId{uint64_t(luaL_checkinteger(l, 1))};
+      double delta = luaL_checknumber(l, 2);
+      if (id.value)
+        ws.scroll_terminal(id, delta);
+      lua_pushnumber(l, ws.scroll_for(id));
+      return 1;
+    }
+    case TermScrollTo: {
+      auto id = SessionId{uint64_t(luaL_checkinteger(l, 1))};
+      double target = std::max(0.0, luaL_checknumber(l, 2));
+      if (id.value) {
+        double cur = double(ws.scroll_for(id));
+        ws.scroll_terminal(id, target - cur);
+      }
+      lua_pushnumber(l, ws.scroll_for(id));
+      return 1;
     }
     case RegularFile: {
       auto path = str(l, 1);
@@ -2125,6 +2145,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
         {{"visible_lines", VisibleLines},
          {"scrollback", Scrollback},
          {"blocks", Blocks},
+         {"scroll", TermScroll},
+         {"scroll_to", TermScrollTo},
          {"copy", CopySel},
          {"paste", PasteClip},
          {"send", TermSend}});

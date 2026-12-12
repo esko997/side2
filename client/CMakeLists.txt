@@ -71,7 +71,7 @@ else()
   endif()
 endif()
 
-foreach(effect crt phosphor)
+foreach(effect crt phosphor focus_glow vignette)
   configure_file("${PROJECT_SOURCE_DIR}/shaders/effects/${effect}.frag" "${PROJECT_BINARY_DIR}/shaders/effects/${effect}.frag" COPYONLY)
 endforeach()
 file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/lua/ui")

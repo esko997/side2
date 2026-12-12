@@ -375,6 +375,7 @@ local function entry(h)
         for i, arg in ipairs(h.cmd) do args[i] = string.format("%q", arg) end
         fields[#fields + 1] = "cmd = {" .. table.concat(args, ", ") .. "}"
     end
+    if type(h.color) == "string" and h.color ~= "" then fields[#fields + 1] = ("color = %q"):format(h.color) end
     if h.auto_connect ~= nil then fields[#fields + 1] = "auto_connect = " .. tostring(h.auto_connect) end
     if h.disabled then fields[#fields + 1] = "disabled = true" end
     return "    {" .. table.concat(fields, ", ") .. "},"
