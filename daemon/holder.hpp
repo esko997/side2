@@ -27,6 +27,7 @@ class HeldTerminal {
   std::deque<TerminalFrame> ring_;
   AgentStatusUpdate agent_status_;
 
+  void init_connected_holder(Fd conn);
   Message sync_rpc(const Message &req);
   void enqueue_async(const Message &m);
   void ingest_push(Message m, std::vector<TerminalSignal> &sigs,
@@ -49,6 +50,7 @@ public:
   static std::unique_ptr<HeldTerminal>
   reconnect_held(SessionId id, const std::string &sock_path);
 
+  bool reconnect(bool *gone = nullptr);
   bool is_held() const { return !local_; }
   pid_t local_pid() const { return local_ ? local_->pid : -1; }
   void clear_local_pid() {

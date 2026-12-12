@@ -1645,6 +1645,57 @@ void holder_self_rebuild(Fixture &f, const std::string &exe_dir) {
   c.push<TerminalExited>([](auto &) { return true; });
   c.call<Ack>(TerminalClose{created.session_id, 0});
 }
+// Regression: if a detached holder drops its daemon client connection (e.g.
+// outbound backpressure or transient socket drop), side2d must automatically
+// reconnect rather than leaving the terminal wedged at fd=-1 ("holder write
+// failed"). If the holder itself dies, side2d must mark the session exited.
+void holder_auto_reconnect(Fixture &f) {
+  Client c(f.socket);
+  auto created = c.call<TerminalCreated>(TerminalCreate{
+      80,
+      14,
+      f.root,
+      {"/bin/sh", "-c",
+       "echo RECONN_BOOT; while IFS= read -r line; do eval \"$line\"; done"}});
+  auto sid = created.session_id;
+  if (!contains(created.frame, "RECONN_BOOT"))
+    see(c, "RECONN_BOOT");
+
+  std::string holder_sock =
+      f.root + "/state/holders/term-" + std::to_string(sid.value) + ".sock";
+  check(fs::exists(holder_sock), "holder socket exists");
+
+  // 1. Displace side2d's connection to the holder by connecting a throwaway
+  // client and closing it immediately; HolderServer::accept_client() drops the
+  // previous client (side2d).
+  pid_t holder_pid = -1;
+  {
+    Fd probe = connect_local(holder_sock);
+    ucred cred{};
+    socklen_t len = sizeof cred;
+    check(getsockopt(probe.fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 &&
+              cred.pid > 0,
+          "read holder peer pid");
+    holder_pid = cred.pid;
+  }
+  std::this_thread::sleep_for(50ms);
+
+  // Sync RPC and input must transparently recover without "holder write failed".
+  (void)c.call<TerminalBlocks>(TerminalBlocksRead{sid, 16});
+  c.call<Ack>(TerminalInputBytes{sid, "echo RECONN_ALIVE\n"});
+  see(c, "RECONN_ALIVE");
+
+  // 2. Kill the holder process itself; side2d must transition the session to
+  // exited instead of reporting it alive with failing holder RPCs.
+  check(kill(holder_pid, SIGKILL) == 0, "kill holder process");
+  c.push<TerminalExited>([&](const TerminalExited &e) {
+    return e.session_id == sid;
+  });
+  auto terms = c.call<TerminalListing>(TerminalList{}).terminals;
+  check(terms.size() == 1 && terms[0].session_id == sid && !terms[0].alive,
+        "dead holder marked exited");
+  c.call<Ack>(TerminalClose{sid, 0});
+}
 int pty_fixture(const char *expected_cwd) {
   if (fs::current_path() != expected_cwd || !getenv("SIDE2_SESSION_ID") ||
       !getenv("SIDE2_DAEMON_ID") || !getenv("SIDE2_SOCKET") ||
@@ -1711,7 +1762,8 @@ int main(int argc, char **argv) {
     } exe_cleanup{exe_dir};
     Fixture f(daemon_exe,
               suite == "holder_survives_restart" ||
-                  suite == "holder_self_rebuild",
+                  suite == "holder_self_rebuild" ||
+                  suite == "holder_auto_reconnect",
               suite == "config_sync" || suite == "codec");
     if (suite == "lsp")
       lsp(f);
@@ -1759,6 +1811,8 @@ int main(int argc, char **argv) {
       holder_survives_restart(f);
     else if (suite == "holder_self_rebuild")
       holder_self_rebuild(f, exe_dir);
+    else if (suite == "holder_auto_reconnect")
+      holder_auto_reconnect(f);
     else
       throw std::runtime_error("unknown suite");
     auto pid = std::to_string(f.pid);

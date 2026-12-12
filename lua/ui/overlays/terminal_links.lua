@@ -293,9 +293,11 @@ M.open_link = open_link
 
 local function collect(s, sid, host, space_cwd)
     s.links = {}
-    s.blocks, s.cwd = side2.terminal.blocks(sid)
-    s.blocks = s.blocks or {}
-    s.lines = side2.terminal.visible_lines(sid) or {}
+    local ok_b, blocks, cwd = pcall(side2.terminal.blocks, sid)
+    s.blocks = (ok_b and blocks) or {}
+    s.cwd = (ok_b and cwd) or ""
+    local ok_l, lines = pcall(side2.terminal.visible_lines, sid)
+    s.lines = (ok_l and lines) or {}
     local is_file = host == "local" and side2.editor.is_file or nil
     for _, row in ipairs(s.lines) do
         for _, it in ipairs(M.extract(row.text)) do
@@ -312,6 +314,7 @@ local function collect(s, sid, host, space_cwd)
             end
         end
     end
+    return ok_b and ok_l
 end
 M.collect = collect
 
@@ -498,9 +501,11 @@ M.draw = function(s, d, r, sid, summary, info)
     if not summary then s.gen = nil; return end
     SHARED.states[sid] = s
     local scroll = sid == info.session and info.scroll or 0
-    if s.host ~= info.host or s.session ~= sid or s.gen ~= summary.generation or s.scroll ~= scroll then
-        collect(s, sid, info.host, M.space_cwd())
+    local retry_due = s.retry_at ~= nil and CB.now() >= s.retry_at
+    if s.host ~= info.host or s.session ~= sid or s.gen ~= summary.generation or s.scroll ~= scroll or retry_due then
+        local ok = collect(s, sid, info.host, M.space_cwd())
         s.host, s.session, s.gen, s.scroll = info.host, sid, summary.generation, scroll
+        if ok then s.retry_at = nil else s.retry_at = CB.now() + 1000 end
         if s.hint then M.activate_hint_mode(s) end
     end
     s.rows = math.floor(r.h / info.line)

@@ -452,23 +452,74 @@ HeldTerminal::HeldTerminal(std::unique_ptr<Terminal> local)
   fd = Fd(local_->master.fd);
 }
 
-HeldTerminal::HeldTerminal(SessionId id, Fd conn, std::string sock_path)
-    : sock_path_(std::move(sock_path)), fd(std::move(conn)) {
-  summary.session_id = id;
-  agent_status_.session_id = id;
-  agent_status_.state = AgentState::Unknown;
-  agent_status_.source = "unknown";
+void HeldTerminal::init_connected_holder(Fd conn) {
+  fd = std::move(conn);
+  incoming_.clear();
+  outgoing_.clear();
+  out_offset_ = 0;
+  pushes_.clear();
 
   // Initial sync handshake (still blocking or poll-assisted)
   auto listing = std::get<TerminalListing>(sync_rpc(TerminalList{}));
   if (!listing.terminals.empty())
     summary = listing.terminals.front();
-  screen_ = std::get<TerminalFrame>(sync_rpc(TerminalAttach{id, {0}}));
+  screen_ =
+      std::get<TerminalFrame>(sync_rpc(TerminalAttach{summary.session_id, {0}}));
   summary.generation = screen_.generation;
+  ring_.clear();
   ring_.push_back(screen_);
   // Drain any immediately queued pushes (e.g. initial AgentStatusUpdate)
   sys_check(fcntl(fd.fd, F_SETFL, O_NONBLOCK) == 0, "holder nonblock");
-  (void)pump_read();
+  auto res = pump_read();
+  if (res.eof || fd.fd < 0)
+    throw Problem(ErrorCode::Io, "holder disconnected during handshake");
+}
+
+HeldTerminal::HeldTerminal(SessionId id, Fd conn, std::string sock_path)
+    : sock_path_(std::move(sock_path)) {
+  summary.session_id = id;
+  agent_status_.session_id = id;
+  agent_status_.state = AgentState::Unknown;
+  agent_status_.source = "unknown";
+  init_connected_holder(std::move(conn));
+}
+
+bool HeldTerminal::reconnect(bool *gone) {
+  if (gone)
+    *gone = false;
+  if (local_ || sock_path_.empty())
+    return false;
+  fd = Fd{};
+  incoming_.clear();
+  outgoing_.clear();
+  out_offset_ = 0;
+  pushes_.clear();
+
+  auto addr = address(sock_path_);
+  Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  if (s.fd < 0)
+    return false;
+  if (connect(s.fd, (sockaddr *)&addr, sizeof addr) != 0) {
+    int err = errno;
+    if (err == ENOENT || err == ECONNREFUSED) {
+      if (err == ECONNREFUSED)
+        unlink(sock_path_.c_str());
+      if (gone)
+        *gone = true;
+    }
+    return false;
+  }
+  try {
+    init_connected_holder(std::move(s));
+    return true;
+  } catch (...) {
+    fd = Fd{};
+    incoming_.clear();
+    outgoing_.clear();
+    out_offset_ = 0;
+    pushes_.clear();
+    return false;
+  }
 }
 
 HeldTerminal::~HeldTerminal() {

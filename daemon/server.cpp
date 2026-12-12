@@ -678,18 +678,14 @@ class Server {
     auto &q = submit_queues[sid];
     if (q.empty()) {
       if (!append_cr) {
-        if (!text.empty()) {
-          t.queue(text);
-          arm(t);
-        }
+        if (!text.empty())
+          with_holder_write(t, [&] { t.queue(text); });
         submit_queues.erase(sid);
       } else if (text.empty()) {
-        t.queue("\r");
-        arm(t);
+        with_holder_write(t, [&] { t.queue("\r"); });
         submit_queues.erase(sid);
       } else {
-        t.queue(text);
-        arm(t);
+        with_holder_write(t, [&] { t.queue(text); });
         q.push_back(QueuedSubmit{"", true, true, now_ms() + delay_ms, delay_ms});
       }
       return;
@@ -715,8 +711,7 @@ class Server {
           if (front.due_ms > now)
             break;
           try {
-            t.queue("\r");
-            arm(t);
+            with_holder_write(t, [&] { t.queue("\r"); });
           } catch (...) {
             q.clear();
             break;
@@ -726,8 +721,7 @@ class Server {
           if (!front.append_cr) {
             if (!front.text.empty()) {
               try {
-                t.queue(front.text);
-                arm(t);
+                with_holder_write(t, [&] { t.queue(front.text); });
               } catch (...) {
                 q.clear();
                 break;
@@ -736,8 +730,7 @@ class Server {
             q.pop_front();
           } else if (front.text.empty()) {
             try {
-              t.queue("\r");
-              arm(t);
+              with_holder_write(t, [&] { t.queue("\r"); });
             } catch (...) {
               q.clear();
               break;
@@ -745,8 +738,7 @@ class Server {
             q.pop_front();
           } else {
             try {
-              t.queue(front.text);
-              arm(t);
+              with_holder_write(t, [&] { t.queue(front.text); });
             } catch (...) {
               q.clear();
               break;
@@ -932,6 +924,74 @@ class Server {
       emit(TerminalStatusUpdate{sid, t.attention, t.unread, t.summary.alive,
                                 t.summary.exit_status});
   }
+  void mark_holder_gone(HeldTerminal &t) {
+    auto sid = t.summary.session_id;
+    if (t.fd.fd >= 0) {
+      epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
+      masters.erase(t.fd.fd);
+      t.fd = Fd{};
+    }
+    if (!t.summary.alive)
+      return;
+    t.summary.alive = false;
+    t.summary.exit_status = -1;
+    emit(TerminalExited{sid, -1, 0}, sid);
+    emit(TerminalStatusUpdate{sid, t.attention, t.unread, false, -1});
+    publish_agent(t);
+  }
+  bool try_reconnect_holder(HeldTerminal &t) {
+    if (!t.is_held())
+      return false;
+    if (t.fd.fd >= 0) {
+      epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
+      masters.erase(t.fd.fd);
+    }
+    bool gone = false;
+    if (!t.reconnect(&gone)) {
+      if (gone)
+        mark_holder_gone(t);
+      return false;
+    }
+    int hfd = t.fd.fd;
+    watch(hfd, EPOLLIN | (t.wants_write() ? EPOLLOUT : 0u), EPOLL_CTL_ADD);
+    masters.emplace(hfd, t.summary.session_id);
+    notify_frame(t);
+    drain_holder_pushes(t);
+    publish_agent(t, true);
+    if (!t.summary.alive)
+      emit(TerminalStatusUpdate{t.summary.session_id, t.attention, t.unread,
+                                false, t.summary.exit_status});
+    return true;
+  }
+  template <class F> auto with_holder_rpc(HeldTerminal &t, F &&fn) {
+    if (t.is_held() && t.fd.fd < 0)
+      try_reconnect_holder(t);
+    try {
+      return fn();
+    } catch (const Problem &e) {
+      if (t.is_held() && e.code == ErrorCode::Io && try_reconnect_holder(t))
+        return fn();
+      throw;
+    }
+  }
+  template <class F> bool with_holder_write(HeldTerminal &t, F &&fn) {
+    if (t.is_held() && t.fd.fd < 0)
+      try_reconnect_holder(t);
+    int before_fd = t.fd.fd;
+    fn();
+    if (t.is_held() && t.fd.fd < 0) {
+      if (before_fd >= 0)
+        masters.erase(before_fd);
+      if (try_reconnect_holder(t)) {
+        fn();
+        arm(t);
+        return true;
+      }
+      return false;
+    }
+    arm(t);
+    return true;
+  }
   void publish_proposals(BufferId id) {
     emit(ProposalsUpdated{store.listing(id)});
   }
@@ -1038,13 +1098,15 @@ class Server {
             return TerminalCreated{sid, std::move(initial)};
           } else if constexpr (std::is_same_v<T, TerminalBlocksRead>) {
             auto &t = term(m.session_id);
-            auto out = t.blocks(m.max_blocks);
+            auto out = with_holder_rpc(t, [&] { return t.blocks(m.max_blocks); });
             drain_holder_pushes(t);
             return out;
           } else if constexpr (std::is_same_v<T, TerminalList>)
             return TerminalListing{list()};
           else if constexpr (std::is_same_v<T, TerminalAttach>) {
             auto &t = term(m.session_id);
+            if (t.is_held() && t.fd.fd < 0)
+              try_reconnect_holder(t);
             drain_holder_pushes(t);
             auto frame = t.attach(m.last_seen_generation);
             c.attached.insert(m.session_id);
@@ -1060,32 +1122,34 @@ class Server {
                                std::is_same_v<T, TerminalKeyEvent> ||
                                std::is_same_v<T, TerminalPaste>) {
             auto &t = term(m.session_id);
-            if constexpr (std::is_same_v<T, TerminalKeyEvent>)
-              t.key(m);
-            else if constexpr (std::is_same_v<T, TerminalPaste>)
-              t.paste(m.utf8);
-            else
-              t.queue(m.bytes);
-            arm(t);
+            with_holder_write(t, [&] {
+              if constexpr (std::is_same_v<T, TerminalKeyEvent>)
+                t.key(m);
+              else if constexpr (std::is_same_v<T, TerminalPaste>)
+                t.paste(m.utf8);
+              else
+                t.queue(m.bytes);
+            });
             return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalScrollbackRead>) {
             auto &t = term(m.session_id);
-            auto out = t.history(m);
+            auto out = with_holder_rpc(t, [&] { return t.history(m); });
             drain_holder_pushes(t);
             return out;
           } else if constexpr (std::is_same_v<T, TerminalResize>) {
             auto &t = term(m.session_id);
-            if (t.resize(m))
+            bool changed = false;
+            with_holder_write(t, [&] { changed = t.resize(m); });
+            if (changed)
               notify_frame(t);
-            arm(t);
             return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalClose>) {
             auto &t = term(m.session_id);
             if (m.signal < 0 || m.signal >= NSIG)
               throw Problem(ErrorCode::Invalid, "invalid signal");
             if (t.summary.alive) {
-              t.send_signal(m.signal ? m.signal : SIGHUP);
-              arm(t);
+              with_holder_write(
+                  t, [&] { t.send_signal(m.signal ? m.signal : SIGHUP); });
             } else {
               if (t.fd.fd >= 0) {
                 epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
@@ -1257,14 +1321,16 @@ class Server {
             if (store.register_terminal_session(m))
               emit(WorkspaceStateUpdated{store.workspace()});
             if (auto it = terminals.find(m.session_id); it != terminals.end()) {
-              it->second->set_agent_identity(m.harness, m.external_session_id);
-              arm(*it->second);
+              with_holder_write(*it->second, [&] {
+                it->second->set_agent_identity(m.harness,
+                                               m.external_session_id);
+              });
               publish_agent(*it->second);
             }
             return Ack{};
           } else if constexpr (std::is_same_v<T, AgentReport>) {
             auto &t = term(m.session_id);
-            t.apply_agent_report(m);
+            with_holder_rpc(t, [&] { t.apply_agent_report(m); });
             drain_holder_pushes(t);
             const auto ag = publish_agent(t);
             if (ag.state == AgentState::Blocked && !t.attention) {
@@ -1300,8 +1366,11 @@ class Server {
                   !req.harness.empty()) {
                 req.cwd = probes[req.session_id].process.cwd;
                 if (req.cwd.empty() && t.summary.alive) {
-                  req.cwd = t.blocks(1).cwd;
-                  drain_holder_pushes(t);
+                  try {
+                    req.cwd = with_holder_rpc(t, [&] { return t.blocks(1); }).cwd;
+                    drain_holder_pushes(t);
+                  } catch (const Problem &) {
+                  }
                 }
               }
             }
@@ -1449,6 +1518,8 @@ class Server {
         masters.erase(fd);
         if (!t.is_held())
           finish(t);
+        else
+          try_reconnect_holder(t);
         return;
       }
     }
@@ -1456,6 +1527,8 @@ class Server {
       if (!t.pump_write()) {
         epoll_ctl(loop.fd, EPOLL_CTL_DEL, fd, nullptr);
         masters.erase(fd);
+        if (t.is_held())
+          try_reconnect_holder(t);
         return;
       }
     }
@@ -1620,20 +1693,35 @@ public:
         }
       }
       int timeout = lsp->timeout();
-      if (!clients.empty() && !terminals.empty()) {
+      if (!terminals.empty()) {
         auto now = now_ms();
+        bool has_disconnected = false;
         if (now >= identity_tick_ms) {
           identity_tick_ms = now + 1000;
           for (auto &[sid, t] : terminals) {
             if (!t->summary.alive)
               continue;
-            publish_agent(*t, true);
-            identity_tick_ms =
-                std::min(identity_tick_ms, probes[sid].next_probe_ms);
+            if (t->is_held() && t->fd.fd < 0)
+              try_reconnect_holder(*t);
+            if (t->is_held() && t->summary.alive && t->fd.fd < 0)
+              has_disconnected = true;
+            if (!clients.empty() && t->summary.alive) {
+              publish_agent(*t, true);
+              identity_tick_ms =
+                  std::min(identity_tick_ms, probes[sid].next_probe_ms);
+            }
           }
+        } else if (clients.empty()) {
+          for (const auto &[sid, t] : terminals)
+            if (t->is_held() && t->summary.alive && t->fd.fd < 0) {
+              has_disconnected = true;
+              break;
+            }
         }
-        int wait = static_cast<int>(identity_tick_ms - now);
-        timeout = timeout < 0 ? wait : std::min(timeout, wait);
+        if (!clients.empty() || has_disconnected) {
+          int wait = static_cast<int>(identity_tick_ms - now);
+          timeout = timeout < 0 ? wait : std::min(timeout, wait);
+        }
       }
       if (any_pending)
         timeout = timeout < 0 ? 16 : std::min(timeout, 16);

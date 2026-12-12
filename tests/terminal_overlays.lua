@@ -567,6 +567,31 @@ if rawget(_G, "side2") == nil then
         eq(CB.shared.notice.text, "No links on screen")
     end)
 
+    test("overlay: blocks RPC failure does not throw and recovers after backoff", function()
+        local L = fresh()
+        M_.rows = {row(0, "see https://side2.dev/docs")}
+        local orig_blocks = side2.terminal.blocks
+        local failing = true
+        side2.terminal.blocks = function()
+            if failing then error("holder write failed") end
+            return M_.blocks, M_.cwd
+        end
+        local s = {}
+        mount(L, s, 1)
+        eq(#s.blocks, 0)
+        eq(#s.links, 1, "visible lines still scanned when blocks RPC fails")
+        assert(s.retry_at ~= nil, "scheduled backoff retry")
+
+        -- Once blocks RPC recovers and backoff elapses, blocks repopulate cleanly.
+        failing = false
+        M_.blocks = {{start_gen = 1, end_gen = 2, complete = true, has_exit_code = true, exit_code = 0, command_row_hint = 0}}
+        M_.now = M_.now + 1000
+        mount(L, s, 1)
+        eq(#s.blocks, 1, "blocks recovered after transient holder error")
+        eq(s.retry_at, nil)
+        side2.terminal.blocks = orig_blocks
+    end)
+
     print(("terminal_overlays: %d passed, %d failed"):format(passed, failed))
     os.exit(failed == 0 and 0 or 1)
 end

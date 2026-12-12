@@ -204,8 +204,9 @@ end
 local function live_state(sid)
     local s = SHARED.states[sid]
     if s and s.blocks then return s end
-    local blocks, cwd = side2.terminal.blocks(sid)
-    return {blocks = blocks or {}, cwd = cwd, lines = side2.terminal.visible_lines(sid), scroll = 0}
+    local ok_b, blocks, cwd = pcall(side2.terminal.blocks, sid)
+    local ok_l, lines = pcall(side2.terminal.visible_lines, sid)
+    return {blocks = (ok_b and blocks) or {}, cwd = (ok_b and cwd) or "", lines = (ok_l and lines) or {}, scroll = 0}
 end
 
 local function copy(sid, text, what)
@@ -253,8 +254,12 @@ function M.jump(dir, sid)
         M.notify(sid, "Command jump needs a terminal scroll binding (side2.terminal.scroll_to)", 3500)
         return true
     end
-    local _, history_total = term.scrollback(sid, 0, 0)
-    local blocks = term.blocks(sid, 256)
+    local ok_s, _, history_total = pcall(term.scrollback, sid, 0, 0)
+    local ok_b, blocks = pcall(term.blocks, sid, 256)
+    if not ok_s or not ok_b then
+        M.notify(sid, "Terminal unavailable")
+        return true
+    end
     local target = M.scroll_target(M.anchors(blocks, history_total or 0), history_total or 0, scroll, dir)
     if not target then
         M.notify(sid, dir < 0 and "No earlier command" or "No later command")
